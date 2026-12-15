@@ -3,7 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 
-from simulator import SCOPE
+from simulator import CallbackLink, SCOPE
 from test_vectors import CHAIN, EVENT, digest
 
 
@@ -85,6 +85,49 @@ class Source:
         return deepcopy((dict(context, counts=counts, hashes=list(map(digest, pages))), pages))
 
 
+def callback_bounds(book):
+    """Recover per-X bounds from committed deliveries, including repeats and held fills."""
+    if (type(getattr(book, "callback_proof_version", None)) is not int
+            or book.callback_proof_version != 1 or not hasattr(book, "callback_links")):
+        raise Hold("MISSING_CALLBACK_HISTORY")
+    first = {}
+    revision = linked = cut = 0
+    known = {digest((k, asdict(v))): v for k, v in book.confirmations.items()}
+    receipts = set()
+    for ordinal, entry in enumerate(book.audit, 1):
+        event, result = entry[:2]
+        if event == "H7":
+            pin = known.get(result)
+            if (pin is None or pin.revision != revision or not position(entry[2])
+                    or pin.watermark != entry[2] or entry[2] < cut):
+                raise Hold("MISSING_HISTORY")
+            receipts.add(result)
+            cut = entry[2]
+        if not isinstance(event, dict):
+            continue
+        if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
+            revision += 1
+        if len(entry) == 2:  # No new timing constraint for a duplicate or unbound input.
+            continue
+        link = book.callback_links.get(ordinal)
+        if (len(entry) != 3 or not isinstance(link, CallbackLink) or entry[2] != link
+                or not position(link.ordinal) or type(link.revision) is not int
+                or link != CallbackLink.capture(ordinal, revision, event)):
+            raise Hold("INVALID_CALLBACK_LINK")
+        if link.execution is not None:
+            first.setdefault(link.execution, (revision, cut))
+        linked += 1
+    required = book.callback_fills | set(book.disputes) | book.unresolved | {x for _, x in book.awaiting}
+    if receipts != known.keys() or book.watermark != cut:
+        raise Hold("MISSING_HISTORY")
+    if (type(book.revision) is not int or revision != book.revision
+            or linked != len(book.callback_links) or not required.issubset(first)
+            or any(i not in book.callback_links or book.callback_links[i].execution is not None
+                   for i in book.order_conflicts)):
+        raise Hold("MISSING_CALLBACK_HISTORY")
+    return first
+
+
 def journal_matches(book, source):
     """Check typed records from the source index, including all older barriers and fills."""
     s = source
@@ -102,6 +145,7 @@ def journal_matches(book, source):
     if digest(s.applied) != digest({k: (s.generation, s.watermark) for k in STREAMS}):
         raise Hold("PROJECTION_MISMATCH")
 
+    first = callback_bounds(book)
     binding = asdict(book.attempt)
     expected = {
         s.outcome_at: ("OUTCOME", book.attempt.ref, dict(state=book.outcome[0], binding=binding)),
@@ -114,13 +158,9 @@ def journal_matches(book, source):
         if (not position(pos) or not last < pos <= s.watermark or pos == s.barrier
                 or not isinstance(match, str) or not match.strip()):
             raise Hold("INVALID_MATCH_REFERENCE")
-        # A later match cannot establish the provenance of a callback preceding this barrier.
         x = item["economics"]["execution_id"]
         if x in book.absent_disputes:
             raise Hold("ABSENT_AT_PREVIOUS_CUT")
-        if pos > s.barrier and (x in book.unresolved or x in book.callback_fills
-                                or (item["economics"]["source"], x) in book.awaiting):
-            raise Hold("CALLBACK_BEFORE_MATCH")
         expected[pos] = ("MATCH", match, item)
         last = pos
     if s.status in ("CANCELLED", "REJECTED", "FILLED"):
@@ -131,6 +171,7 @@ def journal_matches(book, source):
     elif s.status_at is not None:
         return False
 
+    covered, barrier_at = -1, 0
     for i, (pos, record) in enumerate(zip(s.committed, s.records), 1):
         if not position(pos) or pos != i or not isinstance(record, dict):
             raise Hold("INVALID_COMMIT_SEQUENCE")
@@ -148,6 +189,17 @@ def journal_matches(book, source):
             kind, identity, content = "MARKER", f"marker-{i}", None
         if digest(record) != digest(dict(position=i, kind=kind, identity=identity, content=content)):
             raise Hold("WRONG_RECORD")
+        if kind == "BARRIER":
+            if content["revision"] < covered:
+                raise Hold("BARRIER_REVISION_REGRESSED")
+            covered, barrier_at = content["revision"], i
+        elif kind == "MATCH":
+            # Any earlier barrier covering this delivery proves the callback came first.
+            x = content["economics"]["execution_id"]
+            if x in first:
+                revision, prior_cut = first[x]
+                if barrier_at > prior_cut and revision <= covered:
+                    raise Hold("CALLBACK_BEFORE_MATCH")
     return True
 
 
@@ -190,12 +242,6 @@ def consistent_history(book, source, manifest):
     key = (*lineage, s.snapshot)
     current = Confirmation(s.watermark, s.revision, digest(manifest), digest(s.streams()),
                            s.anchor, s.status)
-    # No silent upgrade from an old watermark or a damaged/missing evidence table.
-    receipts = {entry[1] for entry in book.audit if entry[0] == "H7"}
-    known = {digest((k, asdict(v))) for k, v in book.confirmations.items()}
-    if receipts != known or book.watermark != max(
-            (c.watermark for c in book.confirmations.values()), default=0):
-        raise Hold("MISSING_HISTORY")
     if key in book.confirmations and book.confirmations[key] != current:
         raise Hold("SNAPSHOT_REBOUND")
     for previous_key, old in book.confirmations.items():
@@ -216,7 +262,7 @@ def consistent_history(book, source, manifest):
 
 def verified(book, source, packet):
     # Work on the transaction copy only. Failed checks discard both evidence and accounting.
-    if (not book.outcome or source.outcome != book.outcome or book.inbox
+    if (not book.outcome or source.outcome != book.outcome or book.inbox != []
             or digest(asdict(source.outcome[1])) != digest(asdict(book.attempt))
             or book.outcome[1] != book.attempt or book.consumed_by != book.attempt.attempt_id
             or type(source.version) is not int or source.version != 2
@@ -231,6 +277,8 @@ def verified(book, source, packet):
         raise Hold("INVALID_JOURNAL")
     if book.outcome[0] == "SEALED_UNACCEPTED" and source.matches:
         raise Hold("MATCH_AFTER_SEAL")
+    if len(packet[1]) < len(packet[0]["hashes"]):
+        raise Hold("MISSING_PAGE")
     if digest(packet) != digest(source.packet()):
         raise Hold("PACKET_MISMATCH")
     verify_pages(source, packet)
@@ -249,6 +297,7 @@ def verified(book, source, packet):
         if not book._linked() or source.status not in ("OPEN", "REJECTED", "CANCELLED", "FILLED"):
             return False
     seen, matches = set(), set()
+    adjudications, additions = [], []
     for item in source.matches:
         row = item["economics"]
         # A booked X is compared against its original economics, not the conflicting notice.
@@ -259,14 +308,23 @@ def verified(book, source, packet):
                 or row["execution_id"] in seen or row["event_kind"] != "FILL"
                 or row["intent_id"] != ticket.ref or row["client_order_ref"] != ticket.ref
                 or not valid_economics(row)
-                or (book.unresolved and x not in book.unresolved and key not in book.awaiting
-                    and key not in book.fills)
                 or (key not in book.fills and book.disputes.get(x, row) != row)
-                or book.awaiting.get(key, row) != row
-                or book._book(row) not in ("BOOKED", "DUPLICATE")):
+                or book.awaiting.get(key, row) != row):
             return False
+        if x in book.unresolved or key in book.fills:
+            adjudications.append(row)
+        else:
+            additions.append(row)
         matches.add(item["match"])
         seen.add(row["execution_id"])
+    # Trial resolution and independent additions share this transaction copy.
+    # No intermediate read is needed, and a missing X cannot authorize a substitute.
+    pending = book.unresolved | {x for _, x in book.awaiting}
+    if pending - seen and (additions or pending & seen):
+        raise Hold("DISPUTE_NOT_RESOLVED")
+    for row in adjudications + additions:
+        if book._book(row) not in ("BOOKED", "DUPLICATE"):
+            return False
     if {x for _, x in book.fills} != seen:
         return False
     leaves = int(order["qty"]) - book.shares
@@ -285,18 +343,20 @@ def verified(book, source, packet):
             return False
         cost += debit
         quantity += qty
+    if source.totals["cash"] != expected["cash"]:
+        raise Hold("CASH_MISMATCH")
     if (digest(source.totals) != digest(expected) or book.reserved != held or book.cash + cost != 1000
             or book.allocations.get(ticket.reservation_id) != int(order["qty"]) * Decimal(order["limit_price"])
             or set(book.batches) != set(book.fills)
             or quantity != book.shares or leaves < 0):
         return False
     # Only a complete and consistent view may resolve a dispute and book a held callback.
-    if (book.unresolved - seen) and (seen & {x for _, x in book.awaiting}):
-        raise Hold("DISPUTE_NOT_RESOLVED")
-    book.absent_disputes.update((book.unresolved | {x for _, x in book.awaiting}) - seen)
+    book.absent_disputes.update(pending - seen)
     book.unresolved.difference_update(seen)
     for x in seen:
         book.awaiting.pop((SCOPE[2], x), None)
+    if not book.unresolved and not book.awaiting:
+        book.order_conflicts.clear()
     if sealed or source.status in ("REJECTED", "CANCELLED"):
         if book.unresolved or book.awaiting:
             raise Hold("TERMINAL_WITH_DISPUTE")

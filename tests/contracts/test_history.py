@@ -291,3 +291,156 @@ def test_source_layout_must_project_the_same_business_streams(fault):
     b = start()
     s = InconsistentSource(**vars(view(b, 2)))
     hold(b, s)
+
+
+def two_barriers(b, revision, *, selected=13, prior=None):
+    short = view(b, 1, cut=10, snapshot="short", prior=prior)
+    short.revision = revision
+    journal_fixture(short, prior=prior)
+    full = view(b, 2, snapshot="full", prior=short)
+    full.barrier = selected
+    return short, full
+
+
+@pytest.mark.parametrize("selected", [10, 13])
+@pytest.mark.parametrize("second", [None, COLLISION, dict(P1, payload=dict(P1["payload"], price="9.99"))])
+def test_no_later_barrier_can_move_an_early_callback(selected, second):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    seed = view(b, 1, cut=9, snapshot="seed")
+    accept(b, seed, ONE)
+    assert b.fill(COLLISION) == "QUARANTINE"
+    early = view(b, 2, cut=11, barrier=10, prior=seed)
+    hold(b, early, "CALLBACK_BEFORE_MATCH")
+    b = deepcopy(b)
+    if second:
+        assert b.fill(second) == "QUARANTINE"
+        assert b.revision == 2
+    _, full = two_barriers(b, 1, selected=selected, prior=seed)
+    assert full.records[:11] == early.records
+    if selected == 10 and second:
+        hold(b, full)  # Selected record no longer covers the latest revision.
+    else:
+        hold(b, full, "CALLBACK_BEFORE_MATCH")
+    assert state(b) == ONE and b.watermark == 9 and len(b.confirmations) == 1
+
+
+@pytest.mark.parametrize("first", [0, 1, 2])
+def test_each_dispute_has_its_own_earliest_covering_barrier(first):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    assert b.fill(dict(P1, payload=dict(P1["payload"], price="9.99"))) == "QUARANTINE"
+    assert b.fill(COLLISION) == "QUARANTINE"
+    assert b.fill(COLLISION) == "QUARANTINE"
+    _, full = two_barriers(b, first)
+    assert [r.revision for r in b.callback_links.values()] == [0, 1, 2, 3]
+    if first == 2:
+        hold(b, full, "CALLBACK_BEFORE_MATCH")
+    else:
+        accept(b, full, TWO)
+        accept(deepcopy(b), full, TWO)
+
+
+@pytest.mark.parametrize("fault", ["version", "index", "missing", "reordered", "changed", "regression"])
+def test_lost_or_contradictory_callback_history_is_not_inferred(fault):
+    b = disputed()
+    _, full = two_barriers(b, 0)
+    if fault == "version":
+        del b.callback_proof_version
+    elif fault == "index":
+        del b.callback_links
+    elif fault == "missing":
+        del b.callback_links[2]
+    elif fault == "reordered":
+        b.audit[1], b.audit[2] = b.audit[2], b.audit[1]
+    elif fault == "changed":
+        b.audit[1][0]["payload"]["source_sequence"] = "99"
+    else:
+        row = deepcopy(full.records[9])
+        row.update(position=9, identity="barrier-9")
+        row["content"]["revision"] = 1
+        full.records = (*full.records[:8], row, *full.records[9:])
+        full.anchor = digest(full.records)
+    hold(b, full)
+    assert state(b) == ONE
+
+
+@pytest.mark.parametrize("selected", [10, 13])
+@pytest.mark.parametrize("staged", [False, True])
+def test_trial_resolution_and_append_commit_together(selected, staged):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    assert b.fill(dict(P1, payload=dict(P1["payload"], price="9.99"))) == "QUARANTINE"
+    short, full = two_barriers(b, 1, selected=selected)
+    if staged:
+        accept(b, short, ONE)
+        b = deepcopy(b)
+    else:
+        assert b.unresolved == {"fill-5"}
+    bad = deepcopy(full)
+    bad.totals["cash"] = "921.00"
+    hold(b, bad, "CASH_MISMATCH")
+    before = deepcopy(vars(b))
+    packet = full.packet()
+    packet[1].pop()
+    reasons = []
+    assert reconcile(b, full, packet, diagnostics=reasons) == "HOLD"
+    assert reasons == ["MISSING_PAGE"] and vars(b) == before
+    with pytest.raises(RuntimeError, match="H5 before commit"):
+        reconcile(b, full, full.packet(), abort=True)
+    assert vars(b) == before and state(b) == ONE
+    for _ in range(3):
+        b = deepcopy(b)
+        accept(b, full, TWO)
+        assert not b.unresolved and not b.awaiting and not b.releases
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize("pos", [8, 11])
+def test_before_mapping_callback_is_evidence_without_effective_keys(early, pos):
+    b = start(ack=False)
+    if early:
+        assert b.fill(P1) == "QUARANTINE"
+        assert not b.events and not b.messages and not b.mapped
+        b = deepcopy(b)
+    s = view(b, 1, barrier=10)
+    s.matches[0]["position"] = pos
+    journal_fixture(s)
+    if early and pos == 11:
+        hold(b, s, "CALLBACK_BEFORE_MATCH")
+        assert not b.confirmations and not b.mapped and state(b) == OPEN
+    else:
+        accept(b, s, ONE)
+        assert b.fill(P1) == "DUPLICATE" and state(b) == ONE
+
+
+def test_absent_premapping_callback_cannot_be_replayed_as_fresh_after_mapping():
+    b = start(ack=False)
+    assert b.fill(P1) == "QUARANTINE"
+    accept(b, view(b, 0), OPEN)
+    assert b.fill(P1) == "QUARANTINE"
+    assert not b.events and not b.messages and state(b) == OPEN
+
+
+def test_missing_second_dispute_never_partially_resolves_the_first():
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    assert b.fill(dict(P1, payload=dict(P1["payload"], price="9.99"))) == "QUARANTINE"
+    assert b.fill(COLLISION) == "QUARANTINE"
+    hold(b, view(b, 1), "DISPUTE_NOT_RESOLVED")
+    assert len(b.unresolved) == 2 and state(b) == ONE
+    accept(b, view(b, 2), TWO)
+
+
+def test_a_previously_confirmed_barrier_does_not_cover_a_later_callback():
+    from test_recovery import LATE
+
+    b = start()
+    old = view(b, 1, cut=10)
+    accept(b, old, ONE)
+    assert b.fill(LATE) == "BOOKED"
+    full = view(b, 2, snapshot="full", prior=old)
+    damaged = deepcopy(b)
+    damaged.audit[0] = (*damaged.audit[0][:2], 13)
+    hold(damaged, full, "MISSING_HISTORY")
+    accept(b, full, TWO)

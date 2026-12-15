@@ -252,14 +252,21 @@ def test_h2_expired_before_attempt_releases_once(now):
 @pytest.mark.parametrize("uncertain", [
     dict(clock_skew=1), dict(grant=None), dict(consumed_by="other"), dict(calls=1),
     dict(attempts={REF}), dict(allocations={}), dict(outbox=set()), dict(pending=set()),
+    dict(attempts=None), dict(inbox=None), dict(outcome_at=7), dict(calls=None),
+    dict(orders=None), dict(mapped=None), dict(fills=None), dict(releases=None),
+    dict(outbox=None), dict(pending=None), dict(allocations=None), dict(batches=None),
 ])
 def test_h2_no_release_without_complete_negative_evidence(uncertain):
     b = Model()
     b.receive(ORDER)
     b.now = b.quote_at = b.positions_at = 60001
     vars(b).update(uncertain)
-    assert not b.claim_attempt(REF, 1)
-    assert b.frozen and not b.releases and b.reserved == 100
+    for _ in range(2):
+        b = deepcopy(b)
+        assert not b.claim_attempt(REF, 1)
+        assert b.receive(ORDER) == "REPLAY"
+        assert b.frozen and not b.releases and b.reserved == 100
+        assert b.calls == uncertain.get("calls", 0) and not b.audit
 
 
 @pytest.mark.parametrize("dispatch", [False, True])

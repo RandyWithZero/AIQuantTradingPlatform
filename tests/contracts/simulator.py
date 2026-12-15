@@ -51,6 +51,24 @@ class Attempt:
     lease_end: int
 
 
+@dataclass(frozen=True)
+class CallbackLink:
+    """Local v1 evidence. Keep the original delivery and its position in the audit."""
+    ordinal: int
+    revision: int
+    execution: str | None
+    event_id: str
+    report_id: str
+    fingerprint: str
+
+    @classmethod
+    def capture(cls, ordinal, revision, event):
+        p = event["payload"]
+        execution = p["execution_id"] if p["event_kind"] == "FILL" else None
+        return cls(ordinal, revision, execution, event["event_id"],
+                   p["report_id"], digest(event))
+
+
 def economics(payload):
     return {k: v for k, v in payload.items() if k not in ("report_id", "source_sequence")}
 
@@ -87,6 +105,9 @@ class Model:
         self.watermark = self.revision = 0
         self.confirmations = {}  # Committed H7 proof per scoped snapshot ID.
         self.callback_fills = set()
+        self.callback_proof_version = 1
+        self.callback_links = {}
+        self.order_conflicts = set()  # Delivery ordinals, independent of execution IDs.
         self.absent_disputes = set()
         self.unresolved = set()  # An already booked X can still be disputed.
         self.awaiting = {}
@@ -193,10 +214,7 @@ class Model:
         order = self.intent["payload"]
         risk = self.decision["payload"]
         rid = risk.get("reservation_id")
-        if (self.attempt is not None or self.attempts or self.consumed_by is not None
-                or type(self.calls) is not int or self.calls != 0 or self.outcome or self.orders or self.mapped
-                or self.inbox or self.fills or self.releases or self.unknown_since is not None
-                or not self.grant or self.grant != self.issued or not self._approved(order)
+        if (self.unknown_since is not None or self.frozen or not self._approved(order)
                 or self.intents.get(order["idempotency_key"]) != order or order["intent_id"] != ref
                 or self.pending != {ref} or self.outbox != {ref}
                 or self.allocations.get(rid) != self.reserved
@@ -212,13 +230,23 @@ class Model:
     def claim_attempt(self, ref, epoch):
         if epoch != self.epoch or self.intent is None or ref != self.intent["payload"]["intent_id"]:
             return False
+        # A failed read (None) cannot serve as proof of an empty collection.
+        if (not all(type(rows) is set for rows in (self.pending, self.outbox, self.attempts,
+                                                   self.orders, self.mapped, self.releases))
+                or type(self.inbox) is not list or type(self.calls) is not int
+                or type(self.allocations) is not dict or type(self.audit) is not list):
+            self.unknown()
+            return False
         if ref not in self.pending or ref not in self.outbox:
             if (ref in self.pending or (ref in self.outbox and not self.attempts)
                     or (ref in self.attempts - self.mapped and not self._fenced(ref, epoch))
                     or (self.reserved and not self.attempts and not self.releases)):
                 self.unknown()
             return False
-        if self.clock_skew != 0 or self.consumed_by is not None or self.attempt or self.calls:
+        if (self.clock_skew != 0 or self.consumed_by is not None or self.attempt is not None
+                or self.attempts or self.calls or self.inbox or self.orders or self.mapped
+                or self.outcome is not None or self.outcome_at is not None or self.releases
+                or self.fills != {} or self.batches != {} or self.confirmations != {}):
             self.unknown()
             return False
         if (not self.grant or self.grant != self.issued or self.decision != self.trusted[2]
@@ -285,11 +313,11 @@ class Model:
         self.unknown()
         return True
 
-    def _linked(self):
+    def _linked(self, *, require_mapping=True):
         """Historical acceptance remains evidence after revocation."""
         t = self.attempt
         return (t is not None and self.outcome == ("ACCEPTED", t)
-                and t.ref in self.orders and t.ref in self.mapped
+                and t.ref in self.orders and (not require_mapping or t.ref in self.mapped)
                 and t.grant == self.grant == self.issued and self.consumed_by == t.attempt_id
                 and self.intents.get(t.key) == self.trusted[1]["payload"]
                 and digest(self.trusted[2]) == t.grant.decision_hash)
@@ -317,30 +345,39 @@ class Model:
     def _consume(self, event):
         if (not EVENT.is_valid(event) or event["event_type"] != "ExecutionReport"
                 or self.intent is None or event["event_id"] in {e["event_id"] for e in self.trusted}
-                or not self._linked() or event["causation_id"] != self.grant.decision_event):
+                or not self._linked(require_mapping=False)
+                or event["causation_id"] != self.grant.decision_event):
             return "QUARANTINE"
         p = event["payload"]
         if not p["intent_id"] == p["client_order_ref"] == self.attempt.ref:
+            return "QUARANTINE"
+        if self.attempt.ref not in self.mapped:
+            if p["event_kind"] == "FILL":
+                self._hold_fill(event)
             return "QUARANTINE"
         e, m = event["event_id"], (p["source"], p["report_id"])
         message = {k: v for k, v in p.items() if k != "source_sequence"}
         if ((e in self.events and self.events[e] != event)
                 or (m in self.messages and self.messages[m] != message)):
             if p["event_kind"] == "FILL":
-                self._dispute(p)
+                self._dispute(event)
+            else:
+                self._link_callback(event)
+                self.order_conflicts.add(len(self.audit) + 1)
             return "QUARANTINE"
         if p["event_kind"] == "FILL":
             key = p["source"], p["execution_id"]
-            if key not in self.fills and (self.unresolved or self.awaiting):
-                self.awaiting.setdefault(key, economics(p))
+            if key not in self.fills and (self.unresolved or self.awaiting or self.order_conflicts):
+                self._hold_fill(event)
                 return "QUARANTINE"
             result = self._book(economics(p))
             if result == "EXECUTION_CONFLICT":
-                self._dispute(p)
+                self._dispute(event)
             if result not in ("BOOKED", "DUPLICATE"):
                 return result
             if result == "BOOKED":
                 self.callback_fills.add(p["execution_id"])
+                self._link_callback(event, booked=True)
         elif p["event_kind"] == "STATUS":
             result = "STATUS"
         else:
@@ -349,7 +386,20 @@ class Model:
         self.messages[m] = message
         return result
 
-    def _dispute(self, p):
+    def _link_callback(self, event, *, booked=False):
+        # Only a quarantine or conflict advances the revision in the enclosing transaction.
+        ordinal = len(self.audit) + 1
+        revision = self.revision if booked else self.revision + 1
+        self.callback_links[ordinal] = CallbackLink.capture(ordinal, revision, event)
+
+    def _hold_fill(self, event):
+        self._link_callback(event)
+        p = event["payload"]
+        self.awaiting.setdefault((p["source"], p["execution_id"]), economics(p))
+
+    def _dispute(self, event):
+        self._link_callback(event)
+        p = event["payload"]
         x = p["execution_id"]
         self.unresolved.add(x)
         self.disputes.setdefault(x, economics(p))
@@ -388,6 +438,10 @@ class Model:
                     event["payload"].get("source")) != SCOPE[:3]):
             return "QUARANTINE"  # Separate intake log outside the simulated account.
         self.inbox.append(deepcopy(event))
+        if (getattr(self, "callback_proof_version", None) != 1
+                or not isinstance(getattr(self, "callback_links", None), dict)):
+            self.unknown()
+            return "QUARANTINE"
         while self.inbox:
             tx = deepcopy(self)
             item = tx.inbox.pop(0)
@@ -395,7 +449,8 @@ class Model:
             if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
                 tx.frozen = True
                 tx.revision += 1
-            tx.audit.append((item, result))
+            link = tx.callback_links.get(len(tx.audit) + 1)
+            tx.audit.append((item, result, link) if link else (item, result))
             if abort:
                 raise RuntimeError("H5 before commit")
             self.__dict__.update(tx.__dict__)

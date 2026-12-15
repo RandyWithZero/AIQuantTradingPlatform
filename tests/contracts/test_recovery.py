@@ -222,7 +222,9 @@ def test_earliest_pending_alias_has_priority(abort):
 def test_lost_ack_and_known_late_execution_survive_revocation(count):
     b = start(ack=False)
     b.revoked = True
-    assert b.fill(P1) == "QUARANTINE"
+    # The zero-fill history has no callback until after the confirmed empty cut.
+    if count:
+        assert b.fill(P1) == "QUARANTINE"
     src = source(b, count)
     assert reconcile(b, src, src.packet()) == "MATCHED"
     assert b.mapped == {REF}
@@ -481,3 +483,41 @@ def test_unsupported_assignment_is_audited_once_per_delivery(options_only):
     assert b.fill(dict(notice, assigned_contracts="2")) == "QUARANTINE"
     assert b.audit[-1][0] == "ASSIGNMENT_CONFLICT" and len(b.assignments) == 1
     assert len(b.alarms) == 2 and not b.batches
+
+
+@pytest.mark.parametrize("e,m", [(7, 25), (5, 27), (7, 27)])
+def test_status_conflict_blocks_new_execution_until_adjudication(e, m):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    original = deepcopy((b.events, b.messages))
+    ids = event(e, m)
+    status = dict(CHAIN[3], event_id=ids["event_id"], payload=dict(
+        CHAIN[3]["payload"], report_id=ids["payload"]["report_id"], status="PARTIAL"))
+    later = event(9, 29, "fill-rogue", qty_delta="2", source_sequence="9")
+    if (e, m) == (7, 27):
+        assert b.fill(status) == "STATUS"
+        assert b.fill(later) == "BOOKED" and state(b) == (940, 6, 40, 2)
+        return
+    for _ in range(2):
+        assert b.fill(status) == "QUARANTINE"
+        b = deepcopy(b)
+        assert b.fill(later) == "QUARANTINE" and b.order_conflicts
+        assert (b.events, b.messages) == original and state(b) == (960, 4, 60, 1)
+    s = source(b)
+    s.matches[1]["economics"] = economics(later["payload"])
+    s.totals.update(qty=6, leaves=4, cash="940.00")
+    journal_fixture(s)
+    assert reconcile(b, s, None) == "HOLD" and b.order_conflicts
+    before = deepcopy(vars(b))
+    with pytest.raises(RuntimeError, match="H5"):
+        reconcile(b, s, s.packet(), abort=True)
+    assert vars(b) == before
+    for _ in range(2):
+        assert reconcile(b, s, s.packet()) == "MATCHED"
+        assert not b.order_conflicts and not b.awaiting
+        assert (b.events, b.messages) == original
+    assert b.fill(later) == b.fill(later) == "DUPLICATE"
+    assert b.fill(status) == "QUARANTINE" and b.order_conflicts
+    assert all(b.events[k] == v for k, v in original[0].items())
+    assert all(b.messages[k] == v for k, v in original[1].items())
+    assert state(b) == (940, 6, 40, 2)
