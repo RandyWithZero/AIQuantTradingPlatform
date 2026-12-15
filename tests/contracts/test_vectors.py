@@ -185,30 +185,25 @@ def test_expiry(remaining, expected):
     assert (now < expiry) is expected
 
 
-def authorization_matches(intent, grant, now):
-    """Reference predicate for an existing synthetic grant, independent of new risk checks."""
-    order = intent["payload"]
-    return (
-        intent["environment"] == grant["environment"] == POLICY["environment"]
-        and intent["account_id"] == grant["account_id"] == POLICY["account_id"]
-        and grant["intent_id"] == order["intent_id"]
-        and grant["intent_hash"] == intent_hash(intent) == order["intent_hash"]
-        and grant["policy_hash"] == digest(POLICY)
-        and now < min(grant["expires_at"], order["expires_at"])
-    )
-
-
-@pytest.mark.parametrize("field,invalid", [
-    ("environment", "PAPER"), ("account_id", "B"), ("policy_hash", "f" * 64),
-    ("intent_id", CHAIN[0]["event_id"]), ("intent_hash", "0" * 64),
-    ("expires_at", CHAIN[2]["occurred_at"]),
-])
-def test_scoped_grant(field, invalid):
-    intent, decision = CHAIN[1:3]
-    grant = {k: decision[k] for k in ("environment", "account_id")}
-    for key in ("intent_id", "intent_hash", "policy_hash", "expires_at"):
-        grant[key] = decision["payload"][key]
-    now = decision["occurred_at"]
-    assert authorization_matches(intent, grant, now)
-    grant[field] = invalid
-    assert not authorization_matches(intent, grant, now)
+def preview_errors(value, *, environment="SIMULATOR", account="A", permitted=True,
+                   version="1.0.0"):
+    """Ordered primary and secondary reasons, independent of schema traversal order."""
+    for valid, reason in (
+        (environment == "SIMULATOR", "ENVIRONMENT_MISMATCH"),
+        (account == "A", "ACCOUNT_MISMATCH"),
+        (permitted is True, "FORBIDDEN"),
+        (version == "1.0.0", "VERSION_UNSUPPORTED"),
+    ):
+        if not valid:
+            return [reason]
+    if not isinstance(value, dict):
+        return ["SCHEMA_INVALID"]
+    reasons = []
+    for field, reason in (("multiplier", "OPTION_MULTIPLIER_INVALID"),
+                          ("deliverable", "OPTION_DELIVERABLE_INVALID")):
+        if field not in value or not PREVIEW.is_valid({**OPTION, field: value[field]}):
+            reasons.append(reason)
+    other = {**value, "multiplier": OPTION["multiplier"], "deliverable": OPTION["deliverable"]}
+    if not PREVIEW.is_valid(other):
+        reasons.append("SCHEMA_INVALID")
+    return reasons or ["OPTIONS_DISABLED"]

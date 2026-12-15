@@ -1,0 +1,330 @@
+"""Sequential contract oracle for one synthetic universe. No I/O or service code."""
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from test_vectors import CHAIN, EVENT, POLICY, digest, intent_hash, preview_errors
+
+ORDER = CHAIN[1]["payload"]
+REF = ORDER["intent_id"]
+START = datetime.fromisoformat(CHAIN[2]["occurred_at"])
+SCOPE = ("SIMULATOR", "A", "LOCAL_SIM", "sim1")
+
+
+def scenario(qty="10", limit="10.00"):
+    """Independent test setup. Never derive this approved fixture from an incoming message."""
+    signal, intent, decision = deepcopy(CHAIN[:3])
+    signal["payload"]["target_qty"] = qty
+    order = intent["payload"]
+    order.update(qty=qty, limit_price=limit)
+    order["intent_hash"] = intent_hash(intent)
+    amount = str(int(qty) * Decimal(limit))
+    decision["payload"].update(intent_hash=order["intent_hash"], max_qty=qty,
+                               reserved_amount=amount, max_notional=amount)
+    return signal, intent, decision
+
+
+@dataclass(frozen=True)
+class Grant:
+    issuer: str
+    decision_event: str
+    decision_hash: str
+    authorization_id: str
+    valid_from: int
+    expires: int
+    risk_version: int
+
+
+@dataclass(frozen=True)
+class Attempt:
+    scope: tuple
+    ref: str
+    key: str
+    order_hash: str
+    decision_id: str
+    reservation_id: str
+    grant: Grant
+    attempt_id: str
+    owner: str
+    epoch: int
+    lease_end: int
+
+
+def economics(payload):
+    return {k: v for k, v in payload.items() if k not in ("report_id", "source_sequence")}
+
+
+class Model:
+    """A single order, with separate trusted inputs, local records and gateway outcome."""
+
+    def __init__(self, fixture=None, *, grant_window=(0, 60000), options_only=False):
+        self.signal, self.intent, self.decision = (
+            (None, None, None) if options_only else deepcopy(fixture or scenario()))
+        self.rejections = []
+        self.allocations, self.outbox, self.batches = {}, set(), {}
+        self.contracts = 0
+        self.trusted = deepcopy((self.signal, self.intent, self.decision))
+        self.intents, self.pending, self.attempts = {}, set(), set()
+        self.orders, self.mapped = set(), set()
+        self.issued = self.grant = self.consumed_by = self.attempt = None
+        self.outcome = None
+        self.outcome_at = None
+        self.calls = 0
+        self.owner, self.epoch, self.lease_end = "worker1", 1, 90000
+        self.now, self.quote_at, self.positions_at = 0, -1000, 0
+        self.grant_window = grant_window
+        self.risk_version = 1
+        self.enabled = self.connected = self.entitled = True
+        self.revoked = self.killed = self.delayed = False
+        self.clock_skew = 0
+        self.unknown_since = None
+        self.frozen = False
+        self.cash, self.shares, self.reserved = Decimal("1000.00"), 0, Decimal("0.00")
+        self.events, self.messages, self.fills = {}, {}, {}
+        self.inbox, self.audit, self.disputes = [], [], {}
+        self.releases = set()
+        self.watermark = self.revision = 0
+
+    def _approved(self, order):
+        signal, intent, decision = self.signal, self.intent, self.decision
+        if ((signal, intent, decision) != self.trusted or
+                not all(EVENT.is_valid(e) for e in self.trusted) or
+                order != intent["payload"] or decision["event_type"] != "RiskDecision"):
+            return False
+        risk, s = decision["payload"], signal["payload"]
+        amount = Decimal(order["limit_price"]) * int(order["qty"])
+        return (intent["causation_id"] == signal["event_id"]
+                and decision["causation_id"] == intent["event_id"]
+                and all(order[k] == s[k] for k in order.keys() & s.keys())
+                and s["target_qty"] == order["qty"] and risk["allowed"] is True
+                and risk["intent_id"] == order["intent_id"]
+                and risk["intent_hash"] == intent_hash(intent) == order["intent_hash"]
+                and risk["policy_hash"] == digest(POLICY)
+                and risk["policy_version"] == POLICY["policy_version"]
+                and risk["max_qty"] == order["qty"]
+                and Decimal(risk["max_notional"]) == Decimal(risk["reserved_amount"]) == amount
+                and amount <= self.cash
+                and s["as_of"] <= risk["evaluated_at"] < risk["expires_at"] <= order["expires_at"]
+                and datetime.fromisoformat(risk["expires_at"])
+                <= START + timedelta(milliseconds=self.grant_window[1]))
+
+    def _current(self):
+        now = START + timedelta(milliseconds=self.now)
+        risk = self.decision["payload"]
+        return (self.enabled is self.connected is self.entitled is True
+                and self.revoked is self.killed is self.delayed is False
+                and POLICY["live_enabled"] is POLICY["allow_options"] is False
+                and self.clock_skew == 0 and self.grant_window[0] <= self.now < self.grant_window[1]
+                and self.quote_at is not None and self.positions_at is not None
+                and 0 <= self.now - self.quote_at < POLICY["quote_max_age_ms_exclusive"]
+                and 0 <= self.now - self.positions_at < POLICY["position_max_age_ms_exclusive"]
+                and datetime.fromisoformat(risk["evaluated_at"]) <= now
+                < datetime.fromisoformat(risk["expires_at"]))
+
+    def _issuance(self):
+        return Grant("synthetic-risk", self.decision["event_id"], digest(self.decision),
+                     self.decision["payload"]["authorization_id"], *self.grant_window, self.risk_version)
+
+    def receive(self, order, *, abort=False, observe=None):
+        if not isinstance(order, dict):
+            return "SCHEMA_INVALID"
+        if order.get("security_type") == "OPTION":
+            reasons = preview_errors(order)
+            if observe:
+                observe("before_commit", self)
+            self.rejections.append(reasons)
+            if observe:
+                observe("before_reply", self)
+            return reasons[0]
+        if self.intent is None:
+            return "DENIED"
+        key = order.get("idempotency_key")
+        if not isinstance(key, str):
+            return "SCHEMA_INVALID"
+        if key in self.intents:
+            return "REPLAY" if self.intents[key] == order else "INTENT_CONFLICT"
+        if any(o["intent_id"] == order.get("intent_id") for o in self.intents.values()):
+            return "INTENT_CONFLICT"
+        if self.frozen or self.attempts - self.mapped:
+            return "ACCOUNT_FROZEN"
+        if not EVENT.is_valid(dict(self.intent, payload=order)):
+            return "SCHEMA_INVALID"
+        if not self._approved(order) or not self._current():
+            return "DENIED"
+        grant = self._issuance()
+        amount = Decimal(self.decision["payload"]["reserved_amount"])
+        if abort:
+            raise RuntimeError("H1 before commit")
+        self.intents[key] = deepcopy(order)
+        self.pending.add(order["intent_id"])
+        self.issued = self.grant = grant
+        self.reserved = amount
+        self.allocations[self.decision["payload"]["reservation_id"]] = amount
+        self.outbox.add(order["intent_id"])
+        return "NEW"
+
+    def _binding(self, ref, epoch):
+        risk = self.decision["payload"]
+        order = self.intent["payload"]
+        return Attempt(SCOPE, ref, order["idempotency_key"], order["intent_hash"],
+                       risk["decision_id"], risk["reservation_id"], self.grant,
+                       "attempt1", self.owner, epoch, self.lease_end)
+
+    def _valid(self, ref, epoch):
+        order = self.intent["payload"]
+        return (not self.frozen and ref == order["intent_id"] and epoch == self.epoch
+                and self.now < self.lease_end and self.grant is not None
+                and self.intents.get(order["idempotency_key"]) == order
+                and self._approved(order) and self._current()
+                and self.grant == self.issued == self._issuance()
+                and self.grant.valid_from <= self.now < self.grant.expires
+                and self.allocations.get(self.decision["payload"]["reservation_id"]) == self.reserved
+                and self.reserved == Decimal(self.decision["payload"]["reserved_amount"]))
+
+    def claim_attempt(self, ref, epoch):
+        if ref not in self.pending or ref not in self.outbox or self.consumed_by or epoch != self.epoch:
+            return False
+        if self.revoked and not self.attempts and self.grant and self.grant == self.issued:
+            # Definite pre-T2 cancellation. Ambiguous records require reconciliation instead.
+            rid = self.decision["payload"]["reservation_id"]
+            if self.allocations.get(rid) == self.reserved and self._approved(self.intent["payload"]):
+                self.pending.remove(ref)
+                self.outbox.remove(ref)
+                self.releases.add(rid)
+                self.reserved = Decimal("0.00")
+                self.audit.append(("REVOKED_BEFORE_CLAIM", rid))
+            return False
+        if not self._valid(ref, epoch):
+            return False
+        self.attempt = self._binding(ref, epoch)
+        self.consumed_by = self.attempt.attempt_id
+        self.pending.remove(ref)
+        self.attempts.add(ref)
+        return True
+
+    def _fenced(self, ref, epoch):
+        return (ref in self.attempts and self._valid(ref, epoch)
+                and self.attempt == self._binding(ref, epoch)
+                and self.consumed_by == self.attempt.attempt_id)
+
+    def unknown(self):
+        self.frozen = True
+        if self.unknown_since is None:
+            self.unknown_since = self.now
+        if self.now - self.unknown_since >= POLICY["unknown_review_after_ms"]:
+            return "NEEDS_REVIEW"
+        return "UNKNOWN"
+
+    def dispatch(self, ticket):
+        # Only the successful T2 transition gets one dispatch opportunity.
+        if self.calls or self.frozen or ticket != self.attempt or ticket is None:
+            return "NO_DISPATCH"
+        if not self._fenced(ticket.ref, ticket.epoch):
+            return self.unknown()
+        return self.gateway(ticket.ref, ticket.epoch, ticket)
+
+    def gateway(self, ref, epoch, ticket=None):
+        """Direct H3 fault injections count even when rejected. Normal path uses dispatch."""
+        self.calls += 1
+        if ref not in self.attempts:
+            return "NO_ATTEMPT"
+        if self.outcome and self.outcome[0] == "SEALED_UNACCEPTED":
+            return "SEALED_UNACCEPTED"
+        if ticket != self.attempt or not self._fenced(ref, epoch):
+            self.unknown()
+            return "STALE_FENCE"
+        if self.outcome:
+            return "DUPLICATE"
+        self.outcome = ("ACCEPTED", self.attempt)
+        self.outcome_at = 7  # Synthetic journal position of acceptance.
+        self.orders.add(ref)
+        return "RECORDED"
+
+    def seal(self, ticket, *, authorized):
+        if authorized is not True or not ticket or ticket != self.attempt or self.outcome:
+            return False
+        self.outcome = ("SEALED_UNACCEPTED", ticket)
+        self.outcome_at = 2
+        self.unknown()
+        return True
+
+    def _linked(self):
+        """Historical acceptance remains evidence after revocation."""
+        t = self.attempt
+        return (t is not None and self.outcome == ("ACCEPTED", t)
+                and t.ref in self.orders and t.ref in self.mapped
+                and t.grant == self.grant == self.issued and self.consumed_by == t.attempt_id
+                and self.intents.get(t.key) == self.trusted[1]["payload"]
+                and digest(self.trusted[2]) == t.grant.decision_hash)
+
+    def _book(self, row):
+        """Called inside T4 only. Snapshot rows do not create fictitious E or M keys."""
+        key = row["source"], row["execution_id"]
+        if key in self.fills:
+            return "DUPLICATE" if row == self.fills[key] else "EXECUTION_CONFLICT"
+        order = self.intents[self.attempt.key]
+        qty, price = int(row["qty_delta"]), Decimal(row["price"])
+        leaves = int(order["qty"]) - self.shares
+        limit = Decimal(order["limit_price"])
+        if (self.releases or qty > leaves or price > limit or self.reserved != leaves * limit
+                or self.allocations.get(self.attempt.reservation_id) != int(order["qty"]) * limit
+                or self.shares != sum(int(x["qty_delta"]) for x in self.fills.values())):
+            return "QUARANTINE"
+        self.fills[key] = row.copy()
+        self.batches[key] = (qty * price, -qty * price)
+        self.cash -= qty * price
+        self.shares += qty
+        self.reserved -= qty * limit
+        return "BOOKED"
+
+    def _consume(self, event):
+        if (not EVENT.is_valid(event) or event["event_type"] != "ExecutionReport"
+                or event["event_id"] in {e["event_id"] for e in self.trusted}
+                or not self._linked() or event["causation_id"] != self.grant.decision_event):
+            return "QUARANTINE"
+        p = event["payload"]
+        if not p["intent_id"] == p["client_order_ref"] == self.attempt.ref:
+            return "QUARANTINE"
+        e, m = event["event_id"], (p["source"], p["report_id"])
+        message = {k: v for k, v in p.items() if k != "source_sequence"}
+        if ((e in self.events and self.events[e] != event)
+                or (m in self.messages and self.messages[m] != message)):
+            if p["event_kind"] == "FILL":
+                self.disputes.setdefault(p["execution_id"], economics(p))
+            return "QUARANTINE"
+        if p["event_kind"] == "FILL":
+            key = p["source"], p["execution_id"]
+            if key not in self.fills and any(
+                    (p["source"], x) not in self.fills for x in self.disputes):
+                return "QUARANTINE"
+            result = self._book(economics(p))
+            if result not in ("BOOKED", "DUPLICATE"):
+                return result
+        elif p["event_kind"] == "STATUS":
+            result = "STATUS"
+        else:
+            return "QUARANTINE"
+        self.events[e] = event
+        self.messages[m] = message
+        return result
+
+    def fill(self, event, *, abort=False):
+        """Authenticated local stream, full envelope only. H5 leaves the oldest delivery pending."""
+        if (not isinstance(event, dict) or not isinstance(event.get("payload"), dict)
+                or (event.get("environment"), event.get("account_id"),
+                    event["payload"].get("source")) != SCOPE[:3]):
+            return "QUARANTINE"  # Separate intake log outside the simulated account.
+        self.inbox.append(deepcopy(event))
+        while self.inbox:
+            tx = deepcopy(self)
+            item = tx.inbox.pop(0)
+            result = tx._consume(item)
+            if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
+                tx.frozen = True
+                tx.revision += 1
+            tx.audit.append((item, result))
+            if abort:
+                raise RuntimeError("H5 before commit")
+            self.__dict__.update(tx.__dict__)
+        return result
