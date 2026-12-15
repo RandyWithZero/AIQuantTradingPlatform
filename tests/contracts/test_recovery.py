@@ -521,3 +521,29 @@ def test_status_conflict_blocks_new_execution_until_adjudication(e, m):
     assert all(b.events[k] == v for k, v in original[0].items())
     assert all(b.messages[k] == v for k, v in original[1].items())
     assert state(b) == (940, 6, 40, 2)
+
+
+def test_expired_ready_with_unreadable_intents_stays_frozen_on_restart():
+    b = Model()
+    assert b.receive(ORDER) == "NEW"
+    b.now = b.quote_at = b.positions_at = 60001
+    b.intents = None
+    for _ in range(2):
+        b = deepcopy(b)
+        assert b.claim_attempt(REF, 1) is False
+        assert b.frozen and b.receive(ORDER) == "ACCOUNT_FROZEN"
+        assert b.pending == b.outbox == {REF}
+        assert b.reserved == 100 and not b.releases and not b.calls and not b.attempts
+
+
+def test_accepted_order_blocks_new_intent_across_repeated_missing_proof():
+    b = start(ack=False)
+    other = dict(ORDER, intent_id="J", idempotency_key="J")
+    for elapsed in (0, 29999, 30000):
+        b = deepcopy(b)
+        b.now = elapsed
+        assert reconcile(b, None, None) == "HOLD"
+        assert b.unknown() == ("NEEDS_REVIEW" if elapsed >= 30000 else "UNKNOWN")
+        assert b.receive(other) == "ACCOUNT_FROZEN"
+        assert b.receive(ORDER) == "REPLAY" and not b.claim_attempt(REF, 1)
+        assert b.calls == len(b.orders) == 1 and not b.releases and b.reserved == 100

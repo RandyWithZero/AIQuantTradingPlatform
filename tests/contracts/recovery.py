@@ -3,20 +3,58 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 
-from simulator import CallbackLink, DeliveryReceipt, SCOPE
+from simulator import Hold, SCOPE, callback_bounds, position
 from test_vectors import CHAIN, EVENT, digest
 
 
 QUERY = "whole-account-from-genesis"
 STREAMS = ("outcomes", "orders", "fills", "corrections", "positions", "balances", "unsettled")
+TERMINALS = {"CANCELLED", "REJECTED", "EXPIRED", "FILLED"}
+RELEASING = (TERMINALS - {"FILLED"}) | {"ABSENT"}
 
 
-class Hold(ValueError):
-    """Internal evidence diagnostic, never a wire error or authorization."""
+@dataclass(frozen=True)
+class ReleaseProof:
+    reservation_id: str
+    original: Decimal
+    leaves: int
+    amount: Decimal
+    status: str
+    watermark: int
 
 
-def position(value):
-    return type(value) is int and value > 0
+def release_proof(book, order, status, watermark):
+    limit = Decimal(order["limit_price"])
+    qty = int(order["qty"])
+    leaves = qty - book.shares  # ABSENT has no source order, but the full local hold.
+    return ReleaseProof(book.attempt.reservation_id, qty * limit, leaves, leaves * limit,
+                        status, watermark)
+
+
+def previously_released(book, order):
+    """Check the old state before staging a new confirmation or changing any fills."""
+    terminal = {digest((key, asdict(pin))): pin for key, pin in book.confirmations.items()
+                if pin.status in RELEASING}
+    rows = [i for i, entry in enumerate(book.audit) if entry[0] == "RELEASE"]
+    if type(book.releases) is not set:
+        raise Hold("INVALID_RELEASE")
+    if not terminal:
+        if rows or book.releases or book.release_proof is not None:
+            raise Hold("ORPHAN_RELEASE")
+        return False
+    # Use the original audit order even when multiple snapshot IDs share one cut.
+    index = next((i for i, row in enumerate(book.audit)
+                  if row[0] == "H7" and row[1] in terminal), None)
+    if index is None or rows != [index + 1]:
+        raise Hold("INVALID_RELEASE")
+    pin = terminal[book.audit[index][1]]
+    proof = release_proof(book, order, pin.status, pin.watermark)
+    rid = proof.reservation_id
+    if (book.releases != {rid} or book.release_proof != proof or book.reserved != 0
+            or proof.amount <= 0 or book.allocations != {rid: proof.original}
+            or book.audit[index + 1] != ("RELEASE", rid, pin.watermark)):
+        raise Hold("INVALID_RELEASE")
+    return True
 
 
 @dataclass(frozen=True)
@@ -85,67 +123,7 @@ class Source:
         return deepcopy((dict(context, counts=counts, hashes=list(map(digest, pages))), pages))
 
 
-def callback_bounds(book):
-    """Recover per-X bounds from committed deliveries, including repeats and held fills."""
-    if (not book.has_callback_evidence()
-            or not all(map(position, book.delivery_receipts))
-            or not all(map(position, book.callback_links))):
-        raise Hold("MISSING_CALLBACK_HISTORY")
-    first = {}
-    revision = linked = delivered = cut = 0
-    known = {digest((k, asdict(v))): v for k, v in book.confirmations.items()}
-    receipts = set()
-    for ordinal, entry in enumerate(book.audit, 1):
-        event, result = entry[:2]
-        if event == "H7":
-            pin = known.get(result)
-            if (pin is None or pin.revision != revision or not position(entry[2])
-                    or pin.watermark != entry[2] or entry[2] < cut):
-                raise Hold("MISSING_HISTORY")
-            receipts.add(result)
-            cut = entry[2]
-        if not isinstance(event, dict):
-            continue
-        if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
-            revision += 1
-        # Determine the requirement from the original transaction, never from row length
-        # or a later observation of this execution. A missing link cannot become optional.
-        receipt = book.delivery_receipts.get(ordinal)
-        if (not isinstance(receipt, DeliveryReceipt) or type(receipt.mapped) is not bool
-                or (receipt.accepted is None and receipt.mapped)
-                or (receipt.accepted is not None and receipt.accepted != book.attempt)
-                or receipt != DeliveryReceipt.capture(ordinal, revision, receipt.accepted,
-                                                       receipt.mapped, event, result)):
-            raise Hold("INVALID_DELIVERY_RECEIPT")
-        delivered += 1
-        if not receipt.needs_link(event, result, book.trusted):
-            if len(entry) != 2 or ordinal in book.callback_links:
-                raise Hold("UNEXPECTED_CALLBACK_LINK")
-            continue
-        if len(entry) == 2:
-            raise Hold("MISSING_CALLBACK_HISTORY")
-        link = book.callback_links.get(ordinal)
-        expected = CallbackLink.capture(ordinal, revision, event)
-        if (len(entry) != 3 or any(not isinstance(value, CallbackLink)
-                                   or not position(value.ordinal) or type(value.revision) is not int
-                                   or value != expected for value in (entry[2], link))):
-            raise Hold("INVALID_CALLBACK_LINK")
-        if link.execution is not None:
-            first.setdefault(link.execution, (revision, cut))
-        linked += 1
-    required = book.callback_fills | set(book.disputes) | book.unresolved | {x for _, x in book.awaiting}
-    if receipts != known.keys() or book.watermark != cut:
-        raise Hold("MISSING_HISTORY")
-    if (type(book.revision) is not int or revision != book.revision
-            or delivered != len(book.delivery_receipts) or linked != len(book.callback_links)
-            or not required.issubset(first)
-            or any(i not in book.callback_links or book.callback_links[i].execution is not None
-                   for i in book.order_conflicts)):
-        raise Hold("MISSING_CALLBACK_HISTORY")
-    return first
-
-
-def journal_matches(book, source):
+def journal_matches(book, source, first):
     """Check typed records from the source index, including all older barriers and fills."""
     s = source
     if not all(position(n) for n in (book.outcome_at, s.outcome_at, s.barrier, s.watermark)):
@@ -162,7 +140,6 @@ def journal_matches(book, source):
     if digest(s.applied) != digest({k: (s.generation, s.watermark) for k in STREAMS}):
         raise Hold("PROJECTION_MISMATCH")
 
-    first = callback_bounds(book)
     binding = asdict(book.attempt)
     expected = {
         s.outcome_at: ("OUTCOME", book.attempt.ref, dict(state=book.outcome[0], binding=binding)),
@@ -180,7 +157,7 @@ def journal_matches(book, source):
             raise Hold("ABSENT_AT_PREVIOUS_CUT")
         expected[pos] = ("MATCH", match, item)
         last = pos
-    if s.status in ("CANCELLED", "REJECTED", "FILLED"):
+    if s.status in TERMINALS:
         if (not position(s.status_at) or not last < s.status_at <= s.watermark
                 or s.status_at == s.barrier):
             return False
@@ -279,7 +256,7 @@ def consistent_history(book, source, manifest):
 
 def verified(book, source, packet):
     # Work on the transaction copy only. Failed checks discard both evidence and accounting.
-    if (not book.outcome or source.outcome != book.outcome or book.inbox != []
+    if (not book.outcome or source.outcome != book.outcome
             or digest(asdict(source.outcome[1])) != digest(asdict(book.attempt))
             or book.outcome[1] != book.attempt or book.consumed_by != book.attempt.attempt_id
             or type(source.version) is not int or source.version != 2
@@ -290,7 +267,10 @@ def verified(book, source, packet):
         raise Hold("CONTEXT_MISMATCH")
     if not hasattr(book, "confirmations"):
         raise Hold("MISSING_HISTORY")
-    if not journal_matches(book, source):
+    first = callback_bounds(book)
+    if book.inbox != []:
+        raise Hold("CONTEXT_MISMATCH")
+    if not journal_matches(book, source, first):
         raise Hold("INVALID_JOURNAL")
     if book.outcome[0] == "SEALED_UNACCEPTED" and source.matches:
         raise Hold("MATCH_AFTER_SEAL")
@@ -299,19 +279,21 @@ def verified(book, source, packet):
     if digest(packet) != digest(source.packet()):
         raise Hold("PACKET_MISMATCH")
     verify_pages(source, packet)
-    consistent_history(book, source, packet[0])
     ticket = book.attempt
     order = book.intents.get(ticket.key)
     if (order != book.trusted[1]["payload"] or ticket.grant != book.grant or book.grant != book.issued
+            or ticket.reservation_id != book.trusted[2]["payload"]["reservation_id"]
             or ticket.order_hash != order["intent_hash"]):
         return False
+    released = previously_released(book, order)
+    consistent_history(book, source, packet[0])
     sealed = book.outcome[0] == "SEALED_UNACCEPTED"
     if sealed:
         if source.status != "ABSENT" or book.orders or book.mapped or source.matches or book.fills:
             return False
     else:
         book.mapped.update(book.orders)
-        if not book._linked() or source.status not in ("OPEN", "REJECTED", "CANCELLED", "FILLED"):
+        if not book._linked() or source.status not in TERMINALS | {"OPEN"}:
             return False
     seen, matches = set(), set()
     adjudications, additions = [], []
@@ -351,7 +333,8 @@ def verified(book, source, packet):
         return False
     expected = dict(qty=book.shares, leaves=0 if sealed else leaves,
                     cash=str(book.cash), unsettled="0.00")
-    held = Decimal("0.00") if book.releases else leaves * Decimal(order["limit_price"])
+    proof = release_proof(book, order, source.status, source.watermark)
+    held = Decimal("0.00") if released else proof.amount
     cost, quantity = Decimal("0.00"), 0
     for key, row in book.fills.items():
         qty = int(row["qty_delta"])
@@ -363,7 +346,7 @@ def verified(book, source, packet):
     if source.totals["cash"] != expected["cash"]:
         raise Hold("CASH_MISMATCH")
     if (digest(source.totals) != digest(expected) or book.reserved != held or book.cash + cost != 1000
-            or book.allocations.get(ticket.reservation_id) != int(order["qty"]) * Decimal(order["limit_price"])
+            or book.allocations != {ticket.reservation_id: proof.original}
             or set(book.batches) != set(book.fills)
             or quantity != book.shares or leaves < 0):
         return False
@@ -374,10 +357,11 @@ def verified(book, source, packet):
         book.awaiting.pop((SCOPE[2], x), None)
     if not book.unresolved and not book.awaiting:
         book.order_conflicts.clear()
-    if sealed or source.status in ("REJECTED", "CANCELLED"):
+    if source.status in RELEASING:
         if book.unresolved or book.awaiting:
             raise Hold("TERMINAL_WITH_DISPUTE")
-        if ticket.reservation_id not in book.releases:
+        if not released:
+            book.release_proof = proof
             book.releases.add(ticket.reservation_id)
             book.reserved = Decimal("0.00")
             book.audit.append(("RELEASE", ticket.reservation_id, source.watermark))

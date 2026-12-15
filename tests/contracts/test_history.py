@@ -607,3 +607,140 @@ def test_replay_cannot_overwrite_a_receipt_after_truncated_audit():
     assert b.frozen and b.inbox == [COLLISION]
     assert (b.delivery_receipts, b.callback_links) == original
     hold(b, view(b, 2))
+
+
+@pytest.mark.parametrize("check_first", [False, True])
+@pytest.mark.parametrize("missing", ["audit", "index", "both", "receipt"])
+def test_callback_cannot_bypass_broken_history(check_first, missing):
+    from test_recovery import LATE
+
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    seed = view(b, 1, cut=9, snapshot="seed")
+    accept(b, seed, ONE)
+    if missing == "receipt":
+        del b.delivery_receipts[1]
+    else:
+        remove_link(b, 1, missing)
+    b.frozen, b.unknown_since = False, None
+    s = view(b, 2, prior=seed)
+    if check_first:
+        hold(b, s)
+    before = deepcopy(vars(b))
+    for i in (1, 2):
+        b = deepcopy(b)
+        assert b.fill(LATE) == "QUARANTINE"
+        assert b.inbox == [LATE] * i and b.frozen
+        hold(b, s)
+        for key, value in before.items():
+            if key not in ("frozen", "unknown_since", "inbox"):
+                assert vars(b)[key] == value, key
+        assert state(b) == ONE and len(b.batches) == 1
+
+
+def test_complete_callback_history_can_book_late_fill_while_frozen():
+    from test_recovery import LATE
+
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    assert reconcile(b, None, None) == "HOLD"
+    b = deepcopy(b)
+    assert b.fill(LATE) == "BOOKED"
+    assert b.fill(LATE) == "DUPLICATE"
+    assert b.frozen and not b.inbox
+    accept(b, view(b, 2), TWO)
+
+
+@pytest.mark.parametrize("keys", [set(), {"other"}, None])
+def test_open_missing_hold_cannot_advance_cut(keys):
+    b = start()
+    b.releases, b.reserved = keys, 0
+    hold(b, view(b, 0))
+    assert not b.watermark and not b.confirmations
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "EXPIRED"])
+@pytest.mark.parametrize("damage", [
+    "key", "extra", "no-key", "missing-audit", "duplicate", "audit-key", "audit-cut",
+    "allocation", "balance", "missing-proof", "reservation_id", "original", "amount",
+    "leaves", "status", "watermark", "all-release-evidence",
+])
+def test_terminal_never_recreates_contradictory_release(status, damage):
+    from dataclasses import replace
+
+    b = start()
+    s = view(b, 1, status=status)
+    accept(b, s, (960, 4, 0, 1))
+    rid = b.attempt.reservation_id
+    if damage == "key":
+        b.releases = {"other"}
+    elif damage == "extra":
+        b.releases.add("other")
+    elif damage == "no-key":
+        b.releases.clear()
+    elif damage == "missing-audit":
+        b.audit.pop()
+    elif damage == "duplicate":
+        b.audit.append(b.audit[-1])
+    elif damage == "audit-key":
+        b.audit[-1] = ("RELEASE", "other", s.watermark)
+    elif damage == "audit-cut":
+        b.audit[-1] = ("RELEASE", rid, s.watermark - 1)
+    elif damage == "allocation":
+        b.allocations[rid] = 60
+    elif damage == "balance":
+        b.reserved = 60
+    elif damage == "all-release-evidence":
+        b.releases.clear()
+        b.audit.pop()
+        b.release_proof = None
+        b.reserved = 60
+    elif damage == "missing-proof":
+        b.release_proof = None
+    else:
+        b.release_proof = replace(b.release_proof, **{damage: 99})
+    for _ in range(2):
+        b = deepcopy(b)
+        hold(b, s)
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "EXPIRED"])
+def test_partial_terminal_releases_only_unfilled_quantity(status):
+    b = start()
+    s = view(b, 1, status=status)
+    for snapshot in ("read-1", "read-1", "read-2"):
+        b = deepcopy(b)
+        s.snapshot = snapshot
+        accept(b, s, (960, 4, 0, 1))
+        proof = b.release_proof
+        assert (proof.original, proof.leaves, proof.amount, proof.status) == (100, 6, 60, status)
+        assert b.releases == {b.attempt.reservation_id}
+        assert [a for a in b.audit if a[0] == "RELEASE"] == [
+            ("RELEASE", b.attempt.reservation_id, s.watermark)]
+    b.confirmations = dict(reversed(b.confirmations.items()))
+    later = view(b, 1, cut=15, prior=s, snapshot="later", status=status)
+    journal_fixture(later, prior=s, status_at=s.status_at)
+    accept(b, later, (960, 4, 0, 1))
+    assert b.release_proof == proof and sum(a[0] == "RELEASE" for a in b.audit) == 1
+    hold(b, view(b, 1, cut=17, prior=later, snapshot="changed", status="REJECTED"))
+
+
+@pytest.mark.parametrize("fault", ["missing", "before-fill", "wrong-status", "no-page"])
+def test_expiry_requires_source_status_after_matches(fault):
+    b = start()
+    b.now = 60001
+    s = view(b, 1, status="EXPIRED")
+    if fault == "missing":
+        s.status_at = None
+    elif fault == "before-fill":
+        journal_fixture(s, status_at=7)
+    elif fault == "wrong-status":
+        s.records[s.status_at - 1]["content"]["status"] = "CANCELLED"
+        s.anchor = digest(s.records)
+    else:
+        packet = s.packet()
+        packet[1].pop()
+        assert reconcile(b, s, packet) == "HOLD"
+    if fault != "no-page":
+        hold(b, s)
+    assert state(b) == OPEN and not b.releases and not b.confirmations
