@@ -135,6 +135,57 @@ def position(value):
     return type(value) is int and value > 0
 
 
+def adjudicate(state, seen):
+    """An H7 cut resolves only confirmed executions, never an absent one."""
+    pending = state.unresolved | {x for _, x in state.awaiting}
+    state.absent_disputes.update(pending - seen)
+    state.unresolved.difference_update(seen)
+    for x in seen:
+        state.awaiting.pop((SCOPE[2], x), None)
+    if not state.unresolved and not state.awaiting:
+        state.order_conflicts.clear()
+
+
+def alias_conflict(event, events, messages):
+    p = event["payload"]
+    e, m = event["event_id"], (p["source"], p["report_id"])
+    return ((e in events and events[e] != event)
+            or (m in messages and messages[m] != message_body(p)))
+
+
+class DisputeHistory:
+    """Reconstruct the pending indexes from verified facts, without repairing them."""
+
+    def __init__(self):
+        self.unresolved, self.absent_disputes, self.order_conflicts = set(), set(), set()
+        self.disputes, self.awaiting = {}, {}
+
+    def observe(self, ordinal, event, receipt, result, events, messages, executions):
+        if result not in ("QUARANTINE", "EXECUTION_CONFLICT"):
+            return
+        p = event["payload"]
+        conflict = receipt.mapped and alias_conflict(event, events, messages)
+        if p["event_kind"] != "FILL":
+            if conflict:
+                self.order_conflicts.add(ordinal)
+            return
+        x = p["execution_id"]
+        key = p["source"], x
+        if conflict or result == "EXECUTION_CONFLICT":
+            self.unresolved.add(x)
+            self.disputes.setdefault(x, economics(p))
+        elif not receipt.mapped or (key not in executions and
+                                    (self.unresolved or self.awaiting or self.order_conflicts)):
+            # Price or quantity rejection alone does not create a pending execution.
+            self.awaiting.setdefault(key, economics(p))
+
+    def verify(self, book):
+        for name, expected in vars(self).items():
+            actual = getattr(book, name, None)
+            if type(actual) is not type(expected) or actual != expected:
+                raise Hold("INVALID_DISPUTE_HISTORY")
+
+
 def callback_bounds(book):
     """Recover per-X bounds from committed deliveries, including repeats and held fills."""
     if (not book.has_callback_evidence()
@@ -144,6 +195,7 @@ def callback_bounds(book):
     first = {}
     events, messages, executions = {}, {}, {}
     booked = set()
+    disputes = DisputeHistory()
     revision = linked = delivered = cut = 0
     known = {digest((k, asdict(v))): v for k, v in book.confirmations.items()}
     receipts = set()
@@ -158,6 +210,7 @@ def callback_bounds(book):
                 key = source, execution
                 if executions.setdefault(key, fingerprint) != fingerprint:
                     raise Hold("EXECUTION_REBOUND")
+            adjudicate(disputes, {x for _, x, _ in pin.executions})
             receipts.add(result)
             cut = entry[2]
         if not isinstance(event, dict):
@@ -206,6 +259,7 @@ def callback_bounds(book):
             raise Hold("INVALID_CALLBACK_LINK")
         if link.execution is not None:
             first.setdefault(link.execution, (revision, cut))
+        disputes.observe(ordinal, event, receipt, result, events, messages, executions)
         linked += 1
     required = book.callback_fills | set(book.disputes) | book.unresolved | {x for _, x in book.awaiting}
     if receipts != known.keys() or book.watermark != cut:
@@ -216,6 +270,7 @@ def callback_bounds(book):
             or any(i not in book.callback_links or book.callback_links[i].execution is not None
                    for i in book.order_conflicts)):
         raise Hold("MISSING_CALLBACK_HISTORY")
+    disputes.verify(book)
     if events != book.events or messages != book.messages:
         raise Hold("INVALID_ALIAS_HISTORY")
     if booked != book.callback_fills or executions != {k: digest(v) for k, v in book.fills.items()}:
@@ -363,9 +418,15 @@ class Model:
                        risk["decision_id"], risk["reservation_id"], self.grant,
                        "attempt1", self.owner, epoch, self.lease_end)
 
+    def _clear_for_risk(self):
+        return (getattr(self, "frozen", None) is False
+                and hasattr(self, "unknown_since") and self.unknown_since is None
+                and isinstance(getattr(self, "owner", None), str) and self.owner.strip() != ""
+                and position(self.epoch) and type(self.lease_end) is int and type(self.now) is int)
+
     def _valid(self, ref, epoch):
         order = self.intent["payload"]
-        return (not self.frozen and ref == order["intent_id"] and epoch == self.epoch
+        return (self._clear_for_risk() and ref == order["intent_id"] and position(epoch) and epoch == self.epoch
                 and self.now < self.lease_end and self.grant is not None
                 and self.intents.get(order["idempotency_key"]) == order
                 and self._approved(order) and self._current()
@@ -379,7 +440,7 @@ class Model:
         order = self.intent["payload"]
         risk = self.decision["payload"]
         rid = risk.get("reservation_id")
-        if (self.unknown_since is not None or self.frozen or not self._approved(order)
+        if (not self._clear_for_risk() or not self._approved(order)
                 or self.intents.get(order["idempotency_key"]) != order or order["intent_id"] != ref
                 or self.pending != {ref} or self.outbox != {ref}
                 or self.allocations.get(rid) != self.reserved
@@ -439,7 +500,7 @@ class Model:
                 or self.batches != {} or self.confirmations != {}):
             self.unknown()
             return False
-        if (self.decision != self.trusted[2] or type(self.now) is not int
+        if (not self._clear_for_risk() or self.decision != self.trusted[2]
                 or not self._ready_evidence(ref)):
             self.unknown()
             return False
@@ -458,33 +519,51 @@ class Model:
         self.attempts.add(ref)
         return True
 
+    def _terminal_evidence(self, ticket):
+        """Check the original claim inside the same model step as the terminal write."""
+        try:
+            if not isinstance(ticket, Attempt) or ticket != self.attempt:
+                return False
+            self.check_before_write()
+            if type(self.inbox) is not list or type(self.frozen) is not bool:
+                return False
+            if self.unknown_since is not None and (not self.frozen or type(self.unknown_since) is not int):
+                return False
+            # An interrupted pre-H3 intake is allowed but cannot attest acceptance.
+            for sequence, delivery in enumerate(self.inbox, len(self.delivery_receipts) + 1):
+                delivery.verify(sequence, self)
+            return True
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError, ArithmeticError):
+            return False
+
     def _fenced(self, ref, epoch):
-        return (ref in self.attempts and self._valid(ref, epoch)
-                and self.attempt == self._binding(ref, epoch)
-                and self.consumed_by == self.attempt.attempt_id)
+        return (self._terminal_evidence(self.attempt) and self._valid(ref, epoch)
+                and self.attempt == self._binding(ref, epoch))
 
     def unknown(self):
         self.frozen = True
-        if self.unknown_since is None:
+        if getattr(self, "unknown_since", None) is None:
             self.unknown_since = self.now
-        if self.now - self.unknown_since >= POLICY["unknown_review_after_ms"]:
+        if (type(self.unknown_since) is not int or type(self.now) is not int
+                or self.now - self.unknown_since >= POLICY["unknown_review_after_ms"]):
             return "NEEDS_REVIEW"
         return "UNKNOWN"
 
     def dispatch(self, ticket):
         # Only the successful T2 transition gets one dispatch opportunity.
-        if self.calls or self.frozen or ticket != self.attempt or ticket is None:
+        if self.calls or getattr(self, "frozen", None) is True or ticket is None:
             return "NO_DISPATCH"
-        if not self._fenced(ticket.ref, ticket.epoch):
+        if (not isinstance(ticket, Attempt) or ticket != self.attempt
+                or not self._fenced(ticket.ref, ticket.epoch) or self.outcome is not None):
             return self.unknown()
         return self.gateway(ticket.ref, ticket.epoch, ticket)
 
     def gateway(self, ref, epoch, ticket=None):
         """Direct H3 fault injections count even when rejected. Normal path uses dispatch."""
         self.calls += 1
-        if ref not in self.attempts:
+        if self.attempt is None and self.attempts == set():
             return "NO_ATTEMPT"
-        if self.outcome and self.outcome[0] == "SEALED_UNACCEPTED":
+        if self.outcome == ("SEALED_UNACCEPTED", ticket) and self._terminal_evidence(ticket):
             return "SEALED_UNACCEPTED"
         if ticket != self.attempt or not self._fenced(ref, epoch):
             self.unknown()
@@ -497,7 +576,13 @@ class Model:
         return "RECORDED"
 
     def seal(self, ticket, *, authorized):
-        if authorized is not True or not ticket or ticket != self.attempt or self.outcome:
+        if authorized is not True:
+            return False
+        # Sealing can close a frozen attempt. It never authorizes new exposure.
+        if not self._terminal_evidence(ticket):
+            self.unknown()
+            return False
+        if self.outcome is not None:
             return False
         self.outcome = ("SEALED_UNACCEPTED", ticket)
         self.outcome_at = SEAL_POSITION
@@ -589,8 +674,7 @@ class Model:
             return "QUARANTINE"
         e, m = event["event_id"], (p["source"], p["report_id"])
         message = message_body(p)
-        if ((e in self.events and self.events[e] != event)
-                or (m in self.messages and self.messages[m] != message)):
+        if alias_conflict(event, self.events, self.messages):
             if p["event_kind"] == "FILL":
                 self._dispute(event)
             else:

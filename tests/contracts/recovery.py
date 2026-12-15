@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 
 from ledger import Hold, RELEASING, TERMINALS, check_balances, release_proof
-from simulator import SCOPE, callback_bounds, position  # Re-export callback_bounds for review probes.
+from simulator import SCOPE, adjudicate, callback_bounds, position  # Re-export callback_bounds for review probes.
 from test_vectors import CHAIN, EVENT, digest
 
 
@@ -293,12 +293,7 @@ def verified(book, source, packet):
     if digest(source.totals) != digest(expected):
         return False
     # Only a complete and consistent view may resolve a dispute and book a held callback.
-    book.absent_disputes.update(pending - seen)
-    book.unresolved.difference_update(seen)
-    for x in seen:
-        book.awaiting.pop((SCOPE[2], x), None)
-    if not book.unresolved and not book.awaiting:
-        book.order_conflicts.clear()
+    adjudicate(book, seen)
     if source.status in RELEASING:
         if book.unresolved or book.awaiting:
             raise Hold("TERMINAL_WITH_DISPUTE")

@@ -281,3 +281,104 @@ def test_expiry_after_attempt_never_uses_ready_cleanup(dispatch):
         assert b.receive(ORDER) == "REPLAY"
         assert b.frozen and b.reserved == 100 and not b.releases
         assert b.consumed_by == b.attempt.attempt_id
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("damage", [
+    dict(frozen=None), dict(frozen=0), dict(unknown_since=0), dict(owner=None), dict(owner="  "),
+])
+def test_ready_needs_explicit_clearance_and_owner_even_for_expiry(expired, damage):
+    b = Model()
+    assert b.receive(ORDER) == "NEW"
+    if expired:
+        b.now = b.quote_at = b.positions_at = 60001
+    vars(b).update(damage)
+    for _ in range(2):
+        b = deepcopy(b)
+        assert not b.claim_attempt(REF, 1)
+        assert b.frozen is True and b.reserved == 100 and b.pending == b.outbox == {REF}
+        assert not b.calls and not b.orders and not b.releases and b.consumed_by is None
+
+
+@pytest.mark.parametrize("phase", ["before-call", "inside-H3"])
+@pytest.mark.parametrize("damage", [
+    dict(frozen=None), dict(unknown_since=0), dict(owner=None), dict(grant_digest=None),
+    dict(attempt_digest=None), dict(consumed_by="another"), dict(delivery_receipts=None),
+    dict(callback_links=None), dict(audit=None), dict(watermark=13), dict(confirmations=None),
+    dict(outbox=set()), dict(releases=None), dict(orders=None), dict(mapped=None),
+    dict(attempts=None), dict(outcome_at=7), dict(orders={REF}), dict(inbox=None),
+])
+def test_two_dispatch_checks_preserve_claim_on_evidence_loss(phase, damage):
+    b = claimed()
+    ticket = b.attempt
+    vars(b).update(damage)
+    before = deepcopy(vars(b))
+    if phase == "before-call":
+        assert b.dispatch(ticket) == "UNKNOWN" and b.calls == 0
+    else:
+        assert b.gateway(REF, 1, ticket) == "STALE_FENCE" and b.calls == 1
+    assert b.frozen and b.outcome is None and b.reserved == 100
+    for field, value in before.items():
+        if field not in ("frozen", "calls", "unknown_since"):
+            assert vars(b)[field] == value, field
+    again = deepcopy(b)
+    assert not again.claim_attempt(REF, 1)
+    assert again.dispatch(ticket) == "NO_DISPATCH" and again.calls == b.calls
+
+
+@pytest.mark.parametrize("damage", [
+    dict(attempts=None), dict(attempts=set()), dict(attempts={"other"}), dict(mapped=None),
+    dict(orders=None), dict(orders={REF}), dict(mapped={REF}), dict(outcome_at=7),
+    dict(consumed_by=None), dict(attempt_digest=None), dict(grant_digest=None),
+    dict(outbox=set()), dict(confirmations=None), dict(releases=None),
+])
+def test_seal_rejects_incomplete_attempt_before_terminal_write(damage):
+    b = claimed()
+    vars(b).update(damage)
+    for _ in range(2):
+        b = deepcopy(b)
+        before = deepcopy(vars(b))
+        assert not b.seal(b.attempt, authorized=True)
+        assert b.frozen and b.outcome is None and b.reserved == 100
+        for field, value in before.items():
+            if field not in ("frozen", "unknown_since"):
+                assert vars(b)[field] == value, field
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("operation", ["seal", "accept"])
+def test_unreadable_accepted_outcome_never_reopens_position(mapped, operation):
+    b = claimed()
+    assert b.dispatch(b.attempt) == "RECORDED"
+    if mapped:
+        b.mapped.add(REF)
+    b.outcome = None
+    if operation == "seal":
+        assert not b.seal(b.attempt, authorized=True)
+    else:
+        assert b.gateway(REF, 1, b.attempt) == "STALE_FENCE"
+    assert b.frozen and b.outcome is None and b.outcome_at == 7
+    assert b.orders == {REF} and b.reserved == 100 and not b.releases
+
+
+def test_authorized_seal_survives_loss_of_live_lease_and_prevents_late_acceptance():
+    b = claimed()
+    b.epoch += 1
+    b.owner = "worker2"
+    assert b.dispatch(b.attempt) == "UNKNOWN"
+    assert b.seal(b.attempt, authorized=True)
+    b = deepcopy(b)
+    assert b.gateway(REF, 1, b.attempt) == "SEALED_UNACCEPTED"
+    assert b.outcome_at == 2 and not b.orders and not b.releases and b.reserved == 100
+
+
+@pytest.mark.parametrize("phase", ["before-call", "inside-H3"])
+def test_unreadable_clock_after_claim_keeps_reservation(phase):
+    b = claimed()
+    b.now = None
+    if phase == "before-call":
+        assert b.dispatch(b.attempt) == "NEEDS_REVIEW" and b.calls == 0
+    else:
+        assert b.gateway(REF, 1, b.attempt) == "STALE_FENCE" and b.calls == 1
+    assert b.frozen and not b.orders and b.reserved == 100 and not b.releases
+    assert b.consumed_by == b.attempt.attempt_id and b.outcome is None

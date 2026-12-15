@@ -854,3 +854,83 @@ def test_intact_duplicate_alias_allows_terminal_extension_once():
         accept(b, end, (920, 8, 0, 2))
         assert b.fill(LATE) == "DUPLICATE"
         assert b.release_proof.amount == 20 and sum(a[0] == "RELEASE" for a in b.audit) == 1
+
+
+@pytest.mark.parametrize("origin", ["collision-W0", "collision-W10", "premap-W10"])
+@pytest.mark.parametrize("operation", ["callback", "CANCELLED", "EXPIRED"])
+@pytest.mark.parametrize("lost", [False, True])
+def test_pending_disputes_require_positive_adjudication(origin, operation, lost):
+    from test_recovery import LATE
+
+    collision = origin.startswith("collision")
+    b = start(ack=collision)
+    if collision:
+        assert b.fill(P1) == "BOOKED" and b.fill(COLLISION) == "QUARANTINE"
+        assert b.unresolved
+    else:
+        assert b.fill(P1) == "QUARANTINE" and b.awaiting
+    baseline = ONE if collision else OPEN
+    prior = None
+    if origin.endswith("W10"):
+        prior = view(b, int(collision), cut=10)
+        accept(b, prior, baseline)
+        assert b.absent_disputes
+    b = deepcopy(b)
+    if lost:
+        (b.unresolved if collision else b.awaiting).clear()
+    if operation == "callback":
+        incoming = LATE if collision else P1
+        before = deepcopy(vars(b))
+        assert b.fill(incoming) == "QUARANTINE"
+        if lost:
+            assert b.inbox == [incoming]
+            for field, value in before.items():
+                if field not in ("inbox", "frozen", "unknown_since"):
+                    assert vars(b)[field] == value, field
+        else:
+            assert not b.inbox and b.awaiting
+    else:
+        terminal = view(b, int(collision), status=operation, prior=prior, snapshot="end")
+        hold(b, terminal, "INVALID_DISPUTE_HISTORY" if lost else "TERMINAL_WITH_DISPUTE")
+    assert state(b) == baseline and not b.releases
+    assert b.watermark == (10 if prior else 0) and len(b.confirmations) == int(bool(prior))
+
+
+@pytest.mark.parametrize("terminal", ["CANCELLED", "EXPIRED"])
+def test_proven_dispute_resolution_survives_h5_restart_and_redelivery(terminal):
+    from test_recovery import LATE
+
+    b = start()
+    assert b.fill(P1) == "BOOKED" and b.fill(COLLISION) == "QUARANTINE"
+    s = view(b, 2, status=terminal)
+    with pytest.raises(RuntimeError, match="H5 before commit"):
+        reconcile(b, s, s.packet(), abort=True)
+    assert b.unresolved and not b.confirmations and not b.releases and state(b) == ONE
+    for _ in range(2):
+        b = deepcopy(b)
+        accept(b, s, (920, 8, 0, 2))
+        assert not b.unresolved and not b.awaiting and b.release_proof.amount == 20
+        assert b.fill(LATE) == "DUPLICATE"
+        assert sum(row[0] == "RELEASE" for row in b.audit) == 1
+
+
+@pytest.mark.parametrize("damage", ["disputes", "absent_disputes", "awaiting-price"])
+def test_dispute_economics_and_absence_must_match_the_original_history(damage):
+    premap = damage == "awaiting-price"
+    b = start(ack=not premap)
+    if premap:
+        assert b.fill(P1) == "QUARANTINE"
+    else:
+        assert b.fill(P1) == "BOOKED" and b.fill(COLLISION) == "QUARANTINE"
+    prior = view(b, int(not premap), cut=10)
+    accept(b, prior, OPEN if premap else ONE)
+    b = deepcopy(b)
+    if premap:
+        next(iter(b.awaiting.values()))["price"] = "9.01"
+    else:
+        index = getattr(b, damage)
+        assert index
+        index.clear()
+    hold(b, view(b, int(not premap), prior=prior, snapshot="new"), "INVALID_DISPUTE_HISTORY")
+    assert b.fill(P1) == "QUARANTINE" and b.inbox == [P1]
+    assert state(b) == (OPEN if premap else ONE) and b.watermark == 10
