@@ -85,6 +85,12 @@ class Model:
         self.inbox, self.audit, self.disputes = [], [], {}
         self.releases = set()
         self.watermark = self.revision = 0
+        self.confirmations = {}  # Committed H7 proof per scoped snapshot ID.
+        self.callback_fills = set()
+        self.absent_disputes = set()
+        self.unresolved = set()  # An already booked X can still be disputed.
+        self.awaiting = {}
+        self.assignments, self.alarms = {}, set()
 
     def _approved(self, order):
         signal, intent, decision = self.signal, self.intent, self.decision
@@ -182,18 +188,48 @@ class Model:
                 and self.allocations.get(self.decision["payload"]["reservation_id"]) == self.reserved
                 and self.reserved == Decimal(self.decision["payload"]["reserved_amount"]))
 
+    def _close_ready(self, ref, cause):
+        """Alternative to T2 under the same lock. Uncertain history never releases cash."""
+        order = self.intent["payload"]
+        risk = self.decision["payload"]
+        rid = risk.get("reservation_id")
+        if (self.attempt is not None or self.attempts or self.consumed_by is not None
+                or type(self.calls) is not int or self.calls != 0 or self.outcome or self.orders or self.mapped
+                or self.inbox or self.fills or self.releases or self.unknown_since is not None
+                or not self.grant or self.grant != self.issued or not self._approved(order)
+                or self.intents.get(order["idempotency_key"]) != order or order["intent_id"] != ref
+                or self.pending != {ref} or self.outbox != {ref}
+                or self.allocations.get(rid) != self.reserved
+                or self.reserved != Decimal(risk["reserved_amount"])):
+            self.unknown()
+            return
+        self.pending.remove(ref)
+        self.outbox.remove(ref)
+        self.releases.add(rid)
+        self.reserved = Decimal("0.00")
+        self.audit.append((cause, rid))
+
     def claim_attempt(self, ref, epoch):
-        if ref not in self.pending or ref not in self.outbox or self.consumed_by or epoch != self.epoch:
+        if epoch != self.epoch or self.intent is None or ref != self.intent["payload"]["intent_id"]:
             return False
-        if self.revoked and not self.attempts and self.grant and self.grant == self.issued:
-            # Definite pre-T2 cancellation. Ambiguous records require reconciliation instead.
-            rid = self.decision["payload"]["reservation_id"]
-            if self.allocations.get(rid) == self.reserved and self._approved(self.intent["payload"]):
-                self.pending.remove(ref)
-                self.outbox.remove(ref)
-                self.releases.add(rid)
-                self.reserved = Decimal("0.00")
-                self.audit.append(("REVOKED_BEFORE_CLAIM", rid))
+        if ref not in self.pending or ref not in self.outbox:
+            if (ref in self.pending or (ref in self.outbox and not self.attempts)
+                    or (ref in self.attempts - self.mapped and not self._fenced(ref, epoch))
+                    or (self.reserved and not self.attempts and not self.releases)):
+                self.unknown()
+            return False
+        if self.clock_skew != 0 or self.consumed_by is not None or self.attempt or self.calls:
+            self.unknown()
+            return False
+        if (not self.grant or self.grant != self.issued or self.decision != self.trusted[2]
+                or self.intent != self.trusted[1] or type(self.now) is not int):
+            self.unknown()
+            return False
+        expires = min(self.intent["payload"]["expires_at"], self.decision["payload"]["expires_at"])
+        expired = (self.now >= self.grant.expires
+                   or START + timedelta(milliseconds=self.now) >= datetime.fromisoformat(expires))
+        if self.revoked is True or expired:
+            self._close_ready(ref, "EXPIRED_BEFORE_CLAIM" if expired else "REVOKED_BEFORE_CLAIM")
             return False
         if not self._valid(ref, epoch):
             return False
@@ -280,7 +316,7 @@ class Model:
 
     def _consume(self, event):
         if (not EVENT.is_valid(event) or event["event_type"] != "ExecutionReport"
-                or event["event_id"] in {e["event_id"] for e in self.trusted}
+                or self.intent is None or event["event_id"] in {e["event_id"] for e in self.trusted}
                 or not self._linked() or event["causation_id"] != self.grant.decision_event):
             return "QUARANTINE"
         p = event["payload"]
@@ -291,16 +327,20 @@ class Model:
         if ((e in self.events and self.events[e] != event)
                 or (m in self.messages and self.messages[m] != message)):
             if p["event_kind"] == "FILL":
-                self.disputes.setdefault(p["execution_id"], economics(p))
+                self._dispute(p)
             return "QUARANTINE"
         if p["event_kind"] == "FILL":
             key = p["source"], p["execution_id"]
-            if key not in self.fills and any(
-                    (p["source"], x) not in self.fills for x in self.disputes):
+            if key not in self.fills and (self.unresolved or self.awaiting):
+                self.awaiting.setdefault(key, economics(p))
                 return "QUARANTINE"
             result = self._book(economics(p))
+            if result == "EXECUTION_CONFLICT":
+                self._dispute(p)
             if result not in ("BOOKED", "DUPLICATE"):
                 return result
+            if result == "BOOKED":
+                self.callback_fills.add(p["execution_id"])
         elif p["event_kind"] == "STATUS":
             result = "STATUS"
         else:
@@ -309,8 +349,40 @@ class Model:
         self.messages[m] = message
         return result
 
+    def _dispute(self, p):
+        x = p["execution_id"]
+        self.unresolved.add(x)
+        self.disputes.setdefault(x, economics(p))
+
+    def unsupported_assignment(self, event, *, source):
+        """Synthetic raw notice only. Never convert an assignment into a trade."""
+        if ((event.get("environment"), event.get("account"), source) != SCOPE[:3]
+                or event.get("account_id", SCOPE[1]) != SCOPE[1]
+                or event.get("source", source) != source):
+            return "QUARANTINE"
+        original = event.get("event_id")
+        fingerprint = digest(event)
+        self.frozen = True
+        if not isinstance(original, str) or not original:
+            self.audit.append(("ASSIGNMENT_ID_MISSING", fingerprint))
+            return "QUARANTINE"
+        key = (*SCOPE[:3], original)
+        if key not in self.assignments:
+            self.assignments[key] = fingerprint
+            self.alarms.add(("UNSUPPORTED_ASSIGNMENT", key))
+            reason = "UNSUPPORTED_ASSIGNMENT"
+        elif self.assignments[key] == fingerprint:
+            reason = "DUPLICATE"
+        else:
+            reason = "ASSIGNMENT_CONFLICT"
+            self.alarms.add((reason, key))
+        self.audit.append((reason, key, fingerprint))
+        return "QUARANTINE"
+
     def fill(self, event, *, abort=False):
         """Authenticated local stream, full envelope only. H5 leaves the oldest delivery pending."""
+        if isinstance(event, dict) and "assigned_contracts" in event and "payload" not in event:
+            return self.unsupported_assignment(event, source=SCOPE[2])
         if (not isinstance(event, dict) or not isinstance(event.get("payload"), dict)
                 or (event.get("environment"), event.get("account_id"),
                     event["payload"].get("source")) != SCOPE[:3]):

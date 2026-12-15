@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 
+from journal_fixture import journal_fixture
 from recovery import Source, reconcile
 from simulator import CHAIN, Model, ORDER, REF, economics, scenario
 from test_vectors import read
@@ -50,8 +51,8 @@ def source(b, count=2):
             for i, p in zip((8, 11), [P1, COLLISION][:count])]
     totals = dict(qty=count*4, leaves=0 if absent else 10-count*4,
                   cash=["1000.00", "960.00", "920.00"][count], unsettled="0.00")
-    return Source(tuple(range(1, 14)), b.outcome_at, 13, 13, b.revision, b.outcome, rows,
-                  totals, "ABSENT" if absent else "OPEN")
+    return journal_fixture(Source(tuple(range(1, 14)), b.outcome_at, 13, 13, b.revision,
+                                  b.outcome, rows, totals, "ABSENT" if absent else "OPEN"))
 
 
 def disputed():
@@ -121,17 +122,19 @@ def test_cumulative_and_preexisting_reserve_error():
     assert state(b) == (960, 4, 29, 1)
 
 
-def test_independent_proof_then_replay_and_immutable_alias():
+def test_only_first_confirmed_at_cut():
     b = disputed()
     one = source(b, 1)
     assert reconcile(b, one, one.packet()) == "MATCHED"
     assert state(b) == (960, 4, 60, 1) and b.frozen
     assert b.fill(LATE) == "QUARANTINE"
     assert b.fill(event(8, 28, "unrelated")) == "QUARANTINE"
+    assert state(b) == (960, 4, 60, 1)
+
+
+def test_independent_proof_then_replay_and_immutable_alias():
+    b = disputed()
     two = source(b)
-    two.committed += (14,)
-    two.barrier = two.watermark = 14
-    two.snapshot = "snap2"
     packet = two.packet()
     for _ in range(3):
         assert reconcile(b, two, packet) == "MATCHED"
@@ -246,6 +249,7 @@ def test_proven_terminal_release_once(terminal, count):
     b = start(sealed=terminal == "ABSENT")
     src = source(b, count)
     src.status = terminal
+    journal_fixture(src)
     for _ in range(3):
         assert reconcile(b, src, src.packet()) == "MATCHED"
         assert b.reserved == 0 and len(b.releases) == 1
@@ -347,6 +351,7 @@ def test_independent_rows_must_prove_two_distinct_matches(fault):
     else:
         second["economics"][fault] = dict(price="9.99", qty_delta="5", execution_id="fill-5",
                                            fee="1.00", source="other")[fault]
+    journal_fixture(src)  # Recheck economics even with a matching upstream index.
     assert reconcile(b, src, src.packet()) == "HOLD"
     assert state(b) == (960, 4, 60, 1) and b.frozen
 
@@ -373,6 +378,7 @@ def test_sealed_call_prefix(branch):
     else:
         fresh = deepcopy(src)
         fresh.committed, fresh.watermark, fresh.snapshot = (1, 2, 3), 3, "fresh"
+        journal_fixture(fresh)
         assert reconcile(b, src, packet) == reconcile(b, fresh, packet) == "HOLD"
         packet = fresh.packet()
         assert not b.releases and b.reserved == 100
@@ -418,3 +424,60 @@ def test_lock_time_accounting_must_still_match(fault):
         b.allocations.clear()
     assert reconcile(b, src, packet) == "HOLD"
     assert state(b) == (960, 4, 60, 1)
+
+
+@pytest.mark.parametrize("message,conflict", [(25, "QUARANTINE"), (27, "EXECUTION_CONFLICT")])
+def test_open_dispute_survives_alias_and_restart_until_complete_proof(message, conflict):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    bad = event(7, message, "fill-5", price="9.99", source_sequence="4")
+    assert b.fill(bad) == conflict
+    assert b.unresolved == {"fill-5"}
+    b = deepcopy(b)
+    assert b.fill(event(8, 28, "fill-5")) == "DUPLICATE"  # alias, no adjudication
+    later = event(9, 29, "fill-rogue", qty_delta="2", source_sequence="9")
+    assert b.fill(later) == "QUARANTINE"
+    assert state(b) == (960, 4, 60, 1) and b.unresolved == {"fill-5"}
+    assert len(b.events) == len(b.messages) == 2 and not b.releases
+    src = source(b)
+    src.matches[1]["economics"] = economics(later["payload"])
+    src.totals.update(qty=6, leaves=4, cash="940.00")
+    journal_fixture(src)
+    incomplete = src.packet()
+    incomplete[1].pop()
+    assert reconcile(b, src, incomplete) == "HOLD"
+    assert b.unresolved and b.awaiting and state(b) == (960, 4, 60, 1)
+    for _ in range(3):
+        b = deepcopy(b)
+        assert reconcile(b, src, src.packet()) == "MATCHED"
+        assert not b.unresolved and not b.awaiting
+        assert state(b) == (940, 6, 40, 2) and len(b.batches) == 2
+    assert b.fill(later) == "DUPLICATE"
+    assert state(b) == (940, 6, 40, 2)
+
+
+def test_clean_order_can_book_new_fill_directly():
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    assert b.fill(event(9, 29, "fill-rogue", qty_delta="2", source_sequence="9")) == "BOOKED"
+    assert state(b) == (940, 6, 40, 2)
+
+
+@pytest.mark.parametrize("options_only", [True, False])
+def test_unsupported_assignment_is_audited_once_per_delivery(options_only):
+    b = Model(options_only=options_only)
+    notice = dict(environment="SIMULATOR", account="A", event_id="qa-assignment-1",
+                  option="SYNTH-CALL", assigned_contracts="1", claimed_total_contracts="2",
+                  actual_option_position="0")
+    for _ in range(2):
+        b = deepcopy(b)
+        assert b.fill(notice) == "QUARANTINE"
+    assert b.fill(P1) == "QUARANTINE"
+    assert [a[0] for a in b.audit[:2]] == ["UNSUPPORTED_ASSIGNMENT", "DUPLICATE"]
+    assert b.audit[-1] == (P1, "QUARANTINE")
+    assert len(b.assignments) == len(b.alarms) == 1
+    assert not b.inbox and not b.pending and not b.outbox and not b.calls and not b.grant
+    assert state(b) == (1000, 0, 0, 0) and not b.contracts
+    assert b.fill(dict(notice, assigned_contracts="2")) == "QUARANTINE"
+    assert b.audit[-1][0] == "ASSIGNMENT_CONFLICT" and len(b.assignments) == 1
+    assert len(b.alarms) == 2 and not b.batches

@@ -1,0 +1,293 @@
+"""Synthetic H7 proof histories. A restart here copies only the model state."""
+from copy import deepcopy
+
+import pytest
+
+from journal_fixture import journal_fixture
+from recovery import reconcile
+from test_recovery import COLLISION, P1, disputed, source, start, state
+from test_vectors import digest
+
+
+def view(b, count, *, snapshot="read-1", cut=13, barrier=None, second=11, prior=None,
+         status=None, page_size=1):
+    s = source(b, count)
+    s.snapshot, s.page_size = snapshot, page_size
+    s.committed = tuple(range(1, cut + 1))
+    s.watermark, s.barrier = cut, cut if barrier is None else barrier
+    if count == 2:
+        s.matches[1].update(position=second, match=f"match{second}")
+    if status is not None:
+        s.status = status
+    return journal_fixture(s, prior=prior)
+
+
+def hold(b, s, reason=None):
+    before = deepcopy(vars(b))
+    reasons = []
+    assert reconcile(b, s, s.packet(), diagnostics=reasons) == "HOLD"
+    assert len(reasons) == 1
+    if reason:
+        assert reasons == [reason]
+    assert b.frozen
+    for key, value in before.items():
+        if key not in ("frozen", "unknown_since"):
+            assert vars(b)[key] == value, key
+
+
+def accept(b, s, expected):
+    assert reconcile(b, s, s.packet()) == "MATCHED"
+    assert state(b) == expected and b.watermark == s.watermark
+    assert len(b.batches) == expected[-1]
+
+
+OPEN = (1000, 0, 100, 0)
+ONE = (960, 4, 60, 1)
+TWO = (920, 8, 20, 2)
+
+
+@pytest.mark.parametrize("terminal", ["CANCELLED", "REJECTED"])
+@pytest.mark.parametrize("snapshot", ["read-1", "another"])
+def test_open_cannot_change_at_fixed_cut(terminal, snapshot):
+    b = start()
+    old = view(b, 0)
+    accept(b, old, OPEN)
+    b = deepcopy(b)
+    hold(b, view(b, 0, snapshot=snapshot, status=terminal))
+    assert not b.releases and state(b) == OPEN
+
+
+@pytest.mark.parametrize("snapshot,cut", [("read-1", 13), ("another", 13), ("another", 14)])
+def test_no_retroactive_second_fill(snapshot, cut):
+    b = disputed()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    b = deepcopy(b)
+    hold(b, view(b, 2, snapshot=snapshot, cut=cut, prior=old))
+    assert state(b) == ONE
+
+
+@pytest.mark.parametrize("cut", [13, 14])
+def test_unchanged_balances_do_not_prove_unchanged_history(cut):
+    b = start()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    changed = view(b, 1, snapshot="new", cut=cut, prior=old)
+    changed.matches[0]["match"] = "different-match"
+    hold(b, journal_fixture(changed, prior=old))
+    assert state(b) == ONE
+
+
+def test_extension_preserves_non_economic_prefix_as_well():
+    b = start()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    # Forgetting the original barrier changes record 13 to a marker.
+    hold(b, view(b, 2, snapshot="new", cut=15, second=14))
+    later = view(b, 2, snapshot="new", cut=15, second=14, prior=old)
+    assert later.records[:13] == old.records
+    for _ in range(3):
+        b = deepcopy(b)
+        accept(b, later, TWO)
+    assert len(b.confirmations) == 2
+
+
+def test_repage_requires_a_distinct_snapshot_and_preserves_every_old_pin():
+    b = start()
+    old = view(b, 2)
+    accept(b, old, TWO)
+    hold(b, view(b, 2, page_size=2), "SNAPSHOT_REBOUND")
+    repaged = view(b, 2, snapshot="read-2", page_size=2)
+    assert old.packet()[0]["counts"]["fills"] == (2, 2)
+    assert repaged.packet()[0]["counts"]["fills"] == (1, 2)
+    accept(b, repaged, TWO)
+    b = deepcopy(b)
+    accept(b, old, TWO)
+    hold(b, view(b, 2, page_size=2), "SNAPSHOT_REBOUND")
+    pins = list(b.confirmations.values())
+    assert len(pins) == 2 and pins[0].manifest != pins[1].manifest
+    assert pins[0].business == pins[1].business
+
+
+def test_id_cannot_be_reused_even_for_a_consistent_extension():
+    b = start()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    hold(b, view(b, 2, cut=15, second=14, prior=old))
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("generation", "journal-2"), ("query", "open-only"), ("snapshot", ""),
+    ("scope", ("SIMULATOR", "B", "LOCAL_SIM", "sim1")),
+    ("scope", ("SIMULATOR", "A", "LOCAL_SIM", "sim2")),
+    ("scope", ("PAPER", "A", "LOCAL_SIM", "sim1")),
+    ("version", 1), ("applied", None), ("anchor", None), ("records", ()),
+])
+def test_missing_or_foreign_context(field, bad):
+    b = start()
+    s = view(b, 2)
+    setattr(s, field, bad)
+    hold(b, s)
+
+
+@pytest.mark.parametrize("fault", ["missing", "future", "behind", "generation", "float"])
+def test_every_projection_must_be_exactly_at_cut(fault):
+    b = start(sealed=True)
+    s = view(b, 0, cut=3)
+    if fault == "missing":
+        del s.applied["fills"]
+    else:
+        s.applied["fills"] = ("other" if fault == "generation" else s.generation,
+                              {"future": 4, "behind": 2, "generation": 3, "float": 3.0}[fault])
+    hold(b, s)
+
+
+@pytest.mark.parametrize("field", ["outcome_at", "barrier", "watermark", "match",
+                                   "committed", "record", "status_at"])
+@pytest.mark.parametrize("invalid", ["boolean", "float", "fraction", "zero", "negative", "text"])
+def test_only_integer_log_positions(field, invalid):
+    b = start()
+    s = view(b, 2, status="CANCELLED")
+    value = {"committed": 1, "record": 1, "match": 11}.get(field, getattr(s, field, None))
+    bad = {"boolean": True, "float": float(value), "fraction": value - 0.5,
+           "zero": 0, "negative": -1, "text": str(value)}[invalid]
+    if field == "committed":
+        s.committed = (bad, *s.committed[1:])
+    elif field == "record":
+        s.records[0]["position"] = bad
+        s.anchor = digest(s.records)
+    elif field == "match":
+        s.matches[1]["position"] = bad
+        journal_fixture(s)
+    else:
+        setattr(s, field, bad)
+    hold(b, s)
+
+
+def test_fractional_seal_barrier_cannot_release():
+    b = start(sealed=True)
+    hold(b, view(b, 0, cut=3, barrier=2.5), "INVALID_POSITION")
+    assert not b.releases and state(b) == OPEN
+
+
+@pytest.mark.parametrize("pos", [7, 8, 11, 12, 13])
+@pytest.mark.parametrize("field", ["kind", "identity", "content"])
+def test_rehashed_source_must_resolve_reference(pos, field):
+    b = start()
+    s = view(b, 2, status="CANCELLED")
+    s.records[pos - 1][field] = "unrelated"
+    s.anchor = digest(s.records)
+    hold(b, s)
+
+
+@pytest.mark.parametrize("pos", [7, 8, 10, 14])
+def test_wrong_match_reference(pos):
+    b = start()
+    hold(b, view(b, 2, barrier=10, second=pos))
+
+
+@pytest.mark.parametrize("pos", [11, 13])
+def test_new_independent_match_after_barrier_through_cut_is_valid(pos):
+    b = start()
+    s = view(b, 2, barrier=10, second=pos)
+    accept(b, s, TWO)
+    accept(deepcopy(b), s, TWO)
+
+
+def test_post_barrier_match_does_not_validate_pre_barrier_callback():
+    b = disputed()
+    hold(b, view(b, 2, barrier=10), "CALLBACK_BEFORE_MATCH")
+    assert state(b) == ONE
+    # A later record cannot retroactively validate an X already disputed but absent at W.
+    old = view(b, 1)
+    accept(b, old, ONE)
+    hold(b, view(b, 2, snapshot="next", cut=15, second=14, prior=old))
+
+
+def test_new_dispute_requires_a_new_barrier_after_previous_cut():
+    b = start()
+    old = view(b, 2, barrier=10)
+    accept(b, old, TWO)
+    assert b.fill(P1) == "DUPLICATE"
+    assert b.fill(COLLISION) == "QUARANTINE"
+    hold(b, old)
+    hold(b, view(b, 2, snapshot="another", barrier=10), "NEW_BARRIER_REQUIRED")
+    fresh = view(b, 2, snapshot="fresh", cut=14, prior=old)
+    accept(b, fresh, TWO)
+
+
+def test_new_terminal_record_after_cut_releases_only_once():
+    b = start()
+    old = view(b, 0)
+    accept(b, old, OPEN)
+    later = view(b, 0, snapshot="new", cut=15, status="CANCELLED", prior=old)
+    for _ in range(3):
+        accept(b, later, (1000, 0, 0, 0))
+    assert sum(entry[0] == "RELEASE" for entry in b.audit) == 1
+    hold(b, view(b, 0, snapshot="reopened", cut=16, prior=later))
+
+
+def test_no_post_seal_matches_even_after_barrier():
+    b = start(sealed=True)
+    s = view(b, 0, barrier=3)
+    s.matches = view(start(), 1).matches
+    hold(b, journal_fixture(s), "MATCH_AFTER_SEAL")
+    assert not b.releases and state(b) == OPEN
+
+
+@pytest.mark.parametrize("missing", ["table", "audit", "old-version"])
+def test_restart_with_missing_evidence_must_not_infer_history(missing):
+    b = start()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    b = deepcopy(b)
+    if missing == "table":
+        b.confirmations.clear()
+    elif missing == "audit":
+        b.audit.clear()
+    else:
+        b.audit = [("H7", digest(old.packet()), 13)]
+        del b.confirmations
+    hold(b, view(b, 2, snapshot="new", cut=15, second=14, prior=old))
+
+
+def test_failed_commit_cannot_pin_a_new_snapshot():
+    b = start()
+    old = view(b, 1)
+    accept(b, old, ONE)
+    new = view(b, 2, snapshot="new", cut=15, second=14, prior=old)
+    before = deepcopy(vars(b))
+    with pytest.raises(RuntimeError, match="H5"):
+        reconcile(b, new, new.packet(), abort=True)
+    assert vars(b) == before
+    accept(b, new, TWO)
+
+
+def test_same_generation_second_cut_may_confirm_a_post_barrier_append():
+    b = start()
+    first = view(b, 1, cut=10)
+    accept(b, first, ONE)
+    later = view(b, 2, snapshot="after", barrier=10, prior=first)
+    accept(b, later, TWO)
+    accept(deepcopy(b), later, TWO)
+
+
+@pytest.mark.parametrize("fault", ["identity", "basis", "row"])
+def test_source_layout_must_project_the_same_business_streams(fault):
+    from recovery import Source
+
+    class InconsistentSource(Source):
+        def packet(self):
+            manifest, pages = super().packet()
+            if fault == "identity":
+                manifest["snapshot"] = "other"
+            elif fault == "basis":
+                pages[-1]["generation"] = "other"
+            else:
+                pages[-2]["rows"][0][1] = "1.00"
+            manifest["hashes"] = [digest(p) for p in pages]
+            return manifest, pages
+
+    b = start()
+    s = InconsistentSource(**vars(view(b, 2)))
+    hold(b, s)

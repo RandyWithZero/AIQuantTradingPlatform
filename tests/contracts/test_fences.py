@@ -232,3 +232,45 @@ def test_revocation_before_claim_stops_ready_once():
     b.revoked = False
     assert b.receive(ORDER) == "REPLAY" and not b.claim_attempt(REF, 1)
     assert len(b.releases) == 1 and not b.reserved and not b.calls and not b.consumed_by
+
+
+@pytest.mark.parametrize("now", [60000, 60001])
+def test_h2_expired_before_attempt_releases_once(now):
+    b = Model()
+    assert b.receive(ORDER) == "NEW"
+    b.now = b.quote_at = b.positions_at = now
+    for _ in range(2):
+        b = deepcopy(b)
+        assert not b.claim_attempt(REF, 1)
+        assert b.receive(ORDER) == "REPLAY"
+        assert not b.pending and not b.outbox and b.reserved == 0
+        assert not b.calls and not b.orders and not b.batches and not b.consumed_by
+        assert not b.attempts and len(b.releases) == 1
+        assert b.audit == [("EXPIRED_BEFORE_CLAIM", b.decision["payload"]["reservation_id"])]
+
+
+@pytest.mark.parametrize("uncertain", [
+    dict(clock_skew=1), dict(grant=None), dict(consumed_by="other"), dict(calls=1),
+    dict(attempts={REF}), dict(allocations={}), dict(outbox=set()), dict(pending=set()),
+])
+def test_h2_no_release_without_complete_negative_evidence(uncertain):
+    b = Model()
+    b.receive(ORDER)
+    b.now = b.quote_at = b.positions_at = 60001
+    vars(b).update(uncertain)
+    assert not b.claim_attempt(REF, 1)
+    assert b.frozen and not b.releases and b.reserved == 100
+
+
+@pytest.mark.parametrize("dispatch", [False, True])
+def test_expiry_after_attempt_never_uses_ready_cleanup(dispatch):
+    b = claimed()
+    b.now = b.quote_at = b.positions_at = 60001
+    if dispatch:
+        assert b.dispatch(b.attempt) == "UNKNOWN"
+    for _ in range(2):
+        b = deepcopy(b)
+        assert not b.claim_attempt(REF, 1)
+        assert b.receive(ORDER) == "REPLAY"
+        assert b.frozen and b.reserved == 100 and not b.releases
+        assert b.consumed_by == b.attempt.attempt_id
