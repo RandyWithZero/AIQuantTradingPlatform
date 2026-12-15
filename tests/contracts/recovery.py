@@ -3,7 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 
-from simulator import CallbackLink, SCOPE
+from simulator import CallbackLink, DeliveryReceipt, SCOPE
 from test_vectors import CHAIN, EVENT, digest
 
 
@@ -87,11 +87,12 @@ class Source:
 
 def callback_bounds(book):
     """Recover per-X bounds from committed deliveries, including repeats and held fills."""
-    if (type(getattr(book, "callback_proof_version", None)) is not int
-            or book.callback_proof_version != 1 or not hasattr(book, "callback_links")):
+    if (not book.has_callback_evidence()
+            or not all(map(position, book.delivery_receipts))
+            or not all(map(position, book.callback_links))):
         raise Hold("MISSING_CALLBACK_HISTORY")
     first = {}
-    revision = linked = cut = 0
+    revision = linked = delivered = cut = 0
     known = {digest((k, asdict(v))): v for k, v in book.confirmations.items()}
     receipts = set()
     for ordinal, entry in enumerate(book.audit, 1):
@@ -107,12 +108,27 @@ def callback_bounds(book):
             continue
         if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
             revision += 1
-        if len(entry) == 2:  # No new timing constraint for a duplicate or unbound input.
+        # Determine the requirement from the original transaction, never from row length
+        # or a later observation of this execution. A missing link cannot become optional.
+        receipt = book.delivery_receipts.get(ordinal)
+        if (not isinstance(receipt, DeliveryReceipt) or type(receipt.mapped) is not bool
+                or (receipt.accepted is None and receipt.mapped)
+                or (receipt.accepted is not None and receipt.accepted != book.attempt)
+                or receipt != DeliveryReceipt.capture(ordinal, revision, receipt.accepted,
+                                                       receipt.mapped, event, result)):
+            raise Hold("INVALID_DELIVERY_RECEIPT")
+        delivered += 1
+        if not receipt.needs_link(event, result, book.trusted):
+            if len(entry) != 2 or ordinal in book.callback_links:
+                raise Hold("UNEXPECTED_CALLBACK_LINK")
             continue
+        if len(entry) == 2:
+            raise Hold("MISSING_CALLBACK_HISTORY")
         link = book.callback_links.get(ordinal)
-        if (len(entry) != 3 or not isinstance(link, CallbackLink) or entry[2] != link
-                or not position(link.ordinal) or type(link.revision) is not int
-                or link != CallbackLink.capture(ordinal, revision, event)):
+        expected = CallbackLink.capture(ordinal, revision, event)
+        if (len(entry) != 3 or any(not isinstance(value, CallbackLink)
+                                   or not position(value.ordinal) or type(value.revision) is not int
+                                   or value != expected for value in (entry[2], link))):
             raise Hold("INVALID_CALLBACK_LINK")
         if link.execution is not None:
             first.setdefault(link.execution, (revision, cut))
@@ -121,7 +137,8 @@ def callback_bounds(book):
     if receipts != known.keys() or book.watermark != cut:
         raise Hold("MISSING_HISTORY")
     if (type(book.revision) is not int or revision != book.revision
-            or linked != len(book.callback_links) or not required.issubset(first)
+            or delivered != len(book.delivery_receipts) or linked != len(book.callback_links)
+            or not required.issubset(first)
             or any(i not in book.callback_links or book.callback_links[i].execution is not None
                    for i in book.order_conflicts)):
         raise Hold("MISSING_CALLBACK_HISTORY")

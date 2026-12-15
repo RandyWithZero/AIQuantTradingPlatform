@@ -444,3 +444,166 @@ def test_a_previously_confirmed_barrier_does_not_cover_a_later_callback():
     damaged.audit[0] = (*damaged.audit[0][:2], 13)
     hold(damaged, full, "MISSING_HISTORY")
     accept(b, full, TWO)
+
+
+def remove_link(b, ordinal, missing):
+    if missing in ("audit", "both"):
+        b.audit[ordinal - 1] = b.audit[ordinal - 1][:2]
+    if missing in ("index", "both"):
+        del b.callback_links[ordinal]
+
+
+@pytest.mark.parametrize("missing", ["both", "index", "audit", "intact"])
+@pytest.mark.parametrize("repeat", [1, 3])
+def test_first_dispute_link_cannot_be_replaced_by_redelivery(missing, repeat):
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    seed = view(b, 1, cut=9, snapshot="seed")
+    accept(b, seed, ONE)
+    assert b.fill(COLLISION) == "QUARANTINE"
+    assert b.callback_links[3].revision == 1
+    short = view(b, 1, cut=10, prior=seed)
+    for _ in range(repeat):
+        b = deepcopy(b)
+        assert b.fill(COLLISION) == "QUARANTINE"
+    assert b.callback_links[4].revision == 2
+    remove_link(b, 3, missing)
+    original = deepcopy(b.audit)
+    reason = {"intact": "CALLBACK_BEFORE_MATCH", "index": "INVALID_CALLBACK_LINK",
+              "audit": "MISSING_CALLBACK_HISTORY", "both": "MISSING_CALLBACK_HISTORY"}[missing]
+    for cut in (13, 15):
+        b = deepcopy(b)
+        s = view(b, 2, cut=cut, prior=short, snapshot=f"full-{cut}")
+        hold(b, s, reason)
+        assert b.watermark == 9 and len(b.confirmations) == 1
+        assert b.audit == original and b.unresolved == {"fill-5-other"}
+        assert state(b) == ONE and not b.releases
+        short = s
+
+
+def test_missing_link_cannot_be_repaired_by_a_fresh_callback_or_barrier():
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    seed = view(b, 1, cut=9, snapshot="seed")
+    accept(b, seed, ONE)
+    assert b.fill(COLLISION) == "QUARANTINE"
+    prior = view(b, 1, cut=10, prior=seed)
+    remove_link(b, 3, "both")
+    damaged = deepcopy(b.audit[2])
+    for cut in (13, 14, 15):
+        b = deepcopy(b)
+        assert b.fill(COLLISION) == "QUARANTINE"
+        prior = view(b, 2, cut=cut, prior=prior, snapshot=f"renew-{cut}")
+        hold(b, prior, "MISSING_CALLBACK_HISTORY")
+        assert b.audit[2] == damaged and 3 not in b.callback_links
+        assert state(b) == ONE and b.watermark == 9 and len(b.confirmations) == 1
+        assert b.unresolved == {"fill-5-other"}
+
+
+@pytest.mark.parametrize("kind", ["pre-map", "booked", "price", "status", "waiting"])
+def test_missing_link_on_any_required_delivery_blocks_even_a_consistent_source(kind):
+    from test_recovery import CHAIN, LATE, event
+
+    b = start(ack=kind != "pre-map")
+    if kind == "pre-map":
+        assert b.fill(P1) == b.fill(P1) == "QUARANTINE"
+        ordinal = 1
+    else:
+        assert b.fill(P1) == "BOOKED"
+        if kind == "booked":
+            assert b.fill(P1) == "DUPLICATE"
+            ordinal = 1
+        elif kind == "status":
+            clash = dict(CHAIN[3], event_id=P1["event_id"])
+            assert b.fill(clash) == b.fill(clash) == "QUARANTINE"
+            ordinal = 2
+        else:
+            bad = event(7, 27, "fill-5", price="9.99")
+            assert b.fill(bad) == "EXECUTION_CONFLICT"
+            if kind == "waiting":
+                assert b.fill(LATE) == b.fill(LATE) == "QUARANTINE"
+                ordinal = 3
+            else:
+                assert b.fill(bad) == "EXECUTION_CONFLICT"
+                ordinal = 2
+    s = view(b, 2)
+    accept(deepcopy(b), s, TWO)
+    remove_link(b, ordinal, "both")
+    hold(deepcopy(b), s, "MISSING_CALLBACK_HISTORY")
+
+
+@pytest.mark.parametrize("fault", ["legacy", "table", "receipt", "wrong-row", "event", "result"])
+def test_receipt_protects_intake_context_and_original_disposition(fault):
+    b = disputed()
+    s = view(b, 2)
+    remove_link(b, 2, "both")
+    if fault == "legacy":
+        b.callback_proof_version = 1
+    elif fault == "table":
+        del b.delivery_receipts
+    elif fault == "receipt":
+        del b.delivery_receipts[2]
+    elif fault == "wrong-row":
+        b.delivery_receipts[2] = b.delivery_receipts[3]
+    elif fault == "event":
+        b.audit[1][0]["causation_id"] = P1["event_id"]
+    else:
+        b.audit[1] = (b.audit[1][0], "DUPLICATE")
+    hold(deepcopy(b), s)
+
+
+def test_unbound_then_valid_delivery_and_duplicate_do_not_require_spurious_links():
+    from test_recovery import CHAIN, event
+
+    b = start()
+    wrong_cause = dict(P1, causation_id=CHAIN[0]["event_id"])
+    wrong_intent = event(5, 25, "fill-5", intent_id=CHAIN[0]["payload"]["signal_id"])
+    for bad in (wrong_cause, wrong_intent):
+        assert b.fill(bad) == "QUARANTINE"
+    assert not b.events and not b.messages and not b.callback_links
+    assert b.fill(CHAIN[3]) == "STATUS"
+    assert b.fill(P1) == "BOOKED"
+    assert b.fill(P1) == "DUPLICATE"
+    assert b.fill(event(7, 27, "fill-5")) == "DUPLICATE"
+    assert [len(entry) for entry in b.audit] == [2, 2, 2, 3, 2, 2]
+    assert set(b.callback_links) == {4}
+    s = view(b, 2)
+    accept(deepcopy(b), s, TWO)
+    b.callback_links[5] = b.callback_links[4]
+    hold(b, s, "UNEXPECTED_CALLBACK_LINK")
+
+
+def test_delivery_before_acceptance_does_not_gain_a_binding_on_recovery():
+    from simulator import Model, ORDER, REF
+
+    b = Model()
+    assert b.receive(ORDER) == "NEW" and b.claim_attempt(REF, 1)
+    assert b.fill(P1) == "QUARANTINE"
+    assert b.delivery_receipts[1].accepted is None and not b.callback_links
+    assert b.gateway(REF, 1, b.attempt) == "STALE_FENCE"
+    assert b.seal(b.attempt, authorized=True)
+    accept(deepcopy(b), view(b, 0, cut=3), (1000, 0, 0, 0))
+
+
+def test_unmapped_status_keeps_its_original_binding_after_recovery():
+    from test_recovery import CHAIN
+
+    b = start(ack=False)
+    assert b.fill(CHAIN[3]) == "QUARANTINE"
+    assert not b.delivery_receipts[1].mapped and not b.callback_links
+    s = view(b, 1)
+    accept(b, s, ONE)
+    assert b.fill(CHAIN[3]) == "STATUS"
+    assert b.delivery_receipts[3].mapped and not b.callback_links
+    accept(deepcopy(b), s, ONE)
+
+
+def test_replay_cannot_overwrite_a_receipt_after_truncated_audit():
+    b = start()
+    assert b.fill(P1) == "BOOKED" and b.fill(COLLISION) == "QUARANTINE"
+    b.audit.pop()
+    original = deepcopy((b.delivery_receipts, b.callback_links))
+    assert b.fill(COLLISION) == "QUARANTINE"
+    assert b.frozen and b.inbox == [COLLISION]
+    assert (b.delivery_receipts, b.callback_links) == original
+    hold(b, view(b, 2))

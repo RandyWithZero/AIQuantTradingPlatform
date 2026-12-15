@@ -1,6 +1,6 @@
 """Sequential contract oracle for one synthetic universe. No I/O or service code."""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -10,6 +10,7 @@ ORDER = CHAIN[1]["payload"]
 REF = ORDER["intent_id"]
 START = datetime.fromisoformat(CHAIN[2]["occurred_at"])
 SCOPE = ("SIMULATOR", "A", "LOCAL_SIM", "sim1")
+CALLBACK_PROOF_VERSION = 2
 
 
 def scenario(qty="10", limit="10.00"):
@@ -52,8 +53,50 @@ class Attempt:
 
 
 @dataclass(frozen=True)
+class DeliveryReceipt:
+    """Local facts at intake, independent of the optional execution link."""
+    accepted: Attempt | None
+    mapped: bool
+    fingerprint: str
+
+    @classmethod
+    def capture(cls, ordinal, revision, accepted, mapped, event, result):
+        binding = asdict(accepted) if accepted else None
+        return cls(accepted, mapped, digest((SCOPE, ordinal, revision, binding, mapped, event, result)))
+
+    def needs_link(self, event, result, trusted):
+        # An unmapped but accepted fill still establishes a timing constraint.
+        if not bound_report(event, self.accepted, trusted):
+            if result != "QUARANTINE":
+                raise ValueError("unbound delivery accepted")
+            return False
+        fill = event["payload"]["event_kind"] == "FILL"
+        if result == "QUARANTINE":
+            return fill or self.mapped
+        if not self.mapped:
+            raise ValueError("unmapped delivery accepted")
+        if fill and result in ("BOOKED", "EXECUTION_CONFLICT"):
+            return True
+        if ((fill and result == "DUPLICATE")
+                or (event["payload"]["event_kind"] == "STATUS" and result == "STATUS")):
+            return False
+        raise ValueError("inconsistent delivery result")
+
+
+def bound_report(event, ticket, trusted):
+    if (ticket is None or ticket.scope != SCOPE or not EVENT.is_valid(event)
+            or event["event_type"] != "ExecutionReport"
+            or event["event_id"] in {e["event_id"] for e in trusted}
+            or event["causation_id"] != ticket.grant.decision_event):
+        return False
+    p = event["payload"]
+    return ((event["environment"], event["account_id"], p["source"]) == SCOPE[:3]
+            and p["intent_id"] == p["client_order_ref"] == ticket.ref)
+
+
+@dataclass(frozen=True)
 class CallbackLink:
-    """Local v1 evidence. Keep the original delivery and its position in the audit."""
+    """Keep the original delivery and its position in the audit."""
     ordinal: int
     revision: int
     execution: str | None
@@ -105,7 +148,8 @@ class Model:
         self.watermark = self.revision = 0
         self.confirmations = {}  # Committed H7 proof per scoped snapshot ID.
         self.callback_fills = set()
-        self.callback_proof_version = 1
+        self.callback_proof_version = CALLBACK_PROOF_VERSION
+        self.delivery_receipts = {}
         self.callback_links = {}
         self.order_conflicts = set()  # Delivery ordinals, independent of execution IDs.
         self.absent_disputes = set()
@@ -342,16 +386,11 @@ class Model:
         self.reserved -= qty * limit
         return "BOOKED"
 
-    def _consume(self, event):
-        if (not EVENT.is_valid(event) or event["event_type"] != "ExecutionReport"
-                or self.intent is None or event["event_id"] in {e["event_id"] for e in self.trusted}
-                or not self._linked(require_mapping=False)
-                or event["causation_id"] != self.grant.decision_event):
+    def _consume(self, event, accepted, mapped):
+        if not bound_report(event, accepted, self.trusted):
             return "QUARANTINE"
         p = event["payload"]
-        if not p["intent_id"] == p["client_order_ref"] == self.attempt.ref:
-            return "QUARANTINE"
-        if self.attempt.ref not in self.mapped:
+        if not mapped:
             if p["event_kind"] == "FILL":
                 self._hold_fill(event)
             return "QUARANTINE"
@@ -362,7 +401,6 @@ class Model:
             if p["event_kind"] == "FILL":
                 self._dispute(event)
             else:
-                self._link_callback(event)
                 self.order_conflicts.add(len(self.audit) + 1)
             return "QUARANTINE"
         if p["event_kind"] == "FILL":
@@ -377,7 +415,6 @@ class Model:
                 return result
             if result == "BOOKED":
                 self.callback_fills.add(p["execution_id"])
-                self._link_callback(event, booked=True)
         elif p["event_kind"] == "STATUS":
             result = "STATUS"
         else:
@@ -386,19 +423,11 @@ class Model:
         self.messages[m] = message
         return result
 
-    def _link_callback(self, event, *, booked=False):
-        # Only a quarantine or conflict advances the revision in the enclosing transaction.
-        ordinal = len(self.audit) + 1
-        revision = self.revision if booked else self.revision + 1
-        self.callback_links[ordinal] = CallbackLink.capture(ordinal, revision, event)
-
     def _hold_fill(self, event):
-        self._link_callback(event)
         p = event["payload"]
         self.awaiting.setdefault((p["source"], p["execution_id"]), economics(p))
 
     def _dispute(self, event):
-        self._link_callback(event)
         p = event["payload"]
         x = p["execution_id"]
         self.unresolved.add(x)
@@ -438,20 +467,35 @@ class Model:
                     event["payload"].get("source")) != SCOPE[:3]):
             return "QUARANTINE"  # Separate intake log outside the simulated account.
         self.inbox.append(deepcopy(event))
-        if (getattr(self, "callback_proof_version", None) != 1
-                or not isinstance(getattr(self, "callback_links", None), dict)):
-            self.unknown()
-            return "QUARANTINE"
         while self.inbox:
+            ordinal = len(self.audit) + 1
+            if (not self.has_callback_evidence() or ordinal in self.delivery_receipts
+                    or ordinal in self.callback_links):
+                self.unknown()
+                return "QUARANTINE"
             tx = deepcopy(self)
             item = tx.inbox.pop(0)
-            result = tx._consume(item)
+            accepted = tx.attempt if tx._linked(require_mapping=False) else None
+            mapped = accepted is not None and accepted.ref in tx.mapped
+            result = tx._consume(item, accepted, mapped)
             if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
                 tx.frozen = True
                 tx.revision += 1
-            link = tx.callback_links.get(len(tx.audit) + 1)
-            tx.audit.append((item, result, link) if link else (item, result))
+            receipt = DeliveryReceipt.capture(ordinal, tx.revision, accepted, mapped, item, result)
+            tx.delivery_receipts[ordinal] = receipt
+            if receipt.needs_link(item, result, tx.trusted):
+                link = CallbackLink.capture(ordinal, tx.revision, item)
+                tx.callback_links[ordinal] = link
+                tx.audit.append((item, result, link))
+            else:
+                tx.audit.append((item, result))
             if abort:
                 raise RuntimeError("H5 before commit")
             self.__dict__.update(tx.__dict__)
         return result
+
+    def has_callback_evidence(self):
+        return (type(getattr(self, "callback_proof_version", None)) is int
+                and self.callback_proof_version == CALLBACK_PROOF_VERSION
+                and isinstance(getattr(self, "delivery_receipts", None), dict)
+                and isinstance(getattr(self, "callback_links", None), dict))
