@@ -547,3 +547,104 @@ def test_accepted_order_blocks_new_intent_across_repeated_missing_proof():
         assert b.receive(other) == "ACCOUNT_FROZEN"
         assert b.receive(ORDER) == "REPLAY" and not b.claim_attempt(REF, 1)
         assert b.calls == len(b.orders) == 1 and not b.releases and b.reserved == 100
+
+
+@pytest.mark.parametrize("abort", [True, False], ids=["H5", "H6"])
+@pytest.mark.parametrize("phase", ["before-accept", "before-map", "mapped"])
+def test_intake_binding_survives_restart(phase, abort):
+    if phase == "before-accept":
+        b = Model()
+        assert b.receive(ORDER) == "NEW" and b.claim_attempt(REF, 1)
+    else:
+        b = start(ack=phase == "mapped")
+    if abort:
+        with pytest.raises(RuntimeError, match="H5"):
+            b.fill(P1, abort=True)
+        assert b.inbox == [P1] and not b.delivery_receipts
+        assert b.inbox[0].intake.mapped == (phase == "mapped")
+        if phase == "before-accept":
+            assert b.dispatch(b.attempt) == "RECORDED"
+    else:
+        assert b.fill(P1) == ("BOOKED" if phase == "mapped" else "QUARANTINE")
+    b = deepcopy(b)
+    b.mapped.update(b.orders)
+    b.fill(CHAIN[3])  # A status can drain the queue but cannot change P1's binding.
+    receipt = b.delivery_receipts[1]
+    assert (receipt.accepted is None) == (phase == "before-accept")
+    assert receipt.mapped == (phase == "mapped")
+    assert (1 in b.callback_links) == (phase != "before-accept")
+    assert b.audit[0][1] == ("BOOKED" if receipt.mapped else "QUARANTINE")
+    assert state(b) == ((960, 4, 60, 1) if receipt.mapped else (1000, 0, 100, 0))
+    assert not b.inbox
+
+
+@pytest.mark.parametrize("damage", ["legacy", "changed", "wrong-fact"])
+def test_missing_or_corrupt_pending_binding_cannot_be_reconstructed(damage):
+    from dataclasses import replace
+
+    b = start(ack=False)
+    with pytest.raises(RuntimeError, match="H5"):
+        b.fill(P1, abort=True)
+    if damage == "legacy":
+        b.inbox[0] = dict(b.inbox[0])
+    elif damage == "changed":
+        b.inbox[0]["payload"]["price"] = "9.00"
+    else:
+        b.inbox[0].intake = replace(b.inbox[0].intake, mapped=True)
+    b.mapped.update(b.orders)
+    assert b.fill(CHAIN[3]) == "QUARANTINE"
+    assert b.frozen and len(b.inbox) == 2 and not b.delivery_receipts
+    assert not b.events and not b.messages and state(b) == (1000, 0, 100, 0)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("fault", [
+    "intent", "receipt", "orphan", "watermark", "grant", "callback", "alias", "version",
+])
+def test_incomplete_ready_history_blocks_claim_and_expiry(expired, fault):
+    from dataclasses import replace
+
+    b = Model()
+    assert b.receive(ORDER) == "NEW"
+    if expired:
+        b.now = b.quote_at = b.positions_at = 60001
+    if fault == "intent":
+        b.intent = None
+    elif fault == "receipt":
+        b.delivery_receipts = None
+    elif fault == "orphan":
+        b.audit.append(("RELEASE", b.decision["payload"]["reservation_id"], 13))
+    elif fault == "watermark":
+        b.watermark = 13
+    elif fault == "grant":
+        b.issued = b.grant = replace(b.grant, expires=0)
+    elif fault == "callback":
+        b.callback_fills.add("fill-5")
+    elif fault == "alias":
+        b.events[P1["event_id"]] = P1
+    else:
+        b.callback_proof_version = 2
+    original = deepcopy(b.audit)
+    for _ in range(2):
+        b = deepcopy(b)
+        assert b.claim_attempt(REF, 1) is False
+        assert b.frozen and b.pending == b.outbox == {REF}
+        assert not b.attempts and b.consumed_by is None and not b.calls and not b.orders
+        assert b.reserved == 100 and not b.releases and b.audit == original
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["pending", "committed"])
+def test_mapping_loss_cannot_downgrade_a_mapped_receipt(committed):
+    b = start()
+    if committed:
+        assert b.fill(P1) == "BOOKED"
+    else:
+        with pytest.raises(RuntimeError, match="H5"):
+            b.fill(P1, abort=True)
+    b = deepcopy(b)
+    b.mapped.clear()
+    expected = state(b)
+    before = deepcopy(b.delivery_receipts)
+    assert b.fill(LATE) == "QUARANTINE"
+    assert b.inbox == ([LATE] if committed else [P1, LATE])
+    assert b.frozen and b.delivery_receipts == before and state(b) == expected

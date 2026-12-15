@@ -3,58 +3,13 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 
-from simulator import Hold, SCOPE, callback_bounds, position
+from ledger import Hold, RELEASING, TERMINALS, check_balances, release_proof
+from simulator import SCOPE, callback_bounds, position  # Re-export callback_bounds for review probes.
 from test_vectors import CHAIN, EVENT, digest
 
 
 QUERY = "whole-account-from-genesis"
 STREAMS = ("outcomes", "orders", "fills", "corrections", "positions", "balances", "unsettled")
-TERMINALS = {"CANCELLED", "REJECTED", "EXPIRED", "FILLED"}
-RELEASING = (TERMINALS - {"FILLED"}) | {"ABSENT"}
-
-
-@dataclass(frozen=True)
-class ReleaseProof:
-    reservation_id: str
-    original: Decimal
-    leaves: int
-    amount: Decimal
-    status: str
-    watermark: int
-
-
-def release_proof(book, order, status, watermark):
-    limit = Decimal(order["limit_price"])
-    qty = int(order["qty"])
-    leaves = qty - book.shares  # ABSENT has no source order, but the full local hold.
-    return ReleaseProof(book.attempt.reservation_id, qty * limit, leaves, leaves * limit,
-                        status, watermark)
-
-
-def previously_released(book, order):
-    """Check the old state before staging a new confirmation or changing any fills."""
-    terminal = {digest((key, asdict(pin))): pin for key, pin in book.confirmations.items()
-                if pin.status in RELEASING}
-    rows = [i for i, entry in enumerate(book.audit) if entry[0] == "RELEASE"]
-    if type(book.releases) is not set:
-        raise Hold("INVALID_RELEASE")
-    if not terminal:
-        if rows or book.releases or book.release_proof is not None:
-            raise Hold("ORPHAN_RELEASE")
-        return False
-    # Use the original audit order even when multiple snapshot IDs share one cut.
-    index = next((i for i, row in enumerate(book.audit)
-                  if row[0] == "H7" and row[1] in terminal), None)
-    if index is None or rows != [index + 1]:
-        raise Hold("INVALID_RELEASE")
-    pin = terminal[book.audit[index][1]]
-    proof = release_proof(book, order, pin.status, pin.watermark)
-    rid = proof.reservation_id
-    if (book.releases != {rid} or book.release_proof != proof or book.reserved != 0
-            or proof.amount <= 0 or book.allocations != {rid: proof.original}
-            or book.audit[index + 1] != ("RELEASE", rid, pin.watermark)):
-        raise Hold("INVALID_RELEASE")
-    return True
 
 
 @dataclass(frozen=True)
@@ -65,6 +20,7 @@ class Confirmation:
     business: str
     prefix: str
     status: str
+    executions: tuple
 
 
 @dataclass
@@ -235,7 +191,9 @@ def consistent_history(book, source, manifest):
     lineage = (s.scope, s.generation, s.query)
     key = (*lineage, s.snapshot)
     current = Confirmation(s.watermark, s.revision, digest(manifest), digest(s.streams()),
-                           s.anchor, s.status)
+                           s.anchor, s.status, tuple(
+                               (row["source"], row["execution_id"], digest(row))
+                               for row in (match["economics"] for match in s.matches)))
     if key in book.confirmations and book.confirmations[key] != current:
         raise Hold("SNAPSHOT_REBOUND")
     for previous_key, old in book.confirmations.items():
@@ -267,7 +225,7 @@ def verified(book, source, packet):
         raise Hold("CONTEXT_MISMATCH")
     if not hasattr(book, "confirmations"):
         raise Hold("MISSING_HISTORY")
-    first = callback_bounds(book)
+    first, released = book.check_before_write()
     if book.inbox != []:
         raise Hold("CONTEXT_MISMATCH")
     if not journal_matches(book, source, first):
@@ -280,12 +238,7 @@ def verified(book, source, packet):
         raise Hold("PACKET_MISMATCH")
     verify_pages(source, packet)
     ticket = book.attempt
-    order = book.intents.get(ticket.key)
-    if (order != book.trusted[1]["payload"] or ticket.grant != book.grant or book.grant != book.issued
-            or ticket.reservation_id != book.trusted[2]["payload"]["reservation_id"]
-            or ticket.order_hash != order["intent_hash"]):
-        return False
-    released = previously_released(book, order)
+    order = book.intents[ticket.key]
     consistent_history(book, source, packet[0])
     sealed = book.outcome[0] == "SEALED_UNACCEPTED"
     if sealed:
@@ -334,21 +287,10 @@ def verified(book, source, packet):
     expected = dict(qty=book.shares, leaves=0 if sealed else leaves,
                     cash=str(book.cash), unsettled="0.00")
     proof = release_proof(book, order, source.status, source.watermark)
-    held = Decimal("0.00") if released else proof.amount
-    cost, quantity = Decimal("0.00"), 0
-    for key, row in book.fills.items():
-        qty = int(row["qty_delta"])
-        debit = qty * Decimal(row["price"])
-        if book.batches.get(key) != (debit, -debit):
-            return False
-        cost += debit
-        quantity += qty
+    check_balances(book, order, released)
     if source.totals["cash"] != expected["cash"]:
         raise Hold("CASH_MISMATCH")
-    if (digest(source.totals) != digest(expected) or book.reserved != held or book.cash + cost != 1000
-            or book.allocations != {ticket.reservation_id: proof.original}
-            or set(book.batches) != set(book.fills)
-            or quantity != book.shares or leaves < 0):
+    if digest(source.totals) != digest(expected):
         return False
     # Only a complete and consistent view may resolve a dispute and book a held callback.
     book.absent_disputes.update(pending - seen)
@@ -388,7 +330,7 @@ def reconcile(book, source, packet, *, abort=False, diagnostics=None):
             raise Hold("MISSING_PROOF")
         if not verified(tx, source, packet):
             raise Hold("ACCOUNT_OR_BINDING_MISMATCH")
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as error:
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, ArithmeticError) as error:
         if diagnostics is not None:
             diagnostics.append(str(error) if isinstance(error, Hold) else "MALFORMED_PROOF")
         return "HOLD"

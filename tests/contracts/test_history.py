@@ -744,3 +744,113 @@ def test_expiry_requires_source_status_after_matches(fault):
     if fault != "no-page":
         hold(b, s)
     assert state(b) == OPEN and not b.releases and not b.confirmations
+
+
+@pytest.mark.parametrize("field", ["attempts", "orders", "mapped", "pending", "outbox"])
+@pytest.mark.parametrize("damage", [None, {"foreign"}])
+@pytest.mark.parametrize("cut", [3, 13])
+def test_seal_needs_readable_local_ownership(field, damage, cut):
+    b = start(sealed=True)
+    s = view(b, 0, cut=cut)
+    setattr(b, field, damage)
+    for _ in range(2):
+        b = deepcopy(b)
+        hold(b, s)
+        assert state(b) == OPEN and not b.watermark and not b.releases and not b.confirmations
+
+
+@pytest.mark.parametrize("first", [False, True], ids=["direct", "H7-first"])
+@pytest.mark.parametrize("fault", [
+    "E", "M", "single-M", "E-cancel", "M-cancel", "cash", "batch", "posted", "shares",
+    "releases", "audit", "outcome", "CANCELLED-all", "CANCELLED-key", "EXPIRED-all",
+    "EXPIRED-key", "snapshot-X", "callback-X", "extra-M", "status-E", "mapped",
+])
+def test_inconsistent_local_facts_block_both_writers(fault, first):
+    from test_recovery import CHAIN, LATE, ROGUE, event
+
+    b = start()
+    incoming = LATE
+    assert b.fill(P1) == "BOOKED"
+    s = view(b, 1)
+    if fault in ("E", "M", "single-M", "E-cancel", "M-cancel"):
+        if fault == "single-M":
+            alias = event(7, 27, P1["payload"]["execution_id"])
+        else:
+            s = view(b, 2)
+            accept(b, s, TWO)
+            alias = LATE
+        assert b.fill(alias) == "DUPLICATE"
+        if fault.startswith("E"):
+            del b.events[alias["event_id"]]
+            incoming = event(7, 29, "fill-rogue", qty_delta="2")
+        else:
+            del b.messages[("LOCAL_SIM", alias["payload"]["report_id"])]
+            incoming = ROGUE
+        if fault.endswith("-cancel"):
+            s = view(b, 2, cut=15, snapshot="end", status="CANCELLED", prior=s)
+    elif fault.startswith(("CANCELLED", "EXPIRED")):
+        s = view(b, 1, status=fault.split("-")[0])
+        accept(b, s, (960, 4, 0, 1))
+        b.releases.clear()
+        b.reserved = 60
+        if fault.endswith("-all"):
+            b.release_proof = None
+            b.audit.pop()
+    elif fault == "cash":
+        from decimal import Decimal
+        b.cash -= Decimal("0.01")
+    elif fault == "batch":
+        b.batches.clear()
+    elif fault == "posted":
+        b.batches[next(iter(b.batches))] = (40, -39)
+    elif fault == "shares":
+        b.shares = 3
+    elif fault == "releases":
+        b.releases = None
+    elif fault == "audit":
+        b.audit.append(("RELEASE", b.attempt.reservation_id, 13))
+    elif fault == "outcome":
+        b.outcome_at = None
+    elif fault == "snapshot-X":
+        s = view(b, 2)
+        accept(b, s, TWO)
+        # Even balanced local edits cannot replace a previously confirmed execution.
+        key = ("LOCAL_SIM", LATE["payload"]["execution_id"])
+        b.fills[key]["price"] = "9.00"
+        b.batches[key] = (36, -36)
+        b.cash += 4
+    elif fault == "callback-X":
+        b.fills.clear()
+    elif fault == "extra-M":
+        b.messages[("LOCAL_SIM", "foreign")] = {}
+    elif fault == "status-E":
+        assert b.fill(CHAIN[3]) == "STATUS"
+        del b.events[CHAIN[3]["event_id"]]
+    else:
+        b.mapped.clear()
+    if first:
+        hold(b, s)
+    b = deepcopy(b)
+    original = deepcopy(vars(b))
+    assert b.fill(incoming) == "QUARANTINE"
+    assert b.frozen and b.inbox == [incoming]
+    hold(b, s)
+    for field, value in original.items():
+        if field not in ("inbox", "frozen", "unknown_since"):
+            assert vars(b)[field] == value, field
+
+
+def test_intact_duplicate_alias_allows_terminal_extension_once():
+    from test_recovery import LATE
+
+    b = start()
+    assert b.fill(P1) == "BOOKED"
+    s = view(b, 2)
+    accept(b, s, TWO)
+    assert b.fill(LATE) == "DUPLICATE"
+    end = view(b, 2, cut=15, snapshot="end", status="CANCELLED", prior=s)
+    for _ in range(2):
+        b = deepcopy(b)
+        accept(b, end, (920, 8, 0, 2))
+        assert b.fill(LATE) == "DUPLICATE"
+        assert b.release_proof.amount == 20 and sum(a[0] == "RELEASE" for a in b.audit) == 1

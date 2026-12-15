@@ -4,13 +4,16 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from ledger import Hold, check_balances, previously_released
 from test_vectors import CHAIN, EVENT, POLICY, digest, intent_hash, preview_errors
 
 ORDER = CHAIN[1]["payload"]
 REF = ORDER["intent_id"]
 START = datetime.fromisoformat(CHAIN[2]["occurred_at"])
 SCOPE = ("SIMULATOR", "A", "LOCAL_SIM", "sim1")
-CALLBACK_PROOF_VERSION = 2
+CALLBACK_PROOF_VERSION = 3
+ACCEPT_POSITION = 7
+SEAL_POSITION = 2
 
 
 def scenario(qty="10", limit="10.00"):
@@ -83,6 +86,22 @@ class DeliveryReceipt:
         raise ValueError("inconsistent delivery result")
 
 
+class PendingDelivery(dict):
+    """The original envelope plus immutable intake facts, committed together before H5."""
+
+    def __init__(self, event, sequence, accepted, mapped):
+        super().__init__(deepcopy(event))
+        self.intake = DeliveryReceipt.capture(sequence, 0, accepted, mapped, self, "PENDING")
+
+    def verify(self, sequence, book):
+        fact = self.intake
+        if (fact != DeliveryReceipt.capture(sequence, 0, fact.accepted, fact.mapped, self, "PENDING")
+                or (fact.accepted is not None and book.outcome != ("ACCEPTED", fact.accepted))
+                or (fact.mapped and (fact.accepted is None or fact.accepted.ref not in book.mapped))):
+            raise Hold("INVALID_INTAKE")
+        return fact
+
+
 def bound_report(event, ticket, trusted):
     if (ticket is None or ticket.scope != SCOPE or not EVENT.is_valid(event)
             or event["event_type"] != "ExecutionReport"
@@ -112,10 +131,6 @@ class CallbackLink:
                    p["report_id"], digest(event))
 
 
-class Hold(ValueError):
-    """Internal evidence diagnostic, never a wire error or authorization."""
-
-
 def position(value):
     return type(value) is int and value > 0
 
@@ -127,6 +142,8 @@ def callback_bounds(book):
             or not all(map(position, book.callback_links))):
         raise Hold("MISSING_CALLBACK_HISTORY")
     first = {}
+    events, messages, executions = {}, {}, {}
+    booked = set()
     revision = linked = delivered = cut = 0
     known = {digest((k, asdict(v))): v for k, v in book.confirmations.items()}
     receipts = set()
@@ -137,6 +154,10 @@ def callback_bounds(book):
             if (pin is None or pin.revision != revision or not position(entry[2])
                     or pin.watermark != entry[2] or entry[2] < cut):
                 raise Hold("MISSING_HISTORY")
+            for source, execution, fingerprint in pin.executions:
+                key = source, execution
+                if executions.setdefault(key, fingerprint) != fingerprint:
+                    raise Hold("EXECUTION_REBOUND")
             receipts.add(result)
             cut = entry[2]
         if not isinstance(event, dict):
@@ -148,11 +169,29 @@ def callback_bounds(book):
         receipt = book.delivery_receipts.get(ordinal)
         if (not isinstance(receipt, DeliveryReceipt) or type(receipt.mapped) is not bool
                 or (receipt.accepted is None and receipt.mapped)
-                or (receipt.accepted is not None and receipt.accepted != book.attempt)
+                or (receipt.accepted is not None and book.outcome != ("ACCEPTED", receipt.accepted))
+                or (receipt.mapped and receipt.accepted.ref not in book.mapped)
                 or receipt != DeliveryReceipt.capture(ordinal, revision, receipt.accepted,
                                                        receipt.mapped, event, result)):
             raise Hold("INVALID_DELIVERY_RECEIPT")
         delivered += 1
+        # Even a duplicate can establish a new immutable E or M alias.
+        if result in ("BOOKED", "DUPLICATE", "STATUS"):
+            payload = event["payload"]
+            e, m = event["event_id"], (payload["source"], payload["report_id"])
+            message = message_body(payload)
+            if events.setdefault(e, event) != event or messages.setdefault(m, message) != message:
+                raise Hold("ALIAS_REBOUND")
+            if result != "STATUS":
+                key = payload["source"], payload["execution_id"]
+                fingerprint = digest(economics(payload))
+                if result == "BOOKED":
+                    if key in executions:
+                        raise Hold("REPEATED_BOOKING")
+                    executions[key] = fingerprint
+                    booked.add(key[1])
+                if executions.get(key) != fingerprint:
+                    raise Hold("INVALID_DUPLICATE")
         if not receipt.needs_link(event, result, book.trusted):
             if len(entry) != 2 or ordinal in book.callback_links:
                 raise Hold("UNEXPECTED_CALLBACK_LINK")
@@ -177,7 +216,15 @@ def callback_bounds(book):
             or any(i not in book.callback_links or book.callback_links[i].execution is not None
                    for i in book.order_conflicts)):
         raise Hold("MISSING_CALLBACK_HISTORY")
+    if events != book.events or messages != book.messages:
+        raise Hold("INVALID_ALIAS_HISTORY")
+    if booked != book.callback_fills or executions != {k: digest(v) for k, v in book.fills.items()}:
+        raise Hold("INVALID_EXECUTION_HISTORY")
     return first
+
+
+def message_body(payload):
+    return {k: v for k, v in payload.items() if k != "source_sequence"}
 
 
 def economics(payload):
@@ -197,6 +244,7 @@ class Model:
         self.intents, self.pending, self.attempts = {}, set(), set()
         self.orders, self.mapped = set(), set()
         self.issued = self.grant = self.consumed_by = self.attempt = None
+        self.grant_digest = self.attempt_digest = None
         self.outcome = None
         self.outcome_at = None
         self.calls = 0
@@ -302,6 +350,7 @@ class Model:
         self.intents[key] = deepcopy(order)
         self.pending.add(order["intent_id"])
         self.issued = self.grant = grant
+        self.grant_digest = digest(asdict(grant))
         self.reserved = amount
         self.allocations[self.decision["payload"]["reservation_id"]] = amount
         self.outbox.add(order["intent_id"])
@@ -343,15 +392,38 @@ class Model:
         self.reserved = Decimal("0.00")
         self.audit.append((cause, rid))
 
+    def _ready_evidence(self, ref):
+        # T1 pins the issuance separately from the two mutable grant projections.
+        order = self.trusted[1]["payload"]
+        risk = self.trusted[2]["payload"]
+        return (self.pending == self.outbox == {ref} and self.intents == {order["idempotency_key"]: order}
+                and self.allocations == {risk["reservation_id"]: self.reserved}
+                and self.reserved == Decimal(risk["reserved_amount"])
+                and self.grant == self.issued and isinstance(self.grant, Grant)
+                and getattr(self, "grant_digest", None) == digest(asdict(self.grant))
+                and (self.grant.valid_from, self.grant.expires) == self.grant_window
+                and hasattr(self, "attempt_digest") and self.attempt_digest is None
+                and self.has_callback_evidence()
+                and self.watermark == self.revision == 0 and self.audit == []
+                and all(getattr(self, name, None) == {} for name in
+                        ("delivery_receipts", "callback_links", "events", "messages", "awaiting", "disputes"))
+                and all(getattr(self, name, None) == set() for name in
+                        ("callback_fills", "unresolved", "absent_disputes", "order_conflicts"))
+                and self.cash == 1000 and self.shares == 0)
+
     def claim_attempt(self, ref, epoch):
-        if epoch != self.epoch or self.intent is None or ref != self.intent["payload"]["intent_id"]:
+        if epoch != self.epoch or self.trusted[1] is None or ref != self.trusted[1]["payload"]["intent_id"]:
+            return False
+        if getattr(self, "intent", None) != self.trusted[1]:
+            self.unknown()
             return False
         # A failed read (None) cannot serve as proof of an empty collection.
-        if (not all(type(rows) is set for rows in (self.pending, self.outbox, self.attempts,
-                                                   self.orders, self.mapped, self.releases))
-                or type(getattr(self, "intents", None)) is not dict or type(self.inbox) is not list
-                or type(self.calls) is not int or type(self.allocations) is not dict
-                or type(self.audit) is not list or not hasattr(self, "release_proof")):
+        if (not all(type(getattr(self, name, None)) is set for name in
+                    ("pending", "outbox", "attempts", "orders", "mapped", "releases"))
+                or not all(type(getattr(self, name, None)) is dict for name in
+                           ("intents", "allocations", "confirmations", "batches", "fills"))
+                or type(getattr(self, "inbox", None)) is not list or type(self.calls) is not int
+                or type(getattr(self, "audit", None)) is not list or not hasattr(self, "release_proof")):
             self.unknown()
             return False
         if ref not in self.pending or ref not in self.outbox:
@@ -367,8 +439,8 @@ class Model:
                 or self.batches != {} or self.confirmations != {}):
             self.unknown()
             return False
-        if (not self.grant or self.grant != self.issued or self.decision != self.trusted[2]
-                or self.intent != self.trusted[1] or type(self.now) is not int):
+        if (self.decision != self.trusted[2] or type(self.now) is not int
+                or not self._ready_evidence(ref)):
             self.unknown()
             return False
         expires = min(self.intent["payload"]["expires_at"], self.decision["payload"]["expires_at"])
@@ -380,6 +452,7 @@ class Model:
         if not self._valid(ref, epoch):
             return False
         self.attempt = self._binding(ref, epoch)
+        self.attempt_digest = digest(asdict(self.attempt))
         self.consumed_by = self.attempt.attempt_id
         self.pending.remove(ref)
         self.attempts.add(ref)
@@ -419,7 +492,7 @@ class Model:
         if self.outcome:
             return "DUPLICATE"
         self.outcome = ("ACCEPTED", self.attempt)
-        self.outcome_at = 7  # Synthetic journal position of acceptance.
+        self.outcome_at = ACCEPT_POSITION
         self.orders.add(ref)
         return "RECORDED"
 
@@ -427,7 +500,7 @@ class Model:
         if authorized is not True or not ticket or ticket != self.attempt or self.outcome:
             return False
         self.outcome = ("SEALED_UNACCEPTED", ticket)
-        self.outcome_at = 2
+        self.outcome_at = SEAL_POSITION
         self.unknown()
         return True
 
@@ -439,6 +512,52 @@ class Model:
                 and t.grant == self.grant == self.issued and self.consumed_by == t.attempt_id
                 and self.intents.get(t.key) == self.trusted[1]["payload"]
                 and digest(self.trusted[2]) == t.grant.decision_hash)
+
+    def check_before_write(self):
+        """Validate committed facts before either path stages aliases, fills or releases."""
+        first = callback_bounds(self)
+        ticket = self.attempt
+        if ticket is None:
+            # A pristine account may record unbound notices, never effective trade keys.
+            if (self.attempts == self.orders == self.mapped == self.releases == set()
+                    and self.pending == self.outbox == set() and self.intents == self.allocations == {}
+                    and self.consumed_by is None and self.grant is self.issued is None
+                    and self.grant_digest is self.attempt_digest is self.release_proof is None
+                    and self.outcome is self.outcome_at is None and not self.calls
+                    and self.fills == self.batches == self.confirmations == {}
+                    and self.cash == 1000 and self.shares == self.reserved == 0
+                    and not any(row[0] == "RELEASE" for row in self.audit)):
+                return first, False
+            raise Hold("MISSING_ATTEMPT")
+        if (not isinstance(ticket, Attempt) or ticket.scope != SCOPE
+                or self.attempt_digest != digest(asdict(ticket))
+                or self.grant_digest != digest(asdict(ticket.grant))
+                or ticket.grant != self.grant or self.grant != self.issued
+                or self.consumed_by != ticket.attempt_id or self.pending != set()
+                or type(self.calls) is not int or self.calls < 0
+                or (self.outcome is not None and not position(self.outcome_at))
+                or self.attempts != {ticket.ref} or self.outbox != {ticket.ref}
+                or type(self.orders) is not set or type(self.mapped) is not set):
+            raise Hold("INVALID_ATTEMPT")
+        order = self.trusted[1]["payload"]
+        if (self.intents != {ticket.key: order} or self.intent != self.trusted[1]
+                or self.decision != self.trusted[2] or ticket.order_hash != order["intent_hash"]
+                or ticket.reservation_id != self.trusted[2]["payload"]["reservation_id"]):
+            raise Hold("INVALID_INTENT")
+        if self.outcome == ("ACCEPTED", ticket):
+            if (self.outcome_at != ACCEPT_POSITION or self.orders != {ticket.ref} or not self.mapped <= self.orders
+                    or not self._linked(require_mapping=False) or self.calls < 1
+                    or (not self.mapped and (self.events or self.confirmations or self.fills))):
+                raise Hold("INVALID_ACCEPTANCE")
+        elif self.outcome == ("SEALED_UNACCEPTED", ticket):
+            if self.outcome_at != SEAL_POSITION or self.orders or self.mapped or self.fills:
+                raise Hold("INVALID_SEAL")
+        elif (self.outcome is not None or self.outcome_at is not None or self.orders
+              or self.mapped or self.fills or self.confirmations):
+            raise Hold("INVALID_OUTCOME")
+        released = previously_released(self, order)
+        check_balances(self, order, released)
+        return first, released
 
     def _book(self, row):
         """Called inside T4 only. Snapshot rows do not create fictitious E or M keys."""
@@ -469,7 +588,7 @@ class Model:
                 self._hold_fill(event)
             return "QUARANTINE"
         e, m = event["event_id"], (p["source"], p["report_id"])
-        message = {k: v for k, v in p.items() if k != "source_sequence"}
+        message = message_body(p)
         if ((e in self.events and self.events[e] != event)
                 or (m in self.messages and self.messages[m] != message)):
             if p["event_kind"] == "FILL":
@@ -540,21 +659,31 @@ class Model:
                 or (event.get("environment"), event.get("account_id"),
                     event["payload"].get("source")) != SCOPE[:3]):
             return "QUARANTINE"  # Separate intake log outside the simulated account.
-        self.inbox.append(deepcopy(event))
+        if type(getattr(self, "inbox", None)) is not list:
+            self.unknown()
+            return "QUARANTINE"
+        # Read acceptance and mapping once, never from the post-restart projection.
+        try:
+            accepted = self.attempt if self._linked(require_mapping=False) else None
+            mapped = accepted is not None and accepted.ref in self.mapped
+            sequence = len(self.delivery_receipts) + len(self.inbox) + 1
+            pending = PendingDelivery(event, sequence, accepted, mapped)
+        except (KeyError, TypeError, AttributeError):
+            # No trustworthy intake binding. Keep the raw envelope for manual recovery.
+            pending = deepcopy(event)
+        self.inbox.append(pending)
         while self.inbox:
             # Preserve the queued envelope even if an earlier transaction is unreadable.
             try:
-                callback_bounds(self)
-                if type(self.intents) is not dict:
-                    raise Hold("MISSING_INTENT_HISTORY")
-            except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+                self.check_before_write()
+                fact = self.inbox[0].verify(len(self.delivery_receipts) + 1, self)
+            except (KeyError, TypeError, ValueError, IndexError, AttributeError, ArithmeticError):
                 self.unknown()
                 return "QUARANTINE"
             ordinal = len(self.audit) + 1
             tx = deepcopy(self)
-            item = tx.inbox.pop(0)
-            accepted = tx.attempt if tx._linked(require_mapping=False) else None
-            mapped = accepted is not None and accepted.ref in tx.mapped
+            item = dict(tx.inbox.pop(0))
+            accepted, mapped = fact.accepted, fact.mapped
             result = tx._consume(item, accepted, mapped)
             if result in ("QUARANTINE", "EXECUTION_CONFLICT"):
                 tx.frozen = True
