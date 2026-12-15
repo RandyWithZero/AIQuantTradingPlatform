@@ -1,0 +1,18 @@
+{
+  "security_type": "OPTION",
+  "instrument_id": "SYNTH-CALL",
+  "underlying": "SYNTH",
+  "right": "CALL",
+  "strike": "10.00",
+  "expiry": "2026-02-20",
+  "qty": "1",
+  "qty_unit": "CONTRACT",
+  "premium": "1.00",
+  "currency": "USD",
+  "multiplier": "100",
+  "deliverable": {
+    "instrument_id": "SYNTH",
+    "qty": "100",
+    "qty_unit": "SHARE"
+  }
+}

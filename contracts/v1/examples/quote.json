@@ -1,0 +1,8 @@
+{
+  "instrument_id": "SYNTH",
+  "price": "10.00",
+  "currency": "USD",
+  "source": "synthetic",
+  "source_time": "2026-01-05T14:29:59.000Z",
+  "delayed": false
+}

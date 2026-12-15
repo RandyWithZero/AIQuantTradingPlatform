@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0.0",
+  "event_type": "ExecutionReport",
+  "event_id": "00000000-0000-4000-8000-000000000009",
+  "trace_id": "00000000-0000-4000-8000-000000000100",
+  "correlation_id": "00000000-0000-4000-8000-000000000101",
+  "causation_id": "00000000-0000-4000-8000-000000000003",
+  "occurred_at": "2026-01-05T14:30:00.000Z",
+  "recorded_at": "2026-01-05T14:30:00.000Z",
+  "source_timezone": "UTC",
+  "environment": "SIMULATOR",
+  "account_id": "A",
+  "payload": {
+    "report_id": "00000000-0000-4000-8000-000000000029",
+    "intent_id": "00000000-0000-4000-8000-000000000013",
+    "client_order_ref": "00000000-0000-4000-8000-000000000013",
+    "source": "LOCAL_SIM",
+    "source_sequence": "6",
+    "event_kind": "CORRECTION",
+    "correction_id": "corr-1",
+    "original_execution_id": "fill-5",
+    "reason_code": "FEE_REVIEW"
+  }
+}
