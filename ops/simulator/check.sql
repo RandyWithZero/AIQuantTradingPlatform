@@ -1,0 +1,8 @@
+CREATE SCHEMA probe;
+CREATE TABLE probe.rows (id integer PRIMARY KEY);
+BEGIN;
+INSERT INTO probe.rows VALUES (1);
+COMMIT;
+BEGIN;
+INSERT INTO probe.rows VALUES (2);
+ROLLBACK;

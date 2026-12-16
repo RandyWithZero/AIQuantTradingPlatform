@@ -1,0 +1,63 @@
+x-isolation: &isolation
+  network_mode: none
+  pull_policy: never
+  read_only: true
+  restart: "no"
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 512m
+  environment:
+    MODE: SIMULATOR
+    ACCOUNT_ID: A
+    LIVE_ENABLED: "false"
+    ALLOW_OPTIONS: "false"
+    PGHOST: /run/data01
+    PGPORT: "5432"
+    PGUSER: data01_test
+    PGDATABASE: data01_test
+    PGCONNECT_TIMEOUT: "3"
+    TZ: UTC
+
+services:
+  db:
+    <<: *isolation
+    image: postgres@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
+    user: "70:70"
+    entrypoint: [/bin/sh, -eu, /ops/db.sh]
+    tmpfs:
+      - /var/lib/postgresql/data:rw,nosuid,nodev,noexec,size=256m,uid=70,gid=70,mode=0700
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777
+    volumes:
+      - socket:/run/data01
+      - ./db.sh:/ops/db.sh:ro
+      - ./isolation.sh:/ops/isolation.sh:ro
+    healthcheck:
+      test: [CMD, psql, -X, -U, postgres, -d, postgres, -c, "SELECT 1"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  runner:
+    <<: *isolation
+    image: python@sha256:090ba77e2958f6af52a5341f788b50b032dd4ca28377d2893dcf1ecbdfdfe203
+    user: "1000:1000"
+    working_dir: /src
+    entrypoint: [/bin/sh, -eu, /ops/runner.sh]
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=256m,mode=1777
+    volumes:
+      - socket:/run/data01:ro
+      - ./isolation.sh:/ops/isolation.sh:ro
+      - ./runner.sh:/ops/runner.sh:ro
+      - ./contracts.lock:/ops/contracts.lock:ro
+      - ${INPUT:?use run.sh}/src:/src:ro
+      - ${INPUT:?use run.sh}/wheels:/wheels:ro
+
+volumes:
+  socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=70,gid=70,mode=0755,nosuid,nodev,noexec
