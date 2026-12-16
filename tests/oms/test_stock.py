@@ -1,4 +1,7 @@
 import json
+import subprocess
+import sys
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -244,3 +247,98 @@ def test_atomic_rollback(trial, other, stop):
 def test_nested_transaction_cannot_ack(trial):
     with trial.db.transaction(), pytest.raises(RuntimeError, match="OUTER_TRANSACTION"):
         trial.orders.receive(trial.ref)
+
+
+class Disconnect:
+    """Drop only the commit reply. Another connection can see the committed facts."""
+    def __init__(self, db, after):
+        self.db, self.after = db, after
+
+    def __getattr__(self, name):
+        return getattr(self.db, name)
+
+    @contextmanager
+    def transaction(self):
+        with self.db.transaction():
+            yield
+        self.after -= 1
+        if not self.after:
+            raise psycopg.OperationalError("commit reply lost")
+
+
+@pytest.mark.parametrize("step", ["RECEIVE", "T2", "CALL"])
+def test_uncertain_commit_rereads_both_sides(trial, other, step):
+    t = trial
+    uncertain = t.open(Disconnect(t.db, 2 if step == "CALL" else 1))
+    if step == "RECEIVE":
+        assert t.orders.intake(t.request) == "CREATED"
+        assert uncertain.receive(t.ref) == "COMMIT_UNKNOWN/READY"
+        assert other.receive(t.ref) == "ACK"
+    else:
+        t.ready()
+        if step == "T2":
+            assert uncertain.dispatch(t.lease) == "COMMIT_UNKNOWN/UNKNOWN"
+            assert t.state()["reserved"] == t.case["reserve"] and t.state()["frozen"]
+        else:
+            assert uncertain.dispatch(t.lease) == "COMMIT_UNKNOWN/OPEN"
+            assert len(t.facts("mapping")) == 1
+        assert t.source.reads == [t.ref]
+        assert other.dispatch(t.lease) == "NOT_READY"
+    assert t.facts("receipt") == t.facts("work") and len(t.facts("work")) == 1
+    assert t.source.calls == int(step == "CALL")
+
+
+def test_new_process_cannot_recreate_lost_source(trial, tmp_path):
+    t = trial
+    t.ready()
+    log = tmp_path / "source.json"
+    # Kill the caller after the independent local source accepted, before T3.
+    child = subprocess.run([sys.executable, "-c", """
+import json, os, sys
+sys.path.insert(0, 'tests/oms')
+from conftest import Trial, connect
+schema, route, log = sys.argv[1:]
+t = Trial(route, connect(schema))
+submit = t.source.submit
+def crash(ticket, guard):
+    submit(ticket, guard)
+    with open(log, 'x') as f:
+        json.dump([ticket, t.source.calls, t.source.submissions], f)
+        f.flush()
+        os.fsync(f.fileno())
+    os._exit(37)
+t.source.submit = crash
+t.orders.dispatch(t.lease)
+""", t.schema, t.route, str(log)], check=False)
+    assert child.returncode == 37
+    ticket, calls, submissions = json.loads(log.read_bytes())
+    assert calls == submissions == 1 and ticket["attempt"] == t.facts("attempt")[0]["value"]
+    assert t.state()["status"] == "ATTEMPTED"
+    assert t.orders.recover() == "UNKNOWN"
+    assert t.orders.dispatch(t.lease) == "NOT_READY"
+    assert t.source.calls == 0 and not t.facts("release")
+    t.advance(30000)
+    assert t.orders.recover() == "NEEDS_REVIEW"
+
+
+def test_authenticated_alias_conflict_stops_handoff(trial):
+    t = trial
+    t.ready()
+    assert t.orders.dispatch(t.lease) == "ACCEPTED"
+    first = t.source.match("X1", t.case["partial"])
+    second = t.source.match("X2", t.snap["qty"] - t.case["partial"])
+    assert t.orders.notify(first) == "QUEUED"
+    assert t.orders.notify(dict(second, report_id=first["report_id"])) == "QUARANTINE"
+    assert t.orders.recover() == "NEEDS_REVIEW"
+    assert len(t.facts("conflict")) == 1 and not t.facts("fill")
+    assert t.state()["reserved"] == t.case["reserve"] and t.state()["frozen"]
+
+
+def test_wrong_order_even_with_full_pages(trial):
+    t = trial
+    t.ready()
+    t.source.fault = "LOST"
+    assert t.orders.dispatch(t.lease) == "UNKNOWN"
+    t.source.accepted.ticket["authorization_id"] = "wrong"
+    assert t.orders.recover() == "UNKNOWN"
+    assert not t.facts("mapping") and t.state()["reserved"] == t.case["reserve"]

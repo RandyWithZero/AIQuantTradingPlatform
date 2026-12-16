@@ -2,12 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import asdict
+from functools import wraps
 from uuid import uuid4
+
+from psycopg import InterfaceError, OperationalError
 
 from backend.data.outbox import SCOPE, digest
 from backend.risk.dispatch import Attempt, Fence, Lease
 
-from .market import (Request, check_lease, elapsed, identifier, instant, recheck,
+from .market import (Approval, Observation, Request, check_lease, elapsed, identifier, instant, recheck,
                      require, validate)
 from .proof import acceptance, verify_cut
 from .store import locked
@@ -71,6 +74,20 @@ def _release(tx, amount, reason, watermark):
     tx.state["reserved"] = 0
 
 
+def _resolve_disconnect(operation):
+    """The write may have committed. Reopen the SAME lab and inspect, never repeat."""
+    @wraps(operation)
+    def run(self, *args, **kwargs):
+        try:
+            return operation(self, *args, **kwargs)
+        except (InterfaceError, OperationalError):
+            with self.reconnect() as db:
+                status = self._recover(db)
+            # In particular, do not ACK a receipt from the outcome of a re-read.
+            return "COMMIT_UNKNOWN/" + status
+    return run
+
+
 class Orders:
     """Trusted lab adapters supply observations, a local source and the recovery clock.
 
@@ -78,12 +95,14 @@ class Orders:
     takes the same account lock. No background sender or retry queue.
     """
 
-    def __init__(self, db, observe, source, clock):
+    def __init__(self, db, observe, source, clock, reconnect):
         self.db = db
         self.observe = observe
         self.source = source
         self.clock = clock
+        self.reconnect = reconnect
 
+    @_resolve_disconnect
     def intake(self, request):
         with locked(self.db, "T1") as tx:
             if tx is None:
@@ -112,6 +131,7 @@ class Orders:
             tx.state.update(status="PENDING", reserved=obs.approval.amount_minor)
             return tx.outcome("CREATED")
 
+    @_resolve_disconnect
     def receive(self, ref):
         # The context manager commits both facts before the caller sees ACK.
         with locked(self.db, "RECEIVE") as tx:
@@ -127,6 +147,7 @@ class Orders:
                 tx.state["status"] = "READY"
             return tx.outcome("ACK" if tx.get("work") else "HOLD")
 
+    @_resolve_disconnect
     def install_lease(self, lease):
         with locked(self.db, "LEASE") as tx:
             if tx is None:
@@ -161,8 +182,7 @@ class Orders:
             require(type(presented) is Lease and digest(asdict(presented)) == digest(asdict(lease)),
                     "LEASE_INVALID")
             # Only a proven untouched READY may close without a source barrier.
-            from .market import Observation
-            if (type(obs) is Observation and asdict(obs.approval) == original["approval"]
+            if (type(obs) is Observation and type(obs.approval) is Approval
                     and digest(asdict(obs.approval)) == digest(original["approval"])
                     and obs.live_enabled is obs.allow_options is False and a is None
                     and s["status"] == "READY"
@@ -173,6 +193,7 @@ class Orders:
         recheck(stage, _request(original), obs, original, fence, presented)
         return True
 
+    @_resolve_disconnect
     def dispatch(self, lease):
         with locked(self.db, "T2") as tx:
             if tx is None:
@@ -202,7 +223,16 @@ class Orders:
                 self._check(tx, "CALL", a)
                 ticket = _ticket(tx)
                 # The local source invokes the guard inside its acceptance lock.
-                result = self.source.submit(deepcopy(ticket), lambda: self._check(tx, "H3", a))
+                checked = False
+
+                def guard():
+                    nonlocal checked
+                    require(not checked, "REPEATED_H3")
+                    checked = self._check(tx, "H3", a)
+                    return checked
+
+                result = self.source.submit(deepcopy(ticket), guard)
+                require(checked, "MISSING_H3")
                 mapped = acceptance(result, ticket)
             except _BAD:
                 return tx.hold("UNKNOWN", tx.state["last_time"])
@@ -210,6 +240,7 @@ class Orders:
             tx.state["status"] = "OPEN"
             return tx.outcome("ACCEPTED")
 
+    @_resolve_disconnect
     def notify(self, callback):
         """Keep verified aliases and receipt-time facts. Only H7 advances fills."""
         with locked(self.db, "REPORT") as tx:
@@ -227,7 +258,12 @@ class Orders:
                     previous = tx.get(kind, key)
                     require(identifier(key) and (previous is None or digest(previous) == digest(value)),
                             "ALIAS_CONFLICT")
-            except _BAD:
+            except _BAD as exc:
+                # An authenticated alias conflict cannot be erased by a clean re-query.
+                if str(exc) == "ALIAS_CONFLICT":
+                    tx.add("conflict", callback, str(tx.revision + 1))
+                    tx.state.update(frozen=True, status="NEEDS_REVIEW")
+                    return tx.outcome("QUARANTINE")
                 return tx.hold("QUARANTINE", tx.state["last_time"])
             for kind, key, value in keys:
                 if tx.get(kind, key) is None:
@@ -237,9 +273,13 @@ class Orders:
                                     watermark=tx.state["watermark"]), str(tx.state["deliveries"]))
             return tx.outcome("QUEUED")
 
+    @_resolve_disconnect
     def recover(self):
         """Call on startup and after uncertain commits, even when pending() is empty."""
-        with locked(self.db, "RECOVER") as tx:
+        return self._recover(self.db)
+
+    def _recover(self, db):
+        with locked(db, "RECOVER") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             s = tx.state

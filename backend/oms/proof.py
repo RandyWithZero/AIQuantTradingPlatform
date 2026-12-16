@@ -50,7 +50,9 @@ def verify_cut(snapshot, original, accepted, revision, prior):
             require(kind == "ACCEPTED" and identity == ref
                     and digest(body) == digest(accepted), "WRONG_ORDER")
         elif kind == "BARRIER":
-            require(identity == ref and positive(body) and last_barrier < body <= revision,
+            # Local rollback may leave a source barrier for this same revision.
+            # A retry still has to extend the prefix and pass current-source comparison.
+            require(identity == ref and positive(body) and last_barrier <= body <= revision,
                     "BARRIER_MISMATCH")
             last_barrier = body
         elif kind == "MATCH":

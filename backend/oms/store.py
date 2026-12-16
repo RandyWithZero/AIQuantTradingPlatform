@@ -124,7 +124,7 @@ def locked(db, action):
         facts = _read(db)
         if damaged or not _intact(db, revision, anchor, state, facts):
             # Do not turn a broken history into the new trusted baseline.
-            db.execute("UPDATE oms_control SET damaged=true")
+            db.execute("UPDATE oms_control SET damaged=true, state=jsonb_set(state, '{frozen}', 'true')")
             yield None
             return
         tx = Locked(db, state, facts, revision)

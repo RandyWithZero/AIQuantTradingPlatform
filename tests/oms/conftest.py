@@ -181,7 +181,7 @@ class Trial:
         return Observation(self.approval, self.now, stage != self.deny, False, False, False)
 
     def open(self, db):
-        return Orders(db, self.observe, self.source, lambda: self.now)
+        return Orders(db, self.observe, self.source, lambda: self.now, lambda: connect(self.schema))
 
     def ready(self):
         o = self.orders
