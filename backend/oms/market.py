@@ -108,6 +108,7 @@ def check_lease(lease, now):
 
 def recheck(stage, request, observation, original, fence: Fence, presented):
     """Check the locked observations again at each boundary, including inside H3."""
+    require(fence.terminal_empty is True, "UNPROVEN_TERMINAL")
     current = validate(request, observation)
     require(digest(current) == fence.original_hash == digest(original), "BINDING_CHANGED")
     check_lease(fence.lease, observation.now)

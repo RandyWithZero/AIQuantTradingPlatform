@@ -15,6 +15,62 @@ class Acceptance:
     position: int
 
 
+@dataclass(frozen=True)
+class Terminal:
+    """Independent reads for this one-order source. None means unavailable."""
+    instance: str
+    generation: str
+    ref: str
+    outcomes: tuple | None
+    positions: tuple | None
+    orders: tuple | None
+    mappings: tuple | None
+
+    def empty_for(self, instance, generation, ref):
+        return (self.instance == instance and self.generation == generation and self.ref == ref
+                and self.outcomes == self.positions == self.orders == self.mappings == ())
+
+
+@dataclass(frozen=True)
+class JournalHead:
+    instance: str
+    generation: str
+    ref: str
+    position: int
+    prefix: str
+
+
+def verify_append(before, after, ticket, records):
+    """Exactly one new barrier under the source lock, even after a local rollback."""
+    for head in (before, after):
+        require(type(head) is JournalHead and positive(head.position)
+                and head.instance == ticket["instance"] and head.generation == ticket["generation"]
+                and head.ref == ticket["ref"], "UNBOUND_HEAD")
+    require(before.position + 1 == after.position == len(records)
+            and before.prefix == digest(records[:-1]) and after.prefix == digest(records),
+            "NEW_BARRIER_REQUIRED")
+
+
+def callback_bounds(deliveries, count, revision, watermark):
+    """Delivery keys are decimal strings. JSON object order is not receipt order."""
+    require(len(deliveries) == count, "MISSING_DELIVERY")
+    bounds = {}
+    previous_version = previous_watermark = 0
+    for seq in range(1, count + 1):
+        item = deliveries[str(seq)]
+        version, w = item["revision"], item["watermark"]
+        require(positive(version) and previous_version < version < revision
+                and type(w) is int and previous_watermark <= w <= watermark,
+                "INVALID_DELIVERY_BOUND")
+        fill = item["callback"]["fill"]
+        x = fill["execution_id"]
+        require(identifier(x), "UNBOUND_EXECUTION")
+        first = bounds.setdefault(x, (version, w, digest(fill)))
+        require(first[2] == digest(fill), "EXECUTION_CONFLICT")
+        previous_version, previous_watermark = version, w
+    return bounds
+
+
 def acceptance(result, ticket):
     require(type(result) is Acceptance and digest(result.ticket) == digest(ticket)
             and identifier(result.order_id) and positive(result.position)
@@ -22,7 +78,7 @@ def acceptance(result, ticket):
     return asdict(result)
 
 
-def verify_cut(snapshot, original, accepted, revision, prior):
+def verify_cut(snapshot, original, accepted, revision, prior, bounds):
     """One page per stream in this small fixture. Verify independently of complete()."""
     require(type(snapshot) is Snapshot and snapshot.records and
             snapshot.watermark == len(snapshot.records), "PREFIX_INCOMPLETE")
@@ -40,7 +96,7 @@ def verify_cut(snapshot, original, accepted, revision, prior):
                    revision=revision, barrier=w, watermark=w, prefix=digest(records))
     fills = {}
     status, shares, spent = "OPEN", 0, 0
-    last_barrier = 0
+    last_barrier = last_position = 0
     for i, row in enumerate(records, 1):
         require(set(row) == {"position", "kind", "identity", "content"}, "INVALID_RECORD")
         kind, identity, body = row["kind"], row["identity"], row["content"]
@@ -55,6 +111,7 @@ def verify_cut(snapshot, original, accepted, revision, prior):
             require(identity == ref and positive(body) and last_barrier <= body <= revision,
                     "BARRIER_MISMATCH")
             last_barrier = body
+            last_position = i
         elif kind == "MATCH":
             require(status == "OPEN" and identifier(identity) and identity not in fills,
                     "EXECUTION_CONFLICT")
@@ -66,6 +123,13 @@ def verify_cut(snapshot, original, accepted, revision, prior):
                             position=i, side="BUY", unit="SHARE", currency=currency,
                             price_minor=price, qty_delta=qty, fee_minor=0)
             require(digest(body) == digest(expected), "FILL_MISMATCH")
+            if identity in bounds:
+                version, watermark, fingerprint = bounds[identity]
+                # Revisions never decrease. If any earlier barrier covered the
+                # first hint for X, the latest preceding barrier did so too.
+                require(last_position <= watermark or last_barrier < version,
+                        "CALLBACK_BEFORE_MATCH")
+                require(digest(body) == fingerprint, "CALLBACK_MISMATCH")
             shares += qty
             spent += price * qty
             fills[identity] = body
@@ -75,6 +139,7 @@ def verify_cut(snapshot, original, accepted, revision, prior):
             status = body
     require(records[-1]["kind"] == "BARRIER" and last_barrier == revision
             and w > accepted["position"], "NEW_BARRIER_REQUIRED")
+    require(bounds.keys() <= fills.keys(), "CALLBACK_MISMATCH")
     leaves = original["qty"] - shares
     require((leaves == 0) == (status == "FILLED") and (status != "REJECTED" or not shares),
             "TERMINAL_MISMATCH")

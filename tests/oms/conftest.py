@@ -5,8 +5,9 @@ import os
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
+from functools import wraps
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from uuid import uuid4
 
 import psycopg
@@ -15,7 +16,7 @@ import pytest
 from backend.data.outbox import digest
 from backend.oms import store
 from backend.oms.market import Approval, Observation, Request
-from backend.oms.proof import Acceptance
+from backend.oms.proof import Acceptance, JournalHead, Terminal
 from backend.oms.stock import Orders
 from backend.risk.dispatch import Lease
 from backend.simulator.proof import Snapshot, record
@@ -45,35 +46,63 @@ def db():
         yield db
 
 
+def serialized(fn):
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        with self.lock:
+            return fn(self, *args, **kwargs)
+    return run
+
+
 class Source:
     """Test-only local authority with independent trade and balance projections."""
 
     def __init__(self, trial):
         self.trial = trial
         self.instance_id = str(uuid4())
-        self.lock = Lock()
+        self.generation = "trial-1"
+        self.lock = RLock()
         self.calls = self.submissions = 0
         self.reads, self.rows, self.fills = [], [], []
         self.accepted = None
+        self.orders = self.mappings = ()
+        self.terminal_reads = []
         self.fault = None
         self.status = "OPEN"
         self.cancelling = False
         self.shares = self.spent = 0
 
+    @serialized
+    def terminal(self, ref):
+        """Read all four indexes, independently of the recovery lookup counter."""
+        self.terminal_reads.append(ref)
+        if self.fault == "TIMEOUT" or ref != self.trial.ref:
+            raise TimeoutError
+        outcomes = () if self.accepted is None else (self.accepted,)
+        return Terminal(self.instance_id, self.generation, ref, outcomes,
+                        tuple(r["position"] for r in self.rows), self.orders, self.mappings)
+
+    @serialized
+    def head(self, ref):
+        assert ref == self.trial.ref
+        return JournalHead(self.instance_id, self.generation, ref, len(self.rows), digest(self.rows))
+
+    @serialized
     def append(self, kind, identity, value):
         self.rows.append(record(len(self.rows) + 1, kind, identity, value))
 
     def submit(self, ticket, guard):
         with self.lock:
             self.calls += 1
-            assert self.accepted is None
             assert guard() is True
+            assert self.accepted is None
             if self.fault == "BEFORE":
                 raise TimeoutError
             self.submissions += 1
             for i in range(6):
                 self.append("MARKER", str(i), None)
             self.accepted = Acceptance(ticket, "O1", 7)
+            self.orders, self.mappings = ("O1",), ((ticket["ref"], "O1"),)
             self.append("ACCEPTED", ticket["ref"], asdict(self.accepted))
             if self.fault == "LOST":
                 raise TimeoutError
@@ -81,15 +110,18 @@ class Source:
                 raise SystemExit(37)
             return self.accepted
 
+    @serialized
     def cancel(self):
         assert self.status == "OPEN"
         self.cancelling = True
 
+    @serialized
     def finish(self, status):
         assert self.status == "OPEN" and (status != "CANCELLED" or self.cancelling)
         self.append("STATUS", "O1", status)
         self.status = status
 
+    @serialized
     def match(self, execution, qty, price=None):
         assert self.status == "OPEN"
         if price is None:
@@ -123,12 +155,13 @@ class Source:
         streams = dict(outcomes=[asdict(a)], orders=[order], fills=self.fills, corrections=[],
                        positions=[[t.route, self.shares]], balances=[[ccy, t.case["cash"] - self.spent]],
                        unsettled=[[ccy, 0]])
-        context = dict(version=2, generation="trial-1", ticket=a.ticket, revision=revision,
+        context = dict(version=2, generation=self.generation, ticket=a.ticket, revision=revision,
                        barrier=w, watermark=w, prefix=digest(self.rows))
         pages = [dict(context, stream=name, rows=data, index=0, next=None)
                  for name, data in streams.items()]
         return deepcopy(Snapshot(dict(context, hashes=list(map(digest, pages))), pages, self.rows))
 
+    @serialized
     def query(self, ref, revision):
         assert ref == self.trial.ref
         self.append("BARRIER", ref, revision)

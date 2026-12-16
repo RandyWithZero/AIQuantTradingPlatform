@@ -1,5 +1,6 @@
 """Single-order synthetic trial. The only submit call is private to the T2 winner."""
 
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
 from functools import wraps
@@ -12,7 +13,7 @@ from backend.risk.dispatch import Attempt, Fence, Lease
 
 from .market import (Approval, Observation, Request, check_lease, elapsed, identifier, instant, recheck,
                      require, validate)
-from .proof import acceptance, verify_cut
+from .proof import Terminal, acceptance, callback_bounds, verify_append, verify_cut
 from .store import locked
 
 _BAD = (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
@@ -100,8 +101,35 @@ class Orders:
         self.db = db
         self.observe = observe
         self.source = source
+        # The trusted executor binds its source before claiming a READY.
+        # Once claimed, the durable attempt also pins the instance across restarts.
+        self._bound_source = source
+        self._instance = getattr(source, "instance_id", None)
         self.clock = clock
         self.reconnect = reconnect
+
+    def _check_source(self, tx):
+        attempt = tx.get("attempt")
+        expected = attempt["instance"] if attempt is not None else self._instance
+        generation = tx.get("origin")["approval"]["generation"]
+        require(self.source is self._bound_source and identifier(expected) and identifier(generation)
+                and self._instance == expected == self.source.instance_id
+                and self.source.generation == generation,
+                "SOURCE_CHANGED")
+
+    def _lock_source(self, tx, stack):
+        self._check_source(tx)
+        stack.enter_context(self.source.lock)
+        self._check_source(tx)
+
+    def _terminal_empty(self, tx):
+        self._check_source(tx)
+        ref = tx.get("work")["ref"]
+        proof = self.source.terminal(ref)
+        self._check_source(tx)
+        return (type(proof) is Terminal and proof.empty_for(
+            self._instance, tx.get("origin")["approval"]["generation"], ref)
+            and "mapping" not in tx.facts)
 
     @_resolve_disconnect
     def intake(self, request):
@@ -162,7 +190,10 @@ class Orders:
                 return tx.outcome("LEASE_REGRESSED")
             tx.state["lease"] = asdict(lease)
             if tx.state["status"] == "ATTEMPTED":
-                return tx.hold("UNKNOWN", now)
+                tx.hold("UNKNOWN", _attempt(tx).claimed_at)
+                if elapsed(tx.state["since"], now):
+                    tx.state["status"] = "NEEDS_REVIEW"
+                return tx.outcome(tx.state["status"])
             return tx.outcome("INSTALLED")
 
     def _check(self, tx, stage, presented):
@@ -172,15 +203,15 @@ class Orders:
                 and not (set(tx.facts) - {"origin", "outbox", "receipt", "work",
                                           "attempt", "consumption"}), "UNSAFE_HISTORY")
         a = _attempt(tx)
-        require(identifier(self.source.instance_id) and
-                (a is None or self.source.instance_id == tx.get("attempt")["instance"]),
-                "SOURCE_CHANGED")
+        empty = self._terminal_empty(tx)
+        require(empty, "UNPROVEN_TERMINAL")
         lease = Lease(**s["lease"])
         fence = Fence(SCOPE, original["approval"]["issuer"], work["binding_hash"],
                       (work["intent_id"], work["ref"], work["authorization_id"], work["reservation_id"]),
-                      lease, True, True, True, s["status"], a, tx.get("attempt")["hash"] if a else None,
+                      lease, True, True, empty, s["status"], a, tx.get("attempt")["hash"] if a else None,
                       tx.get("consumption")["consumed_by"] if a else None, a is None)
         obs = self.observe(stage, fence, presented)
+        require(self._terminal_empty(tx), "UNPROVEN_TERMINAL")
         require(obs.now == self.clock(), "CLOCK_UNTRUSTED")
         _clock(tx, obs.now)
         check_lease(lease, obs.now)
@@ -201,12 +232,15 @@ class Orders:
 
     @_resolve_disconnect
     def dispatch(self, lease):
-        with locked(self.db, "T2") as tx:
+        # Acquire the account first. Keep the source locked through DB commit,
+        # including the unattempted expiry/revocation release.
+        with ExitStack() as stack, locked(self.db, "T2") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             if tx.state["status"] != "READY":
                 return tx.outcome("NOT_READY")
             try:
+                self._lock_source(tx, stack)
                 if not self._check(tx, "T2", lease):
                     return tx.outcome("CLOSED")
             except _BAD as exc:
@@ -217,16 +251,17 @@ class Orders:
             tx.add("consumption", dict(authorization_id=tx.get("work")["authorization_id"],
                                        consumed_by=a.attempt_id))
             tx.add("attempt", dict(value=asdict(a), hash=digest(asdict(a)),
-                                   instance=self.source.instance_id))
+                                   instance=self._instance))
             tx.state["status"] = "ATTEMPTED"
 
         # No public resume-by-attempt API. Loss of this stack frame costs liveness.
-        with locked(self.db, "CALL") as tx:
+        with ExitStack() as stack, locked(self.db, "CALL") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             if tx.state["status"] != "ATTEMPTED":
                 return tx.outcome("NOT_READY")
             try:
+                self._lock_source(tx, stack)
                 self._check(tx, "CALL", a)
                 ticket = _ticket(tx)
                 # The local source invokes the guard inside its acceptance lock.
@@ -240,6 +275,7 @@ class Orders:
 
                 result = self.source.submit(deepcopy(ticket), guard)
                 require(checked, "MISSING_H3")
+                self._check_source(tx)
                 mapped = acceptance(result, ticket)
             except _BAD:
                 return tx.hold("UNKNOWN", tx.state["last_time"])
@@ -250,14 +286,15 @@ class Orders:
     @_resolve_disconnect
     def notify(self, callback):
         """Keep verified aliases and receipt-time facts. Only H7 advances fills."""
-        with locked(self.db, "REPORT") as tx:
+        with ExitStack() as stack, locked(self.db, "REPORT") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             try:
                 ticket = _ticket(tx)
                 ref = ticket["ref"]
-                require(ticket["instance"] == self.source.instance_id
-                        and self.source.verify(ref, callback) is True, "UNVERIFIED")
+                self._lock_source(tx, stack)
+                require(self.source.verify(ref, callback) is True, "UNVERIFIED")
+                self._check_source(tx)
                 require(set(callback) == {"event_id", "report_id", "fill"}
                         and digest(callback["fill"]["ticket"]) == digest(ticket), "WRONG_ORDER")
                 keys = (("event", callback["event_id"], callback),
@@ -278,6 +315,7 @@ class Orders:
                     tx.add(kind, value, key)
             tx.state["deliveries"] += 1
             tx.add("delivery", dict(callback=callback, mapped=tx.get("mapping") is not None,
+                                    revision=tx.revision + 1,
                                     watermark=tx.state["watermark"]), str(tx.state["deliveries"]))
             return tx.outcome("QUEUED")
 
@@ -287,7 +325,7 @@ class Orders:
         return self._recover(self.db)
 
     def _recover(self, db):
-        with locked(db, "RECOVER") as tx:
+        with ExitStack() as stack, locked(db, "RECOVER") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             s = tx.state
@@ -310,19 +348,24 @@ class Orders:
             try:
                 ticket = _ticket(tx)
                 ref = ticket["ref"]
+                self._lock_source(tx, stack)
                 accepted = acceptance(self.source.lookup(ref), ticket)
-                require(ticket["instance"] == self.source.instance_id, "SOURCE_CHANGED")
+                self._check_source(tx)
                 require(not tx.get("mapping") or digest(tx.get("mapping")) == digest(accepted),
                         "MAPPING_CONFLICT")
                 revision = tx.revision + 1
+                bounds = callback_bounds(tx.facts.get("delivery", {}), s["deliveries"],
+                                         revision, s["watermark"])
+                before = self.source.head(ref)
                 cut = self.source.query(ref, revision)
+                self._check_source(tx)
                 prior = tx.get("confirmation", str(s["watermark"]))
-                status, fills, remainder = verify_cut(cut, tx.get("origin"), accepted, revision, prior)
-                for delivery in tx.facts.get("delivery", {}).values():
-                    fill = delivery["callback"]["fill"]
-                    require(digest(fills.get(fill["execution_id"])) == digest(fill),
-                            "CALLBACK_MISMATCH")
+                status, fills, remainder = verify_cut(cut, tx.get("origin"), accepted,
+                                                      revision, prior, bounds)
                 require(self.source.complete(ref, cut, revision) is True, "STALE_CUT")
+                self._check_source(tx)
+                verify_append(before, self.source.head(ref), ticket, cut.records)
+                self._check_source(tx)
             except _BAD:
                 return tx.hold("UNKNOWN", now)
             if not tx.get("mapping"):
