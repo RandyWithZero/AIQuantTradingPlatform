@@ -1,0 +1,52 @@
+{
+  "context": {
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "permitted": true,
+    "trusted_source": true,
+    "scope_matches": true,
+    "schema_version": "1.0.0",
+    "live_enabled": false,
+    "allow_options": false
+  },
+  "as_of": "2026-01-05T14:30:00.000Z",
+  "seed": 7,
+  "quote": {
+    "instrument_id": "SYNTH",
+    "price": "10.00",
+    "currency": "USD",
+    "source": "synthetic",
+    "source_time": "2026-01-05T14:29:59.000Z",
+    "delayed": false
+  },
+  "templates": [
+    {
+      "security_type": "OPTION",
+      "instrument_id": "SYNTH-CALL",
+      "underlying": "SYNTH",
+      "right": "CALL",
+      "strike": "10.00",
+      "expiry": "2026-02-20",
+      "qty": "1",
+      "qty_unit": "CONTRACT",
+      "premium": "1.00",
+      "currency": "USD",
+      "multiplier": "100",
+      "deliverable": {"instrument_id": "SYNTH", "qty": "100", "qty_unit": "SHARE"}
+    },
+    {
+      "security_type": "OPTION",
+      "instrument_id": "SYNTH-CALL",
+      "underlying": "SYNTH",
+      "right": "CALL",
+      "strike": "10.00",
+      "expiry": "2026-03-20",
+      "qty": "3",
+      "qty_unit": "CONTRACT",
+      "premium": "1.25",
+      "currency": "USD",
+      "multiplier": "37",
+      "deliverable": {"instrument_id": "SYNTH", "qty": "75", "qty_unit": "SHARE"}
+    }
+  ]
+}
