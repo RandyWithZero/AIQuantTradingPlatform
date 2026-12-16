@@ -61,7 +61,7 @@ class Gateway:
         self._anchor = self._journal.fingerprint()
         self._fault = fault
         self._calls = []
-        self._fenced = False
+        self._fence_reason = None
         self._high = {}
         self._install(local, review)
 
@@ -73,28 +73,52 @@ class Gateway:
                 and (action != "submit" or access[2] == self._ticket.owner)):
             raise PermissionError("FORBIDDEN")
 
+    def _fence(self, reason):
+        # One consumed attempt per instance. Recovery cannot clear its first refusal.
+        if self._fence_reason is None:
+            self._fence_reason = reason
+
+    def fence_reason(self, session):
+        """First persistent block on new acceptance, independent of H3's outcome."""
+        with self._lock:
+            self._authorize(session, "read")
+            return self._fence_reason
+
     def _install(self, local, review):
         if type(review) is Review:
-            observed = {k: getattr(review, k) for k in ("now", "epoch", "risk_version")
-                        if integer(getattr(review, k))}
-            if any(value < self._high.get(k, 0) for k, value in observed.items()):
-                self._fenced = True
-                raise ValueError("FENCE_REGRESSED")
-            self._high.update(observed)
+            # Retain each readable high-water mark even if another field regresses.
+            regressed = False
+            for key in ("now", "epoch", "risk_version"):
+                value = getattr(review, key)
+                if integer(value):
+                    if value < self._high.get(key, 0):
+                        regressed = True
+                    else:
+                        self._high[key] = value
+            require(not regressed, "FENCE_REGRESSED")
         self._local = local
         self._review = review
         try:
             self._check_local()
         except ValueError:
-            self._fenced = True
+            self._fence("CONTEXT_MISMATCH")
         if type(review) is not Review or not review.valid_for(self._origin, self._decision):
-            self._fenced = True  # This T2 can never become a fresh attempt again.
+            self._fence("FENCED")
 
     def refresh(self, session, local, review):
         """Trusted harness publishes lease, connectivity and risk changes under the H3 lock."""
         with self._lock:
             self._authorize(session, "control")
-            self._install(local, review)
+            try:
+                self._install(local, review)
+            except Exception as error:
+                # Fail closed before releasing the H3 lock. Never expose input data.
+                code = error.args[0] if type(error) is ValueError and len(error.args) == 1 else None
+                if type(code) is str and code in ("CLOCK_UNTRUSTED", "FENCE_REGRESSED"):
+                    self._fence(code)
+                else:
+                    self._fence("REVIEW_ERROR")
+                raise
 
     def _connected(self):
         if type(self._review) is not Review or self._review.connected is not True:
@@ -132,7 +156,7 @@ class Gateway:
 
     def _eligible(self):
         self._connected()
-        require(not self._fenced and self._review.valid_for(self._origin, self._decision), "FENCED")
+        require(self._fence_reason is None and self._review.valid_for(self._origin, self._decision), "FENCED")
 
     def preflight(self, session, ticket):
         """OMS may check immediately before calling. H3 must repeat the check."""
@@ -199,7 +223,7 @@ class Gateway:
                     return self._journal.outcome
                 self._eligible()
                 if self._fault == "BEFORE_ACCEPT":
-                    self._fenced = True
+                    self._fence("UNKNOWN")
                     raise TimeoutError("UNKNOWN")
                 result = self._decide("ACCEPTED")
                 if self._fault == "LOSE_ACK":

@@ -96,15 +96,87 @@ def test_revocation_cannot_be_undone_by_restoring_inputs(inputs, gateway, ticket
         gateway.submit("worker1", ticket)
 
 
+@pytest.mark.parametrize("revoked", [False, True], ids=["time_missing", "revoked_clock_missing"])
+def test_s25_failed_review_fences_same_version(inputs, gateway, ticket, revoked):
+    local, review = inputs["local"], inputs["review"]
+    gateway.preflight("worker1", ticket)
+    assert gateway.fence_reason("oms") is None
+    with pytest.raises(ValueError, match="^CLOCK_UNTRUSTED$"):
+        gateway.refresh("venue", local, replace(review, now=None, revoked=revoked))
+    assert gateway.fence_reason("oms") == "CLOCK_UNTRUSTED"
+    gateway.refresh("venue", local, replace(review, now=1))
+    with pytest.raises(ValueError, match="^FENCED$"):
+        gateway.preflight("worker1", ticket)
+    assert gateway.counters("oms") == dict(C=0, S=0, calls=())
+    # Explicit fault injection after preflight refused. OMS must not do this.
+    with pytest.raises(ValueError, match="^FENCED$"):
+        gateway.submit("worker1", ticket)
+    assert gateway.counters("oms") == dict(C=1, S=0, calls=("FENCED",))
+    assert gateway.lookup("oms", ticket.ref) is None
+    assert gateway.fence_reason("oms") == "CLOCK_UNTRUSTED"
+    assert gateway.seal("recover", ticket).state == "SEALED_UNACCEPTED"
+
+
+def test_unexpected_review_error_is_propagated_but_not_recorded_verbatim(inputs, gateway, ticket, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("synthetic review unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(inputs["review"]), "valid_for", fail)
+        with pytest.raises(RuntimeError, match="synthetic review unavailable"):
+            gateway.refresh("venue", inputs["local"], inputs["review"])
+    gateway.refresh("venue", inputs["local"], inputs["review"])
+    assert gateway.fence_reason("oms") == "REVIEW_ERROR"
+    with pytest.raises(ValueError, match="FENCED"):
+        gateway.submit("worker1", ticket)
+    assert gateway.counters("oms") == dict(C=1, S=0, calls=("FENCED",))
+
+
+def test_failed_review_preserves_each_high_water_mark(inputs, gateway, ticket):
+    local, review = inputs["local"], inputs["review"]
+    with pytest.raises(ValueError, match="CLOCK_UNTRUSTED"):
+        gateway.refresh("venue", local, replace(review, now=None, revoked=True, risk_version=2))
+    # The old version is rejected, but the new epoch and clock must still stick.
+    with pytest.raises(ValueError, match="FENCE_REGRESSED"):
+        gateway.refresh("venue", local, replace(review, now=1, epoch=2))
+    current = replace(review, now=1, epoch=2, risk_version=2)
+    for older in (replace(current, epoch=1), replace(current, now=0)):
+        with pytest.raises(ValueError, match="FENCE_REGRESSED"):
+            gateway.refresh("venue", local, older)
+    gateway.refresh("venue", local, current)
+    assert gateway.fence_reason("oms") == "CLOCK_UNTRUSTED"
+    with pytest.raises(ValueError, match="FENCED"):
+        gateway.submit("worker1", ticket)
+    assert gateway.counters("oms") == dict(C=1, S=0, calls=("FENCED",))
+
+
+def test_failed_review_after_acceptance_keeps_original_outcome(inputs, opened, ticket):
+    local, review = inputs["local"], inputs["review"]
+    outcome = opened.lookup("oms", ticket.ref)
+    with pytest.raises(ValueError, match="CLOCK_UNTRUSTED"):
+        opened.refresh("venue", local, replace(review, now=None, revoked=True))
+    assert opened.lookup("oms", ticket.ref) == outcome
+    opened.refresh("venue", local, replace(review, now=1))
+    with pytest.raises(ValueError, match="ALREADY_ACCEPTED"):
+        opened.seal("recover", ticket)
+    assert opened.lookup("oms", ticket.ref) == outcome
+    assert outcome.state == "ACCEPTED" and outcome.position == 7
+    assert opened.replay("oms", ticket.ref) == (outcome.response,)
+    assert opened.counters("oms") == dict(C=1, S=1, calls=("ACCEPTED",))
+    assert opened.cancel("oms", ticket.ref) == "CANCEL_PENDING"
+
+
 @pytest.mark.parametrize("session", ["other", "unknown"])
 def test_no_cross_domain_access(session, gateway, ticket):
     for fn, args in [(gateway.submit, (ticket,)), (gateway.seal, (ticket,)),
                      (gateway.cancel, (ticket.ref,)), (gateway.query, (ticket.ref, 0)),
                      (gateway.replay, (ticket.ref,)), (gateway.counters, ()),
-                     (gateway.lookup, ("invalid",)), (gateway.refresh, (None, None))]:
+                     (gateway.lookup, ("invalid",)), (gateway.refresh, (None, None)),
+                     (gateway.fence_reason, ())]:
         with pytest.raises(PermissionError, match="FORBIDDEN"):
             fn(session, *args)
     assert gateway.counters("oms")["S"] == 0
+    assert gateway.fence_reason("oms") is None
 
 
 @pytest.mark.parametrize("field,value", [
@@ -196,10 +268,20 @@ def test_missing_review_cannot_reset_epoch(inputs, gateway):
 
 def test_missing_outcome_with_residual_position_never_seals(opened, ticket):
     # Simulate a partial read. Recovery must not overwrite position 7.
-    opened._journal = replace(opened._journal, outcome=None)
+    original = opened._journal
+    opened._journal = replace(original, outcome=None)
     with pytest.raises(ValueError, match="CONTEXT_MISMATCH"):
         opened.seal("recover", ticket)
+    with pytest.raises(ValueError, match="CONTEXT_MISMATCH"):
+        opened.preflight("worker1", ticket)
+    with pytest.raises(ValueError, match="CONTEXT_MISMATCH"):
+        opened.submit("worker1", ticket)
     assert opened._journal.records[6]["content"]["state"] == "ACCEPTED"
+    assert opened._journal == replace(original, outcome=None)
+    # Restore only the unreadable field before using the public counters.
+    opened._journal = replace(opened._journal, outcome=original.outcome)
+    assert opened.counters("oms") == dict(C=2, S=1, calls=("ACCEPTED", "CONTEXT_MISMATCH"))
+    assert opened.lookup("oms", ticket.ref) == original.outcome
 
 
 def test_local_mapping_present_before_h3(inputs, gateway, ticket):
