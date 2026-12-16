@@ -99,13 +99,8 @@ def _session(instant, calendar, terms):
     except (OverflowError, ZoneInfoNotFoundError) as exc:
         raise ValueError("CALENDAR_UNKNOWN") from exc
     day = local.date().isoformat()
-    if terms:
-        if day < terms["effective_date"]:
-            raise ValueError("NOT_EFFECTIVE")
-        if instant >= _instant(terms["expires_at"]):
-            raise ValueError("EXPIRED")
-        if instant >= _instant(terms["last_trade_at"]):
-            raise ValueError("TRADING_ENDED")
+    if terms and day < terms["effective_date"]:
+        raise ValueError("NOT_EFFECTIVE")
     kind = calendar["days"].get(day)
     if kind is None:
         raise ValueError("CALENDAR_UNKNOWN")
@@ -206,6 +201,13 @@ def screen(route: str, at: str, raw: bytes | None) -> MarketQuote:
         raise ValueError("QUOTE_CROSSED")
     calendar = rules["calendars"][rule["calendar_id"]]
     terms = rule.get("terms")
+    # _rank guarantees source <= now. The decision clock therefore bounds both
+    # timestamps, and expiry takes precedence over an earlier trading cutoff.
+    if terms:
+        if now >= _instant(terms["expires_at"]):
+            raise ValueError("EXPIRED")
+        if now >= _instant(terms["last_trade_at"]):
+            raise ValueError("TRADING_ENDED")
     if _session(source, calendar, terms) != _session(now, calendar, terms):
         raise ValueError("SESSION_CLOSED")
     if now - source >= timedelta(milliseconds=5000):

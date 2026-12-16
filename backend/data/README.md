@@ -45,7 +45,8 @@ DATA01_OPS_TEST=1 python -m pytest tests/data -q -rs
 只读入口 `backend.data.market_quotes` 遵循 [ADR 0003](../../docs/adr/0003-market-snapshots.md) 的固定合成计划。仅用于 SIMULATOR/A，两个交易开关均关闭。旧 `quotes`、数据库、事件及订单路径不变。没有 v2 写入、交易授权或提交能力。
 
 - `screen(route, at, raw)` 检查一条 UTF-8 JSON 字节串。`route` 和决策时刻 `at` 由可信测试计划独立提供。外层字段为 `snapshot_id`、`snapshot`、`received_at`、`available_at`、`license`、`adjustment_version`、`delayed`、`bid_minor`、`ask_minor`。内层 `snapshot` 是完整 market-v2 快照。规则取自固定摘要的 `contracts/market-v2/rules.json`，版本 2.0.0。六处引用均须匹配预期合约及 trace。不得根据报价反推路由。
-- `snapshot.as_of` 是源端产生时刻，接收和最早可读时刻依次不早于前者，均为 UTC 毫秒 Z。决策时须全部已可见。源端和决策时刻须在同一当地日期、同一开市窗口内，含开不含收。优先检查合约生效、到期、交易截止和时段，再按源时间判断 5000 ms 起过期。禁止跨午休、跨日和未知日回退。
+- `snapshot.as_of` 是源端产生时刻，接收和最早可读时刻依次不早于前者，均为 UTC 毫秒 Z。决策时须全部已可见。源端和决策时刻须在同一当地日期、同一开市窗口内，含开不含收。禁止跨午休、跨日和未知日回退。
+- 通过可见性、账户域、路由、绑定和报价校验后，期权按决策时刻判断上界。`at >= expires_at` 优先报 `EXPIRED`，即使源时刻已经越过交易截止。`last_trade_at <= at < expires_at` 报 `TRADING_ENDED`。源时刻不晚于决策时刻，故通过上述检查时两者均未到截止。再分别核对源端与决策时刻的生效日和交易窗口，最后按源时间判断 5000 ms 起过期。
 - 报价仅限 `SYNTHETIC_ONLY`、`delayed=false`。默认 `raw-v1`，股票另可读取独立的 `split-2-for-1-v1` 合成修订。读取器不计算复权。调整期权使用独立 PUT 条款，不套用股票拆股。双边均为 1 到 999999999 的整数分，按各自档位检查，买价不得高于卖价。快照的 `price_minor` 为独立查询价，按同一档位检查，不用作买卖价。数量等于手数乘每手单位并符合步长。
 - `visible(route, at, history)` 读取可解析的有限字节串序列，先按合约和三时刻筛选。仅对可见数据按该合约内的快照 ID 去重，同 ID 不同字节报 `SNAPSHOT_CONFLICT`。按源时间、可用时间降序选择，首位并列报 `SNAPSHOT_AMBIGUOUS`。最高优先级记录不合格就隔离，禁止挑旧价。无法解析的信封、重复键或不可确定的时钟会中止读取。
 - 成功返回不可变 `MarketQuote`，包含原始字节、三时刻、币种、单位、日历版本及双边价。`contract_status` 股票为 `CONTRACT_VALID`，期权始终为 `OPTIONS_DISABLED`。失败抛出带本地原因码的 `ValueError`，调用方保留原文并隔离。引用只证明静态绑定，后续使用需另核完整原始证据和权限。

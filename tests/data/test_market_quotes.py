@@ -14,6 +14,7 @@ EXAMPLES = json.loads((ROOT / "examples.json").read_bytes())
 VECTORS = json.loads((ROOT / "vectors.json").read_bytes())
 FIXTURE = json.loads(Path(__file__).with_name("market_quotes.json").read_bytes())
 BOOKS = FIXTURE["books"]
+OPTIONS = ("US-C", "US-P", "HK-C", "HK-P")
 
 
 def observation(route, source=None):
@@ -64,6 +65,46 @@ def test_session(case):
     quote = observation(case["route"], case["as_of"])
     quote["snapshot_id"] = case["id"]
     check(case, quote, case["at"])
+
+
+@pytest.mark.parametrize("route", OPTIONS)
+@pytest.mark.parametrize("reader", [market.screen, market.visible])
+@pytest.mark.parametrize("source,decision,expected", [
+    ("last-open", "last-open", "OPTIONS_DISABLED"),
+    ("last-open", "cutoff", "TRADING_ENDED"),
+    ("cutoff", "cutoff", "TRADING_ENDED"),
+    ("pre-expiry", "pre-expiry", "TRADING_ENDED"),
+    ("pre-expiry", "expiry", "EXPIRED"),
+    ("pre-expiry", "post-expiry", "EXPIRED"),
+    ("last-open", "expiry", "EXPIRED"),
+    ("expiry", "expiry", "EXPIRED"),
+])
+def test_option_decision_boundary(route, reader, source, decision, expected):
+    terms = EXAMPLES[route]["binding"]["terms"]
+    cutoff, expiry = terms["last_trade_at"], terms["expires_at"]
+    times = {
+        "last-open": offset(cutoff, -1), "cutoff": cutoff,
+        "pre-expiry": offset(expiry, -1), "expiry": expiry, "post-expiry": offset(expiry, 1),
+    }
+    raw = encode(observation(route, times[source]))
+    arg = [raw] if reader is market.visible else raw
+    if expected == "OPTIONS_DISABLED":
+        assert reader(route, times[decision], arg).contract_status == expected
+    else:
+        with pytest.raises(ValueError, match=f"^{expected}$"):
+            reader(route, times[decision], arg)
+
+
+@pytest.mark.parametrize("route", OPTIONS)
+def test_expiry_does_not_mask_invalid_latest_quote(route):
+    expiry = EXAMPLES[route]["binding"]["terms"]["expires_at"]
+    old = encode(observation(route, offset(expiry, -2)))
+    latest = observation(route, offset(expiry, -1))
+    latest.update(snapshot_id="crossed", bid_minor=3000)
+    with pytest.raises(ValueError, match="^QUOTE_CROSSED$"):
+        market.screen(route, expiry, encode(latest))
+    with pytest.raises(ValueError, match="^QUOTE_CROSSED$"):
+        market.visible(route, expiry, [old, encode(latest)])
 
 
 def change(obj, path, value):
