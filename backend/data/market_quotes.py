@@ -30,6 +30,12 @@ _FIELDS = {"snapshot", "snapshot_id", "received_at", "available_at", "license",
 class MarketQuote:
     contract_id: str
     snapshot_id: str
+    as_of: str
+    received_at: str
+    available_at: str
+    calendar_version: str
+    currency: str
+    quote_unit: str
     bid_minor: int
     ask_minor: int
     contract_status: str
@@ -47,12 +53,14 @@ def _invalid_number(token):
     raise ValueError("SCHEMA_INVALID")
 
 
-def _decode(raw):
+def _decode(raw, *, index_only=False):
     if type(raw) is not bytes:
         raise ValueError("SCHEMA_INVALID")
     try:
+        # A fractional price in a later revision must not invalidate an earlier read.
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
-                         parse_float=_invalid_number, parse_constant=_invalid_number)
+                         parse_float=float if index_only else _invalid_number,
+                         parse_constant=_invalid_number)
     except (ValueError, RecursionError) as exc:
         raise ValueError("SCHEMA_INVALID") from exc
     if not isinstance(obj, dict):
@@ -74,11 +82,13 @@ def _rules():
 
 
 def _instant(value):
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("CLOCK_UNTRUSTED")
     try:
         instant = datetime.fromisoformat(value)
-    except (TypeError, ValueError) as exc:
+    except ValueError as exc:
         raise ValueError("CLOCK_UNTRUSTED") from exc
-    if instant.isoformat(timespec="milliseconds").replace("+00:00", "Z") != value or not value.endswith("Z"):
+    if instant.isoformat(timespec="milliseconds").replace("+00:00", "Z") != value:
         raise ValueError("CLOCK_UNTRUSTED")
     return instant
 
@@ -201,7 +211,12 @@ def screen(route: str, at: str, raw: bytes | None) -> MarketQuote:
     if now - source >= timedelta(milliseconds=5000):
         raise ValueError("QUOTE_STALE")
     status = "OPTIONS_DISABLED" if terms else "CONTRACT_VALID"
-    return MarketQuote(route, quote["snapshot_id"], bid, ask, status, raw)
+    return MarketQuote(
+        contract_id=route, snapshot_id=quote["snapshot_id"], as_of=quote["snapshot"]["as_of"],
+        received_at=quote["received_at"], available_at=quote["available_at"],
+        calendar_version=rule["calendar_version"], currency=rule["currency"],
+        quote_unit=rule["quote_unit"], bid_minor=bid, ask_minor=ask, contract_status=status, raw=raw,
+    )
 
 
 def visible(route: str, at: str, history: Iterable[bytes]) -> MarketQuote:
@@ -213,7 +228,7 @@ def visible(route: str, at: str, history: Iterable[bytes]) -> MarketQuote:
     winners = []
     seen = {}
     for raw in history:
-        quote = _decode(raw)
+        quote = _decode(raw, index_only=True)
         snapshot = quote.get("snapshot")
         if not isinstance(snapshot, dict):
             raise ValueError("SNAPSHOT_MISSING")

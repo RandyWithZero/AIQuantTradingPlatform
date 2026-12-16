@@ -39,3 +39,35 @@ DATA01_OPS_TEST=1 python -m pytest tests/data -q -rs
 ```
 
 迁移使用事务，已有同名 schema 会失败。停止写入后，仅空库可执行 down。非空时冻结、保留原库和去重记录，在隔离副本上验证兼容读者。代码回退另提 revert PR。禁止删除历史后重新派发。
+
+## DATA-02 · 分市场合成报价
+
+只读入口 `backend.data.market_quotes` 遵循 [ADR 0003](../../docs/adr/0003-market-snapshots.md) 的固定合成计划。仅用于 SIMULATOR/A，两个交易开关均关闭。旧 `quotes`、数据库、事件及订单路径不变。没有 v2 写入、交易授权或提交能力。
+
+- `screen(route, at, raw)` 检查一条 UTF-8 JSON 字节串。`route` 和决策时刻 `at` 由可信测试计划独立提供。外层字段为 `snapshot_id`、`snapshot`、`received_at`、`available_at`、`license`、`adjustment_version`、`delayed`、`bid_minor`、`ask_minor`。内层 `snapshot` 是完整 market-v2 快照。规则取自固定摘要的 `contracts/market-v2/rules.json`，版本 2.0.0。六处引用均须匹配预期合约及 trace。不得根据报价反推路由。
+- `snapshot.as_of` 是源端产生时刻，接收和最早可读时刻依次不早于前者，均为 UTC 毫秒 Z。决策时须全部已可见。源端和决策时刻须在同一当地日期、同一开市窗口内，含开不含收。优先检查合约生效、到期、交易截止和时段，再按源时间判断 5000 ms 起过期。禁止跨午休、跨日和未知日回退。
+- 报价仅限 `SYNTHETIC_ONLY`、`delayed=false`。默认 `raw-v1`，股票另可读取独立的 `split-2-for-1-v1` 合成修订。读取器不计算复权。调整期权使用独立 PUT 条款，不套用股票拆股。双边均为 1 到 999999999 的整数分，按各自档位检查，买价不得高于卖价。快照的 `price_minor` 为独立查询价，按同一档位检查，不用作买卖价。数量等于手数乘每手单位并符合步长。
+- `visible(route, at, history)` 读取可解析的有限字节串序列，先按合约和三时刻筛选。仅对可见数据按该合约内的快照 ID 去重，同 ID 不同字节报 `SNAPSHOT_CONFLICT`。按源时间、可用时间降序选择，首位并列报 `SNAPSHOT_AMBIGUOUS`。最高优先级记录不合格就隔离，禁止挑旧价。无法解析的信封、重复键或不可确定的时钟会中止读取。
+- 成功返回不可变 `MarketQuote`，包含原始字节、三时刻、币种、单位、日历版本及双边价。`contract_status` 股票为 `CONTRACT_VALID`，期权始终为 `OPTIONS_DISABLED`。失败抛出带本地原因码的 `ValueError`，调用方保留原文并隔离。引用只证明静态绑定，后续使用需另核完整原始证据和权限。
+
+### 样例与复测
+
+[机读样例](../../tests/data/market_quotes.json) 的 books 按合约键提供买卖价。按 route 从 [examples.json](../../contracts/market-v2/examples.json) 取独立副本，替换 as_of，收取与可用时间初始均等于源时刻。sessions 列出决策时刻、预期首码和 ID。另按 [vectors.json](../../contracts/market-v2/vectors.json) 重放上游向量。构造及异常覆盖见 [测试](../../tests/data/test_market_quotes.py)。
+
+|类别与合约|日历版本与单位|可用 / 隔离样例 ID|
+|---|---|---|
+|US-STOCK · US-S|us-eq-2，USD 每股 1 分档，1 股一手|D2-US-S-winter、D2-US-S-dst / D2-US-S-stale|
+|HK-STOCK · HK-S|hk-eq-2，HKD 每股 5 分档，100 股一手|D2-HK-S-reopen / D2-HK-S-lunch|
+|US-OPTION · US-C、US-P|us-opt-2，USD 每权利金单位 5 分档，1 张一手|D2-US-P-adjusted / D2-US-C-cutoff|
+|HK-OPTION · HK-C、HK-P|hk-opt-2，HKD 每权利金单位 2 分档，1 张一手|D2-HK-C-reopen / D2-HK-P-cutoff|
+
+日历只覆盖 2026 年 3 月 6、9、20 日普通市，10 日半日市，11 日全休，股票另含 1 月 5 日。纽约只抽样春季偏移变化。3 月 20 日期权单独截止，纽约 15:45、香港 15:30，均于当地 16:00 到期。上述日期与条款只供合成测试，不能推断真实交易所规则。
+
+按[离线环境说明](../../docs/operations/simulator/README.md) 准备指定节点和锁定依赖，设置 EXPECTED_HOST、WHEELS、SOURCE_REV。标准入口导出 tests 下的 JSON 和 contracts，逐项日志中 DATA02 后依次为样例、路由、预期日历及版本、源端、接收、可用、决策、预期与实测码。
+
+```sh
+ops/simulator/run.sh data python -m pytest tests/data -vv -rs -p no:cacheprovider
+ops/simulator/run.sh data python -m pytest tests/data/test_market_quotes.py -q -s -p no:cacheprovider
+```
+
+回退时先停用新增读取方，保留源记录、修订及隔离证据，经独立复核另提回退 PR。无需回滚数据库。

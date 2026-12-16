@@ -45,6 +45,11 @@ def check(case, quote, at):
         actual = result.contract_status
         assert result.raw == raw and result.contract_id == route
         assert result.snapshot_id == quote["snapshot_id"]
+        assert result.as_of == quote["snapshot"]["as_of"]
+        assert result.received_at == quote["received_at"] and result.available_at == quote["available_at"]
+        rule = EXAMPLES[route]["binding"]
+        assert result.calendar_version == rule["calendar_version"]
+        assert (result.currency, result.quote_unit) == (rule["currency"], rule["quote_unit"])
         assert (result.bid_minor, result.ask_minor) == (quote["bid_minor"], quote["ask_minor"])
         assert market.visible(route, at, [raw]) == result
     snapshot = quote["snapshot"]
@@ -113,6 +118,8 @@ def test_quarantine(route, label, patch, age, expect):
 def test_knowledge_time(route):
     quote = observation(route)
     t = quote["received_at"]
+    if route.endswith("-S"):
+        quote.update(bid_minor=1000, ask_minor=1020)
     original = encode(quote)
     received, available = offset(t, 1000), offset(t, 2000)
     quote.update(snapshot_id="q2", received_at=received, available_at=available)
@@ -136,6 +143,24 @@ def test_knowledge_time(route):
         market.visible(route, available, [revised, encode(dict(quote, bid_minor=10))])
     with pytest.raises(ValueError, match="QUOTE_CROSSED"):
         market.visible(route, available, [original, encode(dict(quote, bid_minor=3000))])
+    malformed = encode(dict(quote, ask_minor=1000.5))
+    assert market.visible(route, received, [malformed, original]).raw == original
+    with pytest.raises(ValueError, match="SCHEMA_INVALID"):
+        market.visible(route, available, [malformed, original])
+
+
+@pytest.mark.parametrize("route", BOOKS)
+def test_newer_source_beats_late_revision(route):
+    old = observation(route)
+    t = old["received_at"]
+    now = offset(t, 2000)
+    old.update(available_at=now, snapshot_id="revision")
+    fresh = encode(observation(route, offset(t, 1000)))
+    assert market.visible(route, now, [fresh, encode(old)]).raw == fresh
+    if route.endswith(("-C", "-P")):
+        old.update(adjustment_version="split-2-for-1-v1")
+        with pytest.raises(ValueError, match="ADJUSTMENT_UNKNOWN"):
+            market.screen(route, now, encode(old))
 
 
 @pytest.mark.parametrize("route", BOOKS)
