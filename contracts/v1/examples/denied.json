@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0.0",
+  "event_type": "RiskDecision",
+  "event_id": "00000000-0000-4000-8000-000000000007",
+  "trace_id": "00000000-0000-4000-8000-000000000100",
+  "correlation_id": "00000000-0000-4000-8000-000000000101",
+  "causation_id": "00000000-0000-4000-8000-000000000002",
+  "occurred_at": "2026-01-05T14:30:00.000Z",
+  "recorded_at": "2026-01-05T14:30:00.000Z",
+  "source_timezone": "UTC",
+  "environment": "SIMULATOR",
+  "account_id": "A",
+  "payload": {
+    "intent_id": "00000000-0000-4000-8000-000000000013",
+    "intent_hash": "106779895d94105f7429e4e3cc51ce9cc9d96e13a7a1f06a7fbddeaa6aa43b63",
+    "policy_version": "sim-v1",
+    "policy_hash": "34831f2d3bd9369b6fbd0538b5bf1da00f4318fdbc7d96559e6a2c8cd7318ac6",
+    "snapshot_id": "portfolio-1",
+    "evaluated_at": "2026-01-05T14:30:00.000Z",
+    "expires_at": "2026-01-05T14:31:00.000Z",
+    "decision_id": "00000000-0000-4000-8000-000000000017",
+    "allowed": false,
+    "reason_codes": [
+      "HEALTH_UNKNOWN"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "policy_version": "sim-v1",
+  "environment": "SIMULATOR",
+  "account_id": "A",
+  "live_enabled": false,
+  "allow_options": false,
+  "quote_max_age_ms_exclusive": 5000,
+  "position_max_age_ms_exclusive": 5000,
+  "clock_skew_ms": 0,
+  "unknown_review_after_ms": 30000
+}
