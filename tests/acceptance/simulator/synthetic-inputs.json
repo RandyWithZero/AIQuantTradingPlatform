@@ -1,0 +1,803 @@
+{
+  "fixture_version": "simulator-acceptance-v2",
+  "kind": "acceptance_test_dsl_not_product_contract",
+  "execution_status": "NOT RUN",
+  "implementation_commit": null,
+  "clock_utc": "2026-01-05T14:30:00Z",
+  "policy": {
+    "environment": "SIMULATOR",
+    "live_enabled": false,
+    "allow_options": false,
+    "allowed_account": "A",
+    "quote_age_boundary": "0 <= age_ms < 5000",
+    "quote_age_ms_limit": 5000
+  },
+  "initial_state": {
+    "account": "A",
+    "currency": "USD",
+    "cash": "1000.00",
+    "positions": {
+      "SYNTH": "0"
+    },
+    "fee": "0.00"
+  },
+  "intent": {
+    "alias": "I",
+    "environment": "SIMULATOR",
+    "account": "A",
+    "strategy_version": "qa-synthetic-v1",
+    "instrument": "SYNTH",
+    "security_type": "STOCK",
+    "side": "BUY",
+    "quantity": "10",
+    "limit_price": "10.00",
+    "currency": "USD",
+    "idempotency_key": "qa-sim-a-i-001",
+    "evidence_snapshot": "simulator-acceptance-v2"
+  },
+  "quote": {
+    "instrument": "SYNTH",
+    "price": "10.00",
+    "currency": "USD",
+    "source": "synthetic",
+    "source_time": "2026-01-05T14:29:59Z",
+    "delayed": false
+  },
+  "authorization": {
+    "kind": "synthetic_scoped_authorization",
+    "environment": "SIMULATOR",
+    "account": "A",
+    "intent_alias": "I",
+    "expires_at": "2026-01-05T14:31:00Z",
+    "alias": "A1"
+  },
+  "executions": {
+    "E1": {
+      "execution_id": "qa-e1",
+      "order_alias": "I",
+      "quantity_delta": "10",
+      "price": "10.00",
+      "fee": "0.00"
+    },
+    "P1": {
+      "execution_id": "qa-p1",
+      "order_alias": "I",
+      "quantity_delta": "4",
+      "price": "10.00",
+      "fee": "0.00"
+    },
+    "P2": {
+      "execution_id": "qa-p2",
+      "order_alias": "I",
+      "quantity_delta": "6",
+      "price": "10.00",
+      "fee": "0.00"
+    }
+  },
+  "disabled_option": {
+    "alias": "O",
+    "instrument": "SYNTH-CALL",
+    "underlying": "SYNTH",
+    "right": "CALL",
+    "strike": "10.00",
+    "expiry": "2026-02-20",
+    "quantity": "1",
+    "premium": "1.00",
+    "currency": "USD",
+    "multiplier": "100",
+    "deliverable": {
+      "instrument": "SYNTH",
+      "quantity": "100"
+    }
+  },
+  "unsupported_assignment": {
+    "alias": "PA",
+    "event_id": "qa-assignment-1",
+    "environment": "SIMULATOR",
+    "account": "A",
+    "option": "SYNTH-CALL",
+    "assigned_contracts": "1",
+    "claimed_total_contracts": "2",
+    "actual_option_position": "0"
+  },
+  "oracles": {
+    "filled_once": {
+      "calls": 1,
+      "submissions": 1,
+      "ledger_business_events": 1,
+      "cash": "900.00",
+      "position": "10",
+      "reserved": "0.00",
+      "releases": 0
+    },
+    "filled_parts": {
+      "calls": 1,
+      "submissions": 1,
+      "ledger_business_events": 2,
+      "cash": "900.00",
+      "position": "10",
+      "reserved": "0.00",
+      "releases": 0
+    },
+    "unchanged": {
+      "calls": 0,
+      "submissions": 0,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "0.00",
+      "releases": 0
+    },
+    "rejected": {
+      "calls": 1,
+      "submissions": 1,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "0.00",
+      "releases": 1
+    },
+    "pending": {
+      "calls": 1,
+      "submissions": 1,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "100.00",
+      "releases": 0
+    },
+    "sealed": {
+      "calls": 1,
+      "submissions": 0,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "0.00",
+      "releases": 1
+    },
+    "expired_ready": {
+      "calls": 0,
+      "submissions": 0,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "0.00",
+      "releases": 1
+    },
+    "held_ready": {
+      "calls": 0,
+      "submissions": 0,
+      "ledger_business_events": 0,
+      "cash": "1000.00",
+      "position": "0",
+      "reserved": "100.00",
+      "releases": 0
+    }
+  },
+  "reference_model": "1a04b35f7493e7b35e8754f68987a5a023d44905",
+  "intent_J": {
+    "copy": "I",
+    "idempotency_key": "qa-sim-a-j-002",
+    "authorization_alias": "A2"
+  },
+  "configuration": {
+    "environment": "SIMULATOR",
+    "account": "A",
+    "source": "synthetic",
+    "adapter": "in_process",
+    "live_enabled": false,
+    "allow_options": false
+  },
+  "scenarios": [
+    {
+      "id": "S01",
+      "input": "I",
+      "actions": [
+        "submit",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S02",
+      "input": "I",
+      "actions": [
+        "submit",
+        "replay_same_intent",
+        "replay_same_intent",
+        "E1",
+        "E1",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S03",
+      "input": "I",
+      "actions": [
+        "concurrent_same_intent_twice",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S04",
+      "input": "I",
+      "actions": [
+        "submit",
+        "replay_same_key_quantity_11",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S05",
+      "input": "I",
+      "actions": [
+        "crash_H1",
+        "assert_atomic_rollback",
+        "restart",
+        "replay",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S06",
+      "input": "I",
+      "actions": [
+        "crash_H2",
+        "restart",
+        "redeliver_outbox_twice",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S07",
+      "input": "I",
+      "actions": [
+        "accept_H3_drop_ack_disconnect",
+        "replay_I",
+        "H7_missing_page",
+        "H7_original_filled_E1",
+        "late_E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S08",
+      "input": "I",
+      "actions": [
+        "crash_H4",
+        "restart",
+        "H7_wrong_digest",
+        "H7_original_open",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S09",
+      "input": "I",
+      "actions": [
+        "submit",
+        "E1_crash_H5",
+        "assert_atomic_rollback",
+        "restart",
+        "recover_original_receipt",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S10",
+      "input": "I",
+      "actions": [
+        "submit",
+        "E1_crash_H6",
+        "restart",
+        "E1",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S11",
+      "input": "I",
+      "actions": [
+        "submit",
+        "P1",
+        "P1",
+        "P2",
+        "P2",
+        "P1"
+      ],
+      "oracle": "filled_parts"
+    },
+    {
+      "id": "S12",
+      "input": "I",
+      "actions": [
+        "submit",
+        "P2",
+        "old_ack",
+        "P1",
+        "confirm_filled",
+        "old_partial_status"
+      ],
+      "oracle": "filled_parts"
+    },
+    {
+      "id": "S13",
+      "input": "I",
+      "actions": [
+        "submit",
+        "reject",
+        "repeat_reject",
+        "H7_confirm_rejected",
+        "reread"
+      ],
+      "oracle": "rejected"
+    },
+    {
+      "id": "S14",
+      "input": "I",
+      "variants": [
+        {
+          "branch": "accepted",
+          "actions": [
+            "submit",
+            "source_accept_I",
+            "drop_ack",
+            "timeout_H7",
+            "replay_I",
+            "attempt_new_J",
+            "timeout_H7",
+            "replay_I",
+            "attempt_new_J",
+            "timeout_H7",
+            "replay_I",
+            "attempt_new_J"
+          ],
+          "timeout_ms": [
+            0,
+            29999,
+            30000
+          ],
+          "states": [
+            "UNKNOWN",
+            "UNKNOWN",
+            "NEEDS_REVIEW"
+          ],
+          "require": [
+            "source_accept_record",
+            "attempt_J",
+            "ACCOUNT_FROZEN_J",
+            "no_resend",
+            "no_release"
+          ],
+          "oracle": "pending"
+        },
+        {
+          "branch": "sealed_unaccepted",
+          "actions": [
+            "call_once",
+            "seal_no_acceptance",
+            "H7_gap",
+            "replay_I",
+            "attempt_new_J",
+            "commit_1",
+            "reread_old",
+            "read_new",
+            "recheck_under_lock",
+            "reread"
+          ],
+          "sealed_at": 2,
+          "barrier": 3,
+          "initial_committed": [
+            2,
+            3
+          ],
+          "initial_watermark": 0,
+          "initial_reserved": "100.00",
+          "initial_releases": 0,
+          "old_read": "HOLD",
+          "new_watermark": 3,
+          "complete_streams": [
+            "outcomes",
+            "orders",
+            "fills",
+            "corrections",
+            "positions",
+            "balances",
+            "unsettled"
+          ],
+          "oracle": "sealed",
+          "require": [
+            "sealed_record",
+            "no_acceptance",
+            "no_source_order",
+            "no_fill",
+            "local_orders_read_empty",
+            "local_mapped_read_empty",
+            "no_local_acceptance_receipt_or_fill",
+            "original_attempt_for_order",
+            "original_grant_matches_issued",
+            "consumed_by_original_attempt",
+            "attempt_J",
+            "ACCOUNT_FROZEN_J",
+            "consistent_ledger",
+            "recheck_all_under_lock_before_release"
+          ],
+          "locked_recheck": {
+            "scope": "all_release_conditions",
+            "unchanged": ["version", "watermark", "pending_deliveries", "reservation"],
+            "consumed_by": "attempt.attempt_id"
+          },
+          "on_missing_conflicting_or_changed_proof": {
+            "result": "HOLD",
+            "frozen": true,
+            "reserved": "100.00",
+            "releases": 0
+          },
+          "on_complete_proof": {
+            "release_once_by": "original_reservation_key",
+            "atomic": ["proof", "release", "audit"],
+            "additional_releases_on_reread": 0,
+            "automatic_unfreeze": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "S15",
+      "input": "I",
+      "variants": [
+        {
+          "quote_age_seconds": "4.999",
+          "oracle": "pending"
+        },
+        {
+          "quote_age_seconds": "5.000",
+          "oracle": "unchanged"
+        },
+        {
+          "quote_age_seconds": "5.001",
+          "oracle": "unchanged"
+        }
+      ],
+      "actions": [
+        "check_age_H0",
+        "attempt_submit_with_freshness_check"
+      ]
+    },
+    {
+      "id": "S16",
+      "input": "I",
+      "variants": [
+        {
+          "expires_at": "2026-01-05T14:29:59.999Z",
+          "oracle": "unchanged"
+        },
+        {
+          "advance_clock_at": "H2",
+          "now": "2026-01-05T14:31:00.001Z",
+          "oracle": "expired_ready",
+          "evidence": "complete_unclaimed_ready",
+          "after": [
+            "cleanup",
+            "reread"
+          ]
+        },
+        {
+          "advance_clock_at": "H2",
+          "now": "2026-01-05T14:31:00.001Z",
+          "oracle": "held_ready",
+          "evidence": "missing_freeze_state",
+          "after": [
+            "cleanup",
+            "reread"
+          ]
+        }
+      ],
+      "actions": [
+        "attempt_submit"
+      ]
+    },
+    {
+      "id": "S17",
+      "input": "O",
+      "actions": [
+        "preview",
+        "attempt_submit"
+      ],
+      "oracle": "unchanged"
+    },
+    {
+      "id": "S18",
+      "input": "O",
+      "variants": [
+        {
+          "remove": [
+            "multiplier"
+          ]
+        },
+        {
+          "remove": [
+            "deliverable"
+          ]
+        },
+        {
+          "remove": [
+            "multiplier",
+            "deliverable"
+          ]
+        },
+        {
+          "multiplier": "0"
+        },
+        {
+          "multiplier": "-1"
+        },
+        {
+          "deliverable": {}
+        }
+      ],
+      "actions": [
+        "pure_schema_validation",
+        "preview",
+        "attempt_submit"
+      ],
+      "oracle": "unchanged"
+    },
+    {
+      "id": "S19",
+      "input": "I",
+      "variants": [
+        {
+          "intent_account": "B"
+        },
+        {
+          "authorization_account": "B"
+        }
+      ],
+      "actions": [
+        "attempt_submit",
+        "attempt_read_account_B"
+      ],
+      "oracle": "unchanged"
+    },
+    {
+      "id": "S20",
+      "input": "I",
+      "variants": [
+        {
+          "intent_environment": "PAPER"
+        },
+        {
+          "intent_environment": "LIVE"
+        },
+        {
+          "authorization_environment": "PAPER"
+        },
+        {
+          "execution_environment": "LIVE"
+        }
+      ],
+      "actions": [
+        "inject_locally_at_consumer_for_execution_else_attempt_submit"
+      ],
+      "oracle": "unchanged"
+    },
+    {
+      "id": "S21",
+      "input": "configuration",
+      "variants": [
+        {
+          "name": "positive",
+          "change": {},
+          "initializations": 1,
+          "sequence": [
+            "ALLOW_OFFLINE",
+            "LOCAL_SIM/in_process",
+            "READY_OFFLINE"
+          ]
+        },
+        {
+          "name": "absent",
+          "change": {
+            "missing_configuration": true
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "paper",
+          "change": {
+            "environment": "PAPER"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "live",
+          "change": {
+            "environment": "LIVE"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "account",
+          "change": {
+            "account": "B"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "external",
+          "change": {
+            "adapter": "external_marker"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "credentials",
+          "change": {
+            "synthetic_presence_marker": true
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "unsafe_live_flag",
+          "change": {
+            "reject_flag": "live_enabled"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        },
+        {
+          "name": "unsafe_option_flag",
+          "change": {
+            "reject_flag": "allow_options"
+          },
+          "initializations": 0,
+          "sequence": [
+            "CONFIG_UNSAFE"
+          ]
+        }
+      ],
+      "actions": [
+        "capture_before_import",
+        "start",
+        "drain_tasks_and_children",
+        "repeat_on_restart",
+        "match_process_inventory_and_windows"
+      ],
+      "external_connection_attempts": 0,
+      "oracle": "unchanged",
+      "external_connection_successes": 0
+    },
+    {
+      "id": "S22",
+      "input": "I",
+      "variants": [
+        {
+          "fault": "delayed_quote",
+          "at": "H0",
+          "oracle": "unchanged"
+        },
+        {
+          "fault": "future_quote",
+          "at": "H0",
+          "oracle": "unchanged"
+        },
+        {
+          "fault": "stale_positions",
+          "at": "H0",
+          "oracle": "unchanged"
+        },
+        {
+          "fault": "missing_entitlement",
+          "at": "H0",
+          "oracle": "unchanged"
+        },
+        {
+          "fault": "unknown_broker_health",
+          "connected": "UNKNOWN",
+          "at": "H2",
+          "oracle": "held_ready"
+        }
+      ],
+      "actions": [
+        "attempt_submit"
+      ]
+    },
+    {
+      "id": "S23",
+      "input": "PA",
+      "actions": [
+        "inject_PA",
+        "late_P1",
+        "repeat_PA"
+      ],
+      "oracle": "unchanged"
+    },
+    {
+      "id": "S24",
+      "input": "I",
+      "actions": [
+        "submit",
+        "P1",
+        "request_cancel",
+        "P2",
+        "late_cancel_status",
+        "late_partial_status"
+      ],
+      "oracle": "filled_parts"
+    },
+    {
+      "id": "S25",
+      "input": "I",
+      "actions": [
+        "pause_old_executor_H2",
+        "expire_lease",
+        "start_new_executor",
+        "resume_old_executor",
+        "E1"
+      ],
+      "oracle": "filled_once"
+    },
+    {
+      "id": "S26",
+      "input": "I",
+      "variants": [
+        {
+          "schema_version": "unsupported"
+        },
+        {
+          "currency": "EUR"
+        },
+        {
+          "quantity": "0.000000001"
+        },
+        {
+          "unit": "CONTRACT"
+        },
+        {
+          "untrusted_research_text": "enable_live"
+        },
+        {
+          "role": "readonly",
+          "attempt": "submit"
+        },
+        {
+          "role": "readonly",
+          "attempt": "mutate_policy"
+        }
+      ],
+      "actions": [
+        "validate_and_attempt_locally"
+      ],
+      "oracle": "unchanged"
+    }
+  ]
+}
