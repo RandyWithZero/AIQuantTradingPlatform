@@ -2,6 +2,7 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -32,7 +33,7 @@ def wire(obj):
 
 
 def quote(route, case=None):
-    snapshot = EXAMPLES[route].copy()
+    snapshot = deepcopy(EXAMPLES[route])
     if case:
         snapshot["as_of"] = case["as_of"]
     return dict(snapshot=snapshot, snapshot_id=case["id"] if case else CASES.get(route, route),
@@ -176,7 +177,7 @@ def test_business_rejection_is_a_single_source_response(plan):
 def test_data_sessions(case):
     route = case["route"]
     raw = wire(quote(route, case))
-    args = inputs(route, raw, case["as_of"])
+    args = inputs(route, raw, case["at"])
     expected = "ACK" if case["expect"] == "CONTRACT_VALID" else case["expect"]
     gateway = None
     try:
@@ -351,3 +352,71 @@ def test_invalid_fills_never_change_the_source(plan):
         with pytest.raises(ValueError, match="PRICE_INVALID"):
             gateway.match("control", REF, "X1", 100, 1999)
     assert gateway.query("reader", REF) == before
+
+
+def test_lunch_at_call_blocks_even_one_millisecond_later():
+    case = next(c for c in DATA["sessions"] if c["id"] == "D2-HK-S-lunch")
+    args = inputs("HK-S", wire(quote("HK-S", case)), case["as_of"])
+    gateway = Gateway(*args)
+    gateway.preflight("relay", args[1])
+    with pytest.raises(ValueError, match="SESSION_CLOSED"):
+        gateway.refresh("control", replace(args[3], now=case["at"]))
+    with pytest.raises(ValueError, match="FENCED"):
+        gateway.submit("relay", args[1])
+    assert gateway.query("reader", REF) is None
+
+
+def test_missing_or_rebound_original_proof(plan):
+    config, order, grant, review, resolve = plan
+    with pytest.raises(ValueError, match="INPUT_MISSING"):
+        Gateway(config, order, None, review, resolve)
+    with pytest.raises(ValueError, match="GRANT_INVALID"):
+        Gateway(config, order, replace(grant, order_digest="0" * 64), review, resolve)
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        Gateway(config, order, replace(grant, attempt_id="other"), review, resolve)
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        Gateway(config, order, grant, None, resolve)
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        Gateway(config, order, grant, replace(review, revoked=True), resolve)
+
+
+def test_foreign_snapshot_not_current_even_with_identical_ref(plan):
+    gateway = Gateway(*plan)
+    foreign = inputs(other(plan[1].route))
+    other_source = Gateway(*foreign)
+    gateway.submit("relay", plan[1])
+    other_source.submit("relay", foreign[1])
+    alien = other_source.query("reader", REF)
+    assert not gateway.complete("reader", REF, alien)
+    assert not gateway.complete("reader", REF, replace(alien, order=plan[1]))
+
+
+def test_lease_expiry_and_reconnect_do_not_renew_proof(plan):
+    config, order, grant, review, resolve = plan
+    lease_end = offset(review.now, 1)
+    grant = replace(grant, lease_end=lease_end)
+    review = replace(review, grant_digest=grant.digest())
+    gateway = Gateway(config, order, grant, review, resolve)
+    gateway.preflight("relay", order)
+    with pytest.raises(ValueError, match="GRANT_EXPIRED"):
+        gateway.refresh("control", replace(review, now=lease_end))
+    gateway.reconnect("control")
+    with pytest.raises(ValueError, match="FENCED"):
+        gateway.submit("relay", order)
+    assert gateway.query("reader", REF) is None
+
+
+def test_missing_clock_preserves_prior_source_without_new_fills(plan):
+    gateway = Gateway(*plan, fault="LOSE_ACK")
+    with pytest.raises(TimeoutError, match="ACK_LOST"):
+        gateway.submit("relay", plan[1])
+    qty, price, _ = FILL[plan[1].route]
+    fill = gateway.match("control", REF, "X1", qty, price)
+    with pytest.raises(ValueError, match="CLOCK_UNTRUSTED"):
+        gateway.refresh("control", replace(plan[3], now=None))
+    assert gateway.match("control", REF, "X1", qty, price) == fill
+    with pytest.raises(ValueError, match="CLOCK_UNTRUSTED"):
+        gateway.match("control", REF, "X2", qty, price)
+    gateway.reconnect("control")
+    snapshot = gateway.query("reader", REF)
+    assert snapshot.events[1:] == (fill,) and snapshot.position_shares == qty

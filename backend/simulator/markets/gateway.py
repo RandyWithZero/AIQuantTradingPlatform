@@ -33,7 +33,7 @@ class Gateway:
         self._fault = fault
         self._lock = Lock()
         self._connected = True
-        self._blocked = None
+        self._fenced = False
         self._now = grant.valid_from
         self._events = ()
         self._fills = {}
@@ -69,16 +69,17 @@ class Gateway:
 
     def _install(self, review):
         # Even a failed refresh permanently invalidates a still-unused attempt.
+        self._clock_valid = False
         try:
             require(type(review) is Review, "PROOF_INVALID")
             require(instant(review.now) >= instant(self._now), "CLOCK_REGRESSED")
             self._now = review.now
+            self._clock_valid = True
             review.check(self._grant)
             self._order.screen_at(self._route, review.now)
             self._review = review
-        except Exception as exc:
-            if self._blocked is None:
-                self._blocked = str(exc) if type(exc) is ValueError else "REVIEW_ERROR"
+        except Exception:
+            self._fenced = True
             raise
 
     def refresh(self, session, review):
@@ -99,7 +100,7 @@ class Gateway:
                 and order == self._order, "INTENT_CONFLICT")
         if self._events:
             return
-        require(self._blocked is None, "FENCED")
+        require(not self._fenced, "FENCED")
         self._install(self._review)
 
     def preflight(self, session, order):
@@ -145,6 +146,7 @@ class Gateway:
                 return previous[2]
             require(self._state in ("ACK", "PARTIAL", "CANCEL_PENDING"), "NOT_OPEN")
             require(self._filled + qty <= self._order.qty, "OVERFILL")
+            require(self._clock_valid, "CLOCK_UNTRUSTED")
             self._order.screen_at(self._route, self._now)
             status = "FILLED" if self._filled + qty == self._order.qty else "PARTIAL"
             event = self._event(status, execution_id=execution_id, qty_delta=qty,
