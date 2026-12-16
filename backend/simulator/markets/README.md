@@ -4,7 +4,7 @@
 
 ## 输入与权限
 
-可执行样例见 `tests/simulator_markets/test_gateway.py` 的 `inputs` 和 `test_lost_ack_has_same_source_bytes_as_normal`。本地驱动器独立选择 Config.route，提供原 Order、Grant、Review 和只读无重入的 resolve。调用者只能提交原 Order。所有输入都是固定合成数据，禁止从客户端请求签发或推测证明。
+可执行样例见 `tests/simulator_markets/test_sim02_gateway.py` 的 `inputs` 和 `test_lost_ack_has_same_source_bytes_as_normal`。本地驱动器独立选择 Config.route，提供原 Order、Grant、Review 和只读无重入的 resolve。调用者只能提交原 Order。所有输入都是固定合成数据，禁止从客户端请求签发或推测证明。
 
 - Config 先核环境、账户及开关，只认 US-S 和 HK-S。US-C、US-P、HK-C、HK-P 在构造前检查阶段拒绝，股票路由下的期权快照也拒绝。无期权执行器。
 - Order 包含原引用、路由、DATA-02 原始字节、股数、手数和每股限价分。用 [ADR 0003](../../../docs/adr/0003-market-snapshots.md) 规则核对报价、场所、日历、六处引用和时段。模拟指令与快照中的 BUY、数量、手数、限价必须逐项相同。原始双边报价与限价独立，成交由可信驱动器按限价和档位单独注入。
