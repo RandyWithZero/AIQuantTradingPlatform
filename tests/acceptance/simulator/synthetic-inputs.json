@@ -417,11 +417,36 @@
           "require": [
             "sealed_record",
             "no_acceptance",
+            "no_source_order",
             "no_fill",
+            "local_orders_read_empty",
+            "local_mapped_read_empty",
+            "no_local_acceptance_receipt_or_fill",
+            "original_attempt_for_order",
+            "original_grant_matches_issued",
+            "consumed_by_original_attempt",
             "attempt_J",
             "ACCOUNT_FROZEN_J",
-            "consistent_ledger"
-          ]
+            "consistent_ledger",
+            "recheck_all_under_lock_before_release"
+          ],
+          "locked_recheck": {
+            "scope": "all_release_conditions",
+            "unchanged": ["version", "watermark", "pending_deliveries", "reservation"],
+            "consumed_by": "attempt.attempt_id"
+          },
+          "on_missing_conflicting_or_changed_proof": {
+            "result": "HOLD",
+            "frozen": true,
+            "reserved": "100.00",
+            "releases": 0
+          },
+          "on_complete_proof": {
+            "release_once_by": "original_reservation_key",
+            "atomic": ["proof", "release", "audit"],
+            "additional_releases_on_reread": 0,
+            "automatic_unfreeze": false
+          }
         }
       ]
     },
