@@ -50,6 +50,7 @@ class Source:
 
     def __init__(self, trial):
         self.trial = trial
+        self.instance_id = str(uuid4())
         self.lock = Lock()
         self.calls = self.submissions = 0
         self.reads, self.rows, self.fills = [], [], []

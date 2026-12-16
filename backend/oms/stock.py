@@ -64,7 +64,8 @@ def _attempt(tx):
 def _ticket(tx):
     a = _attempt(tx)
     require(a is not None, "NO_ATTEMPT")
-    return dict(tx.get("work"), attempt=asdict(a), generation=tx.get("origin")["approval"]["generation"])
+    return dict(tx.get("work"), attempt=asdict(a), instance=tx.get("attempt")["instance"],
+                generation=tx.get("origin")["approval"]["generation"])
 
 
 def _release(tx, amount, reason, watermark):
@@ -122,6 +123,7 @@ class Orders:
                     return tx.outcome("ACCOUNT_BUSY")
                 require(not tx.state["frozen"] and tx.state["status"] == "EMPTY", "FROZEN")
                 obs = self.observe("T1", None, None)
+                require(obs.now == self.clock(), "CLOCK_UNTRUSTED")
                 _clock(tx, obs.now)
                 original = validate(request, obs)
             except _BAD as exc:
@@ -170,12 +172,16 @@ class Orders:
                 and not (set(tx.facts) - {"origin", "outbox", "receipt", "work",
                                           "attempt", "consumption"}), "UNSAFE_HISTORY")
         a = _attempt(tx)
+        require(identifier(self.source.instance_id) and
+                (a is None or self.source.instance_id == tx.get("attempt")["instance"]),
+                "SOURCE_CHANGED")
         lease = Lease(**s["lease"])
         fence = Fence(SCOPE, original["approval"]["issuer"], work["binding_hash"],
                       (work["intent_id"], work["ref"], work["authorization_id"], work["reservation_id"]),
                       lease, True, True, True, s["status"], a, tx.get("attempt")["hash"] if a else None,
                       tx.get("consumption")["consumed_by"] if a else None, a is None)
         obs = self.observe(stage, fence, presented)
+        require(obs.now == self.clock(), "CLOCK_UNTRUSTED")
         _clock(tx, obs.now)
         check_lease(lease, obs.now)
         if stage == "T2":
@@ -210,7 +216,8 @@ class Orders:
             a = Attempt(str(uuid4()), tx.get("work")["binding_hash"], lease, tx.state["last_time"])
             tx.add("consumption", dict(authorization_id=tx.get("work")["authorization_id"],
                                        consumed_by=a.attempt_id))
-            tx.add("attempt", dict(value=asdict(a), hash=digest(asdict(a))))
+            tx.add("attempt", dict(value=asdict(a), hash=digest(asdict(a)),
+                                   instance=self.source.instance_id))
             tx.state["status"] = "ATTEMPTED"
 
         # No public resume-by-attempt API. Loss of this stack frame costs liveness.
@@ -249,7 +256,8 @@ class Orders:
             try:
                 ticket = _ticket(tx)
                 ref = ticket["ref"]
-                require(self.source.verify(ref, callback) is True, "UNVERIFIED")
+                require(ticket["instance"] == self.source.instance_id
+                        and self.source.verify(ref, callback) is True, "UNVERIFIED")
                 require(set(callback) == {"event_id", "report_id", "fill"}
                         and digest(callback["fill"]["ticket"]) == digest(ticket), "WRONG_ORDER")
                 keys = (("event", callback["event_id"], callback),
@@ -303,6 +311,7 @@ class Orders:
                 ticket = _ticket(tx)
                 ref = ticket["ref"]
                 accepted = acceptance(self.source.lookup(ref), ticket)
+                require(ticket["instance"] == self.source.instance_id, "SOURCE_CHANGED")
                 require(not tx.get("mapping") or digest(tx.get("mapping")) == digest(accepted),
                         "MAPPING_CONFLICT")
                 revision = tx.revision + 1

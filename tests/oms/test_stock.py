@@ -342,3 +342,37 @@ def test_wrong_order_even_with_full_pages(trial):
     t.source.accepted.ticket["authorization_id"] = "wrong"
     assert t.orders.recover() == "UNKNOWN"
     assert not t.facts("mapping") and t.state()["reserved"] == t.case["reserve"]
+
+
+def test_new_source_with_replayed_cut_cannot_release(trial):
+    t = trial
+    t.ready()
+    t.source.fault = "LOST"
+    assert t.orders.dispatch(t.lease) == "UNKNOWN"
+    t.source.finish("REJECTED")
+    t.source.instance_id = "replacement"
+    assert t.orders.recover() == "UNKNOWN"
+    assert not t.facts("release") and t.state()["reserved"] == t.case["reserve"]
+
+
+def test_clock_lost_after_attempt(trial):
+    t = trial
+    t.ready()
+    readings = iter([t.start, None])
+    t.orders.clock = lambda: next(readings)
+    assert t.orders.dispatch(t.lease) == "UNKNOWN"
+    assert t.state()["reserved"] == t.case["reserve"] and t.source.calls == 0
+    assert t.orders.dispatch(t.lease) == "NOT_READY"
+
+
+def test_previously_accepted_rejection_needs_complete_proof(trial):
+    t = trial
+    t.ready()
+    assert t.orders.dispatch(t.lease) == "ACCEPTED"
+    t.source.finish("REJECTED")
+    t.source.fault = "MISSING"
+    assert t.orders.recover() == "UNKNOWN"
+    assert not t.facts("release")
+    t.source.fault = None
+    assert t.orders.recover() == t.orders.recover() == "REJECTED"
+    assert [r["amount_minor"] for r in t.facts("release")] == [t.case["reserve"]]
