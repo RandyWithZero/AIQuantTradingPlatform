@@ -109,9 +109,11 @@ class Origin:
                 and signal["correlation_id"] == intent["correlation_id"] == decision["correlation_id"]
                 and signal["event_id"] == intent["causation_id"]
                 and intent["event_id"] == decision["causation_id"]
+                and s["target_qty"] == p["qty"]  # zero opening position and no other orders
                 and s["as_of"] <= signal["occurred_at"] <= intent["occurred_at"]
                 <= r["evaluated_at"] <= decision["occurred_at"] < r["expires_at"]
                 <= min(p["expires_at"], timestamp(g.expires))
+                and signal["recorded_at"] <= intent["recorded_at"] <= decision["recorded_at"]
                 and all(p[k] == s[k] for k in ("signal_id", "strategy_run_id", "strategy_version",
                                                 "source_data_hash", "evidence_snapshot", "instrument_id"))
                 and t.ref == p["intent_id"] == r["intent_id"] and t.key == p["idempotency_key"]

@@ -202,3 +202,34 @@ def test_invalid_match_is_atomic(opened, ticket, fill, x, qty, price):
     assert opened.replay("oms", ticket.ref) == before
     proof = opened.query("oms", ticket.ref, 1)
     assert len(rows(proof, "fills")) == 1
+
+
+def test_proof_manifest_against_raw_log_and_pages(opened, ticket):
+    from backend.core.contracts import digest
+
+    ref = ticket.ref
+    opened.match("venue", ref, "X1", 4, "9.99")
+    snapshot = opened.query("oms", ref, 0)
+    m = snapshot.manifest
+    assert m["barrier"] == m["watermark"] == snapshot.watermark == 9
+    assert m["prefix"] == digest(snapshot.records)
+    assert m["hashes"] == list(map(digest, snapshot.pages))
+    assert set(m["counts"]) == {"outcomes", "orders", "fills", "corrections",
+                                "balances", "positions", "unsettled"}
+    assert all(v == ("journal-1", 9) for v in m["applied"].values())
+    assert rows(snapshot, "balances") == [["USD", "960.04"]]
+    assert rows(snapshot, "fills") == [snapshot.records[7]["content"]]
+    assert snapshot.records[8]["kind"] == "BARRIER"
+    opened.match("venue", ref, "X2", 6, "10.00")
+    assert opened.reread("oms", ref, 9) == snapshot
+    assert not opened.complete("oms", ref, snapshot, 0)
+    assert rows(opened.query("oms", ref, 1), "balances") == [["USD", "900.04"]]
+
+
+def test_bad_callback_reference(opened, ticket, fill):
+    cb = fill(opened, "P1")
+    with pytest.raises(ValueError, match="UNBOUND_CALLBACK"):
+        opened.verify_callback("oms", ticket.ref, replace(cb, callback_id="foreign"))
+    with pytest.raises(ValueError, match="NO_ORDER"):
+        opened.replay("oms", "J")
+    assert opened.lookup("oms", "J") is None

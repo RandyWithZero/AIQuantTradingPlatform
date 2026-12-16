@@ -62,6 +62,7 @@ class Gateway:
         self._fault = fault
         self._calls = []
         self._fenced = False
+        self._high = {}
         self._install(local, review)
 
     def _authorize(self, session, action):
@@ -73,9 +74,18 @@ class Gateway:
             raise PermissionError("FORBIDDEN")
 
     def _install(self, local, review):
+        if type(review) is Review:
+            observed = {k: getattr(review, k) for k in ("now", "epoch", "risk_version")
+                        if integer(getattr(review, k))}
+            if any(value < self._high.get(k, 0) for k, value in observed.items()):
+                self._fenced = True
+                raise ValueError("FENCE_REGRESSED")
+            self._high.update(observed)
         self._local = local
         self._review = review
-        if type(local) is not Local:
+        try:
+            self._check_local()
+        except ValueError:
             self._fenced = True
         if type(review) is not Review or not review.valid_for(self._origin, self._decision):
             self._fenced = True  # This T2 can never become a fresh attempt again.
@@ -84,13 +94,6 @@ class Gateway:
         """Trusted harness publishes lease, connectivity and risk changes under the H3 lock."""
         with self._lock:
             self._authorize(session, "control")
-            old = self._review
-            if type(old) is Review and type(review) is Review:
-                for key in ("now", "epoch", "risk_version"):
-                    before, after = getattr(old, key), getattr(review, key)
-                    if integer(before) and integer(after) and after < before:
-                        self._fenced = True
-                        raise ValueError("FENCE_REGRESSED")
             self._install(local, review)
 
     def _connected(self):
@@ -120,13 +123,12 @@ class Gateway:
         self._check()
         require(type(ticket) is Attempt and ticket == self._ticket
                 and digest(asdict(ticket)) == self._origin.attempt_digest, "INTENT_CONFLICT")
+        self._check_local()
+
+    def _check_local(self):
         require(type(self._local) is Local)
         accepted = self._journal.outcome is not None and self._journal.outcome.state == "ACCEPTED"
-        try:
-            self._local.check(self._origin, self._decision, accepted)
-        except ValueError:
-            self._fenced = True
-            raise
+        self._local.check(self._origin, self._decision, accepted)
 
     def _eligible(self):
         self._connected()
@@ -240,6 +242,7 @@ class Gateway:
 
     def _order(self, ref):
         self._check()
+        require(type(self._review) is Review, "CLOCK_UNTRUSTED")
         require(ref == self._ticket.ref and self._journal.outcome is not None
                 and self._journal.outcome.state == "ACCEPTED", "NO_ORDER")
         return project(self._journal.records, self._quantity)["orders"][0]

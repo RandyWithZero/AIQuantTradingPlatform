@@ -162,3 +162,52 @@ def test_s25_lease_expiry_independent_of_grant(inputs, ticket, now):
         with pytest.raises(ValueError, match="FENCED"):
             gateway.submit("worker1", t)
         assert gateway.counters("oms")["S"] == 0
+
+
+def test_signal_target_must_equal_delta_from_zero(inputs):
+    o = inputs["origin"]
+    inputs["origin"] = replace(o, signal=o.signal.replace(b'"target_qty": "10"', b'"target_qty": "11"'))
+    with pytest.raises(ValueError, match="REFERENCE_MISMATCH"):
+        Gateway(**inputs)
+
+
+def test_s25_only_new_holder_has_t2(inputs, ticket, fill):
+    # Different experiment: turnover happened BEFORE T2.
+    new = replace(ticket, owner="worker2", epoch=2, attempt_id="attempt2")
+    fp = digest(asdict(new))
+    inputs["origin"] = replace(inputs["origin"], attempt=new, attempt_digest=fp)
+    inputs["local"] = replace(inputs["local"], attempts=(new,), consumed_by="attempt2")
+    inputs["review"] = replace(inputs["review"], owner="worker2", epoch=2, reviewed_attempt=fp)
+    g = Gateway(**inputs)
+    with pytest.raises(PermissionError):
+        g.preflight("worker1", ticket)
+    g.preflight("worker2", new)
+    assert g.submit("worker2", new).state == "ACCEPTED"
+    fill(g, "E1")
+    assert g.counters("oms") == dict(C=1, S=1, calls=("ACCEPTED",))
+
+
+def test_missing_review_cannot_reset_epoch(inputs, gateway):
+    gateway.refresh("venue", inputs["local"], replace(inputs["review"], epoch=2))
+    gateway.refresh("venue", inputs["local"], None)
+    with pytest.raises(ValueError, match="FENCE_REGRESSED"):
+        gateway.refresh("venue", inputs["local"], inputs["review"])
+
+
+def test_missing_outcome_with_residual_position_never_seals(opened, ticket):
+    # Simulate a partial read. Recovery must not overwrite position 7.
+    opened._journal = replace(opened._journal, outcome=None)
+    with pytest.raises(ValueError, match="CONTEXT_MISMATCH"):
+        opened.seal("recover", ticket)
+    assert opened._journal.records[6]["content"]["state"] == "ACCEPTED"
+
+
+def test_local_mapping_present_before_h3(inputs, gateway, ticket):
+    observed = replace(inputs["local"], orders=(ticket.ref,), mapped=(ticket.ref,))
+    gateway.refresh("venue", observed, inputs["review"])
+    with pytest.raises(ValueError, match="CONTEXT_MISMATCH"):
+        gateway.seal("recover", ticket)
+    gateway.refresh("venue", inputs["local"], inputs["review"])
+    with pytest.raises(ValueError, match="FENCED"):
+        gateway.submit("worker1", ticket)
+    assert gateway.counters("oms")["S"] == 0
