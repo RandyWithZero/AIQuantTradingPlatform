@@ -1,0 +1,23 @@
+# SIM-01 本地模拟网关
+
+每个实验只有一个 `Gateway`、一个已消费的 T2 尝试和一个独立的合成账户。固定为 SIMULATOR/A、LOCAL_SIM/sim1、journal-1、SYNTH 股票、BUY LIMIT DAY、整股、USD 和零费用。开关必须显式为 false。测试独立传入本地合约目录，合约 ID 为 SYNTH，合成场所为 LOCAL_SIM，最小价位为 1 美分。初始 1000.00 USD、零股，无其他订单或未结。不得将本例的目录、标识或权限用于其他市场。
+
+## Relay 接入
+
+可执行样例在 `tests/simulator/conftest.py` 和 `test_gateway.py`。外部事件采用 `contracts/v1/events.schema.json`，以 Core 的 `decode` 校验。业务代码不导入测试模型。所有时间输入用相对 2026-01-05T14:30:00.000Z 的整数毫秒，实验时长小于 24 小时。价格为两位小数字符串，内部以整数美分计算。
+
+1. 受信本地适配器构造 `Gateway(config, origin, local, review, resolve, fault=None)`。独立读取 T1 原始三份事件、签发摘要和 T2 的 Attempt、摘要、日志世代作为 Origin。Local 包含当前读取的签发、消费归属、尝试、原预留、待办、outbox、订单和映射。元组为空表示确认已读且为空。缺证用 None。history_verified 必须由 OMS 核实收件、回执、别名、争议、确认、原账和释放历史后提供。Review 由受信风控提供，包含对原尝试摘要的当前复核、限额结论、时效、行情授权、健康、停机、撤权、冻结和租约。摘要只用于比对。网关不签发授权，不读取或修改账本、预留或 Outbox。
+2. `resolve(session)` 在锁内返回 `(DOMAIN, frozenset(actions), principal)` 或 None，须是只读、无重入的可信解析器。submit 要求主体与原持有者相符。read、cancel、seal 分别授权。control 仅供本地实验驱动器发布已验证的变化和模拟撮合，不向客户端提供。调用者通过 `refresh(session, local, review)` 在同一把锁更新输入。时钟、epoch 和风险版本不能倒退。风险失效后原尝试禁止再次产生新提交。换租后仍可独立封存未决尝试。
+3. OMS 在临调用先 `preflight(session, ticket)`，成功者只调用一次 `submit(session, ticket)`。禁止用 submit 恢复未知结果。网关在 H3 重验原尝试和当前输入，与 `seal(session, ticket)` 互斥。返回不可变 Outcome 和原响应。显式重复调用返回原结果并计 C。异绑定拒绝。业务拒绝也计 S。用 `counters(session)` 查看 C、S 及逐次结果码。
+4. `lookup(session, ref)` 按原 R 返回 Outcome 或 None。None 只表示无可返回的终局。`match(control, ref, execution_id, qty, price)` 用正整数股数模拟单笔成交。可在客户端断线期间调用。重复 X 同内容返回原回报。`cancel(session, ref)` 只产生 CANCEL_PENDING，`finish(control, ref, "CANCELLED")` 确认前仍可成交。EXPIRED 须单独注入。已完成订单不会被迟到撤单覆盖。
+5. `replay(session, ref, sequences=None)` 返回按源序或指定序号元组排列的 Callback。回调 ID、提交位置和原始 JSON 字节固定。用 `verify_callback(session, ref, callback)` 核对原件。原始 ID 与 v1 的 E、M、X 分开保存，STATUS 不产生经济增量。FILL 的 qty_delta 为单笔股数。回报引用放行决定事件、原 correlation_id、intent_id 和 client_order_ref。向 OMS 传原件，收件时另记当时的接受及映射事实。H4–H6 的写入和裁定由下游负责。
+6. `query(session, ref, revision)` 以当前争议版本追加屏障，返回 v2 的七流清单、页及完整提交前缀。每页一行，空流有终页。终局使用已审向量的位置 7 或 2，之前的 MARKER 无经济效果。撮合与终态分别占独立位置。ACK、PARTIAL 和 CANCEL_PENDING 是通知，H7 非终态订单为 OPEN。`snapshot.watermark` 计算收到的连续前缀。核对时必须以 `complete(session, ref, snapshot, revision)` 与源内当前日志重新投影比对，不能单看包内数字或摘要。`reread(session, ref, watermark)` 重取既往屏障的原截面，不推进水位。旧截面可比对历史，不能当作当前证明。
+
+## 可注入故障及限制
+
+- 通过鉴权的 `refresh` 若抛错，在释放 H3 锁前永久阻止本次 T2 新增接受，并向调用方原样抛出异常。`fence_reason(session)` 需 read 权限，返回首次持续拒因或 None。时钟缺失记为 CLOCK_UNTRUSTED。即使恢复同版输入，原尝试仍报 FENCED。时钟、租约世代与风险版本各自保留已读整数高水位，任一回退报 FENCE_REGRESSED。上游仍须在失效时推进版本。此标记不代表封存，不能用于释放预留。先接受则原终局和回报保持不变。
+
+- 构造时选 BEFORE_ACCEPT 模拟已进入接口但未接受，LOSE_ACK 模拟已接受后丢失回执并断线，REJECT 模拟已收单后 SIM_REJECT。重连须显式 refresh。H7 可指定 timeout=True、omit_page（从 0 计）或 omit_position（从 1 计）。每个实验仅用原实例恢复。
+- 实验假定本地受信输入与源日志可靠。单进程锁只对经过该实例的变化排序。进程退出会丢失记录。禁止重建实例续派或用恢复后的映射补造旧证据。历史重投与校验成本随日志增长，仅适合小型样本。
+- 完整仅指网关当前截面。查询为空、超时、缺页或标识冲突均保留未决状态。调用方仍需独立核对连续前缀、历史确认、争议时序、原授权、成交明细及全账。未接真实共享事务和跨进程存储，不能据此释放资金、补账或解除冻结。30 秒升级、阻断新键、普通意图重放次数和唯一记账批次须由 OMS 与账本联测。
+- 在项目规定的断网只读容器内执行 `python -m pytest tests/simulator -vv -rs -p no:cacheprovider`。回退先停新增风险，导出原始事件、尝试、预留和审计，冻结未决项，另提独立复核的回退 PR。
