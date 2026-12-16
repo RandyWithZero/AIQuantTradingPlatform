@@ -243,3 +243,30 @@ def test_invalid_wire(stock):
                 if stock.route == "US-S" else raw.replace(b'"qty": 200', b'"qty": 199')):
         exercise(stock, stock.gate.enter, replace(stock.request, raw=bad),
                  "QUANTITY_INVALID" if b'"qty": 199' in bad else "SCHEMA_INVALID")
+
+
+def test_lifecycle_cannot_authorize_stock(stock, boundary):
+    stock.change(mandate=b'{"event":"ASSIGNED","contract_id":"US-C"}')
+    exercise(stock, boundary, stock.request, "AUTH_SCOPE_MISMATCH")
+
+
+def test_current_quote_must_match_query(stock, boundary):
+    # An attacker cannot edit the embedded book while citing an unmodified trusted hash.
+    book = json.loads(stock.request.raw)
+    book["ask_minor"] += 5
+    changed = replace(stock.request, raw=json.dumps(book).encode())
+    code = "INTENT_CONFLICT" if stock.gate.reservations else "QUOTE_MISMATCH"
+    exercise(stock, boundary, changed, code)
+
+
+def test_stock_cash_and_units(stock):
+    shares, cost = {"US-S": (10, 10000), "HK-S": (200, 400000)}[stock.route]
+    stock.position(cash_cents=cost - 1)
+    exercise(stock, stock.gate.enter, stock.request, "LIMIT_EXCEEDED")
+    stock.position(cash_cents=cost * 2)
+    result = exercise(stock, stock.gate.enter, stock.request, "SIM_RESERVED")
+    hold, = stock.gate.reservations
+    assert result.reserved_delta == hold.reserved_cents == cost
+    assert hold.shares == shares and hold.currency == stock.ctx.portfolio.currency
+    stock.position(cash_cents=cost - 1)
+    exercise(stock, stock.gate.before_call, stock.request, "LIMIT_EXCEEDED")
