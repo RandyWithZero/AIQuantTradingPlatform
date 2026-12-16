@@ -10,7 +10,7 @@ from backend.data.outbox import SCOPE, digest
 from backend.risk.model import Exposure, Mandate
 
 from .checks import (
-    Evidence, Request, access, authorize, check_health, check_limits, identifier, instant, market, require,
+    Evidence, Request, access, account_stop, authorize, check_limits, identifier, instant, market, require,
 )
 
 
@@ -55,6 +55,7 @@ class MarketGate:
         self._by_id: dict[str, _Entry] = {}
         self._checked: set[str] = set()
         self._min_version = 1
+        self._latest_version = 1
         self._last_time: dict[str, str] = {}
         self._audit: list[Audit] = []
 
@@ -93,11 +94,13 @@ class MarketGate:
                     raise ValueError("EVIDENCE_UNAVAILABLE") from exc
                 require(type(ctx) is Evidence, "EVIDENCE_UNAVAILABLE")
                 access(ctx.session, stage)
-                instant(ctx.now)
+                stock_denial = self._observe_account(ctx)
                 at = ctx.now
                 if route in ("US-S", "HK-S"):
                     original = self._by_key.get(req.key) or self._by_id.get(req.intent_id)
-                    self._fence(route, ctx)
+                    if stock_denial:
+                        raise ValueError(stock_denial)
+                    self._check_stock_clock(route, ctx)
                     if original:
                         require(original.request_hash == fingerprint and original.request == req,
                                 "INTENT_CONFLICT")
@@ -117,16 +120,27 @@ class MarketGate:
             self._audit.append(row)
             return row
 
-    def _fence(self, route, ctx):
-        # A trusted risk version is account-wide. Restoring a flag cannot revive an old decision.
+    def _observe_account(self, ctx: Evidence) -> str | None:
+        """Latch authenticated stops under the account lock before clock or route rejection."""
         version = ctx.risk_version
-        require(type(version) is int and self._min_version <= version < 10**20, "POLICY_MISMATCH")
-        self._min_version = version
+        known = type(version) is int and 1 <= version < 10**20
+        current = known and version >= self._min_version
+        stop = account_stop(ctx)
+        if current:
+            self._latest_version = self._min_version = version
+        # Missing version must not erase a stop against the last observed epoch.
+        # A delayed, older epoch cannot invalidate a newer authorization.
+        if stop and (current or not known):
+            self._min_version = self._latest_version + 1
         try:
-            check_health(ctx)
+            instant(ctx.now)
         except ValueError:
-            self._min_version = version + 1
+            if current:
+                self._min_version = version + 1
             raise
+        return stop if current else "POLICY_MISMATCH"
+
+    def _check_stock_clock(self, route, ctx):
         require(type(ctx.clock_skew_ms) is int and ctx.clock_skew_ms == 0, "CLOCK_UNTRUSTED")
         require(ctx.now >= self._last_time.get(route, ctx.now), "CLOCK_UNTRUSTED")
         self._last_time[route] = ctx.now

@@ -118,12 +118,19 @@ def market(route: str, req: Request, ctx: Evidence):
     return sample, quote
 
 
-def check_health(ctx: Evidence):
-    require(ctx.kill_switch is False, "KILL_SWITCH")
-    require(ctx.frozen is False, "ACCOUNT_FROZEN")
-    require(ctx.connected is True and ctx.healthy is True and ctx.reconciled is True, "HEALTH_UNKNOWN")
-    require(ctx.revoked is False, "AUTH_EXPIRED")
-    require(ctx.strategy_enabled is True, "POLICY_MISMATCH")
+def account_stop(ctx: Evidence) -> str | None:
+    """Account observations are independent of the route's primary rejection."""
+    if ctx.kill_switch is not False:
+        return "KILL_SWITCH"
+    if ctx.frozen is not False:
+        return "ACCOUNT_FROZEN"
+    if ctx.connected is not True or ctx.healthy is not True or ctx.reconciled is not True:
+        return "HEALTH_UNKNOWN"
+    if ctx.revoked is not False:
+        return "AUTH_EXPIRED"
+    if ctx.strategy_enabled is not True:
+        return "POLICY_MISMATCH"
+    return None
 
 
 def authorize(ctx: Evidence, req: Request, sample: dict):
