@@ -420,3 +420,34 @@ def test_missing_clock_preserves_prior_source_without_new_fills(plan):
     gateway.reconnect("control")
     snapshot = gateway.query("reader", REF)
     assert snapshot.events[1:] == (fill,) and snapshot.position_shares == qty
+    with pytest.raises(ValueError, match="CLOCK_UNTRUSTED"):
+        gateway.cancel("relay", REF)
+    assert gateway.query("reader", REF) == snapshot
+    assert not gateway.complete("reader", REF, replace(snapshot, order=replace(plan[1], qty=True)))
+    gateway.refresh("control", plan[3])
+    gateway.cancel("relay", REF)
+
+
+def test_fixed_order_digest_binds_every_input(plan):
+    order = plan[1]
+    expected = dict(environment="SIMULATOR", account_id="A", instruction="BUY_LIMIT_DAY",
+                    ref=REF, route=order.route, raw=sha256(order.raw).hexdigest(),
+                    qty=order.qty, lots=order.lots, price_minor=order.price_minor)
+    canonical = json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
+    assert sha256(canonical).hexdigest() == plan[2].order_digest
+    for attr in ("qty", "lots", "price_minor"):
+        with pytest.raises(ValueError, match="ORDER_INVALID"):
+            replace(order, **{attr: True}).digest()
+
+
+@pytest.mark.parametrize("qty,lots,price,expected", [
+    (100, 2, 2000, "QUANTITY_INVALID"), (199, 2, 2000, "QUANTITY_INVALID"),
+    (200, 2, 1999, "TICK_INVALID"),
+])
+def test_hk_stock_units_before_accept(qty, lots, price, expected):
+    doc = quote("HK-S")
+    doc["snapshot"].update(qty=qty, lots=lots, price_minor=price)
+    with pytest.raises(ValueError) as err:
+        Gateway(*inputs("HK-S", wire(doc)))
+    record("HK-units", "HK-S", doc["snapshot"]["as_of"], expected, str(err.value),
+           qty=qty, lots=lots, price_minor=price)

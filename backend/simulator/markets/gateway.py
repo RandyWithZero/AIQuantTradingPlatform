@@ -109,6 +109,7 @@ class Gateway:
             require(not self._events, "ALREADY_DECIDED")
 
     def _event(self, status, **payload):
+        require(self._clock_valid, "CLOCK_UNTRUSTED")
         seq = len(self._events) + 1
         identity = [self._identity["order_id"], seq]
         return encode(dict(self._identity, sequence=seq, occurred_at=self._now,
@@ -146,7 +147,6 @@ class Gateway:
                 return previous[2]
             require(self._state in ("ACK", "PARTIAL", "CANCEL_PENDING"), "NOT_OPEN")
             require(self._filled + qty <= self._order.qty, "OVERFILL")
-            require(self._clock_valid, "CLOCK_UNTRUSTED")
             self._order.screen_at(self._route, self._now)
             status = "FILLED" if self._filled + qty == self._order.qty else "PARTIAL"
             event = self._event(status, execution_id=execution_id, qty_delta=qty,
@@ -200,10 +200,15 @@ class Gateway:
         """Only an exact, nonempty current prefix can match this source."""
         with self._lock:
             current = self._snapshot(session, ref)
-            return (current is not None and type(snapshot) is Snapshot
-                    and type(snapshot.order) is Order and snapshot.order.digest() == self._grant.order_digest
-                    and type(snapshot.position_shares) is int and type(snapshot.events) is tuple
-                    and all(type(e) is bytes for e in snapshot.events) and snapshot == current)
+            if current is None or type(snapshot) is not Snapshot or type(snapshot.order) is not Order:
+                return False
+            try:
+                digest = snapshot.order.digest()
+            except ValueError:
+                return False
+            return (digest == self._grant.order_digest and type(snapshot.position_shares) is int
+                    and type(snapshot.events) is tuple and all(type(e) is bytes for e in snapshot.events)
+                    and snapshot == current)
 
     def replay(self, session, ref, sequences):
         with self._lock:
