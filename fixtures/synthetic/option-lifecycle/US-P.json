@@ -1,0 +1,23 @@
+{
+  "version": "option-history-1",
+  "source": "STATIC_SYNTHETIC",
+  "contract_id": "US-P",
+  "position_sha256": "33d25fdcc46b47a96e7d5a694191245a8e72c76a329e1c7a9f5f94a71f571f9f",
+  "calendar_version": "us-opt-2",
+  "currency": "USD",
+  "exercise_style": "EXPLICIT_ONLY",
+  "settlement": "SHARES_AT_STRIKE",
+  "initial_cash_minor": 300000,
+  "initial_shares": 0,
+  "events": [
+    {"id":"US-P/1","kind":"POSITION","at":"2026-03-09T13:35:00.000Z","qty":3},
+    {"id":"US-P/2","kind":"PENDING","at":"2026-03-09T13:35:01.000Z","qty":1},
+    {"id":"US-P/3","kind":"CANCEL","at":"2026-03-09T13:35:02.000Z","qty":1,"target":"US-P/2"},
+    {"id":"US-P/4","kind":"ASSIGNMENT","at":"2026-03-10T14:00:00.000Z","qty":2},
+    {"id":"US-P/5","kind":"REVERSE","at":"2026-03-10T14:00:01.000Z","qty":2,"target":"US-P/4"},
+    {"id":"US-P/6","kind":"ASSIGNMENT","at":"2026-03-10T14:00:02.000Z","qty":1},
+    {"id":"US-P/7","kind":"OBSERVE","at":"2026-03-20T19:59:59.999Z","qty":0},
+    {"id":"US-P/8","kind":"EXPIRY","at":"2026-03-20T20:00:00.000Z","qty":0},
+    {"id":"US-P/9","kind":"LAPSE","at":"2026-03-20T20:00:00.001Z","qty":2}
+  ]
+}

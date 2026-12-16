@@ -1,0 +1,18 @@
+{
+  "version": "option-history-1",
+  "source": "STATIC_SYNTHETIC",
+  "contract_id": "US-C",
+  "position_sha256": "218ea24afc11747bec4a7ce3f5751d883f9ea9435f48fb209abdff7cf93b2891",
+  "calendar_version": "us-opt-2",
+  "currency": "USD",
+  "exercise_style": "EXPLICIT_ONLY",
+  "settlement": "SHARES_AT_STRIKE",
+  "initial_cash_minor": 300000,
+  "initial_shares": 0,
+  "events": [
+    {"id":"US-C/1","kind":"POSITION","at":"2026-03-09T13:35:00.000Z","qty":1},
+    {"id":"US-C/2","kind":"PENDING","at":"2026-03-09T13:35:01.000Z","qty":1},
+    {"id":"US-C/3","kind":"CANCEL","at":"2026-03-09T13:35:02.000Z","qty":1,"target":"US-C/2"},
+    {"id":"US-C/4","kind":"EXERCISE","at":"2026-03-10T14:00:00.000Z","qty":1}
+  ]
+}

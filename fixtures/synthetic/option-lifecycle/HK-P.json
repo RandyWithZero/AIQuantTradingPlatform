@@ -1,0 +1,23 @@
+{
+  "version": "option-history-1",
+  "source": "STATIC_SYNTHETIC",
+  "contract_id": "HK-P",
+  "position_sha256": "7c4166fb6e460ab12518b0b426398898a1b29ac02ab117b78c902744b009a4f1",
+  "calendar_version": "hk-opt-2",
+  "currency": "HKD",
+  "exercise_style": "EXPLICIT_ONLY",
+  "settlement": "SHARES_AT_STRIKE",
+  "initial_cash_minor": 300000,
+  "initial_shares": 0,
+  "events": [
+    {"id":"HK-P/1","kind":"POSITION","at":"2026-03-09T05:05:00.000Z","qty":3},
+    {"id":"HK-P/2","kind":"PENDING","at":"2026-03-09T05:05:01.000Z","qty":1},
+    {"id":"HK-P/3","kind":"CANCEL","at":"2026-03-09T05:05:02.000Z","qty":1,"target":"HK-P/2"},
+    {"id":"HK-P/4","kind":"ASSIGNMENT","at":"2026-03-10T02:00:00.000Z","qty":2},
+    {"id":"HK-P/5","kind":"REVERSE","at":"2026-03-10T02:00:01.000Z","qty":2,"target":"HK-P/4"},
+    {"id":"HK-P/6","kind":"ASSIGNMENT","at":"2026-03-10T02:00:02.000Z","qty":1},
+    {"id":"HK-P/7","kind":"OBSERVE","at":"2026-03-20T07:59:59.999Z","qty":0},
+    {"id":"HK-P/8","kind":"EXPIRY","at":"2026-03-20T08:00:00.000Z","qty":0},
+    {"id":"HK-P/9","kind":"LAPSE","at":"2026-03-20T08:00:00.001Z","qty":2}
+  ]
+}
