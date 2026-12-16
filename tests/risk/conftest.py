@@ -42,7 +42,7 @@ def option():
 
 @pytest.fixture
 def intake():
-    return Intake((), (), True)
+    return Intake(SCOPE, (), (), True)
 
 
 @pytest.fixture
@@ -87,10 +87,10 @@ def dispatch(ctx, raw, intake, keys):
         ready = stage == "T2"
         state = "READY" if ready else "ATTEMPTED"
         fence = Fence(SCOPE, "RISK", plan.binding_hash, (i, i, keys.authorization_id, keys.reservation_id),
-                      lease, True, True, state, None if ready else attempt,
+                      lease, True, True, True, state, None if ready else attempt,
                       None if ready else digest(asdict(attempt)), None if ready else attempt.attempt_id, ready)
         actor, role = ("sim1", "LOCAL_SIM") if stage == "H3" else ("worker1", "EXECUTOR")
         session = Session(ctx.session.boundary, actor, role, stage)
         p = replace(ctx.portfolio, reserved_cents=10000, outstanding=(replace(plan.reservation, state=state),))
-        return stage, raw, replace(ctx, session=session, portfolio=p), plan, fence, fence.attempt
+        return stage, raw, replace(ctx, session=session, portfolio=p), plan, fence, lease if ready else attempt
     return inputs

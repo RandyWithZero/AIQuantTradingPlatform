@@ -42,10 +42,10 @@ def test_s01_t1_data_and_core_binding(raw, ctx, as_preview, intake, keys, vector
 
 def test_s02_replay_never_reissues(raw, ctx, intake, keys):
     for _ in range(2):
-        replay = plan_t1(raw, replace(ctx, revoked=True), Intake((raw,), (raw,), True), keys)
+        replay = plan_t1(raw, replace(ctx, revoked=True), Intake(SCOPE, (raw,), (raw,), True), keys)
         deny(replay, "REPLAY")
         assert replay.decision is None and replay.replay_id == json.loads(raw)["payload"]["intent_id"]
-    for read in (Intake((raw,), (), True), Intake((), (raw,), True), Intake((raw, raw), (raw,), True)):
+    for read in (Intake(SCOPE, (raw,), (), True), Intake(SCOPE, (), (raw,), True), Intake(SCOPE, (raw, raw), (raw,), True)):
         deny(plan_t1(raw, ctx, read, keys), "INTENT_CONFLICT")
     deny(plan_t1(raw, ctx, replace(intake, locked=None), keys), "RISK_UNKNOWN")
     deny(plan_t1(raw, ctx, None, keys), "RISK_UNKNOWN")
@@ -204,3 +204,42 @@ def test_hold_once_and_merge_position(raw, ctx, intake, keys, vectors):
     for rows in ((replace(row, state="UNKNOWN"),), (row, replace(row, shares=2)), (),
                  (replace(row, scope=("SIMULATOR", "B")),)):
         deny(plan_t1(raw, replace(ctx, portfolio=replace(book, outstanding=rows)), intake, keys), "RISK_UNKNOWN")
+
+
+def test_qa01_projection(qa, ctx, intake, keys, vectors):
+    """QA aliases are labels. Retain independent v1 UUIDs and bind the QA economics."""
+    signal, intent = vectors[:2]
+    sample = qa["intent"]
+    for event in signal, intent:
+        event["payload"].update(strategy_version=sample["strategy_version"],
+                                evidence_snapshot=sample["evidence_snapshot"])
+    order = intent["payload"]
+    order.update(qty=sample["quantity"], limit_price=sample["limit_price"],
+                 idempotency_key=sample["idempotency_key"])
+    order.pop("intent_hash")
+    order["intent_hash"] = digest(dict(environment=sample["environment"],
+                                       account_id=sample["account"], payload=order))
+    ctx = replace(ctx, signal=wire(signal), mandate=replace(ctx.mandate, strategy_version="qa-synthetic-v1"))
+    plan = plan_t1(wire(intent), ctx, intake, keys)
+    assert plan.verdict.passed and plan.reservation.reserved_cents == 10000
+    assert json.loads(plan.decision)["payload"]["reserved_amount"] == "100.00"
+    deny(plan_t1(wire(intent), ctx, replace(intake, scope=("SIMULATOR", "B")), keys), "RISK_UNKNOWN")
+
+
+def test_rehashed_order_still_requires_parent_and_target(vectors, ctx, intake, keys):
+    event = vectors[1]
+    for field, value, reason in [("qty", "9", "RISK_UNKNOWN"),
+                                 ("strategy_version", "v2", "REFERENCE_MISMATCH")]:
+        order = event["payload"]
+        order.pop("intent_hash")
+        order[field] = value
+        order["intent_hash"] = digest(dict(environment="SIMULATOR", account_id="A", payload=order))
+        deny(plan_t1(wire(event), ctx, intake, keys), reason)
+
+
+def test_s16_shorter_mandate_truncates_decision(raw, ctx, intake, keys):
+    expiry = "2026-01-05T14:30:00.001Z"
+    ctx = replace(ctx, mandate=replace(ctx.mandate, expires_at=expiry))
+    plan = plan_t1(raw, ctx, intake, keys)
+    assert plan.verdict.passed and json.loads(plan.decision)["payload"]["expires_at"] == expiry
+    deny(plan_t1(raw, replace(ctx, now=expiry), intake, keys), "AUTH_EXPIRED")

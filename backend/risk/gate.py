@@ -99,6 +99,8 @@ def _validate(raw, ctx, operation):
     m = ctx.mandate
     if type(m) is not Mandate or m.scope != SCOPE:
         return Verdict(("AUTH_SCOPE_MISMATCH",))
+    if type(ctx.portfolio) is Portfolio and ctx.portfolio.scope != SCOPE:
+        return Verdict(("AUTH_SCOPE_MISMATCH",))
     try:
         intent = decode(raw, "OrderIntent")
         signal = decode(ctx.signal, "Signal")
@@ -168,19 +170,20 @@ def _limits(ctx, order, target, own):
     qty, price = int(order["qty"]), cents(order["limit_price"])
     cost = qty * price
     total = p.shares + sum(r.shares for r in others) + qty
-    if total != target:
-        raise ValueError("TARGET_MISMATCH")
     held = sum(r.reserved_cents for r in others)
     # Long only, cash funded. Stress each open buy at the greater of ask and limit.
     value = p.shares * q.ask_cents + qty * max(price, q.ask_cents)
     value += sum(r.shares * max(r.limit_cents, q.ask_cents) for r in others)
     equity = p.cash_cents + p.shares * q.bid_cents
-    return (held + cost <= p.cash_cents and qty <= limits.order_shares
+    fits = (held + cost <= p.cash_cents and qty <= limits.order_shares
             and cost <= limits.order_cents and total <= limits.total_shares
             and value <= limits.exposure_cents and value * 10000 <= equity * limits.concentration_bps
             and q.ask_cents - q.bid_cents <= limits.spread_cents
             and p.daily_loss_cents < limits.daily_loss_cents and p.drawdown_cents < limits.drawdown_cents
             and p.recent_orders < limits.orders_per_minute)
+    if fits and total != target:
+        raise ValueError("TARGET_MISMATCH")
+    return fits
 
 
 def _risk(ctx, intent, target, own=None):
@@ -224,7 +227,7 @@ def _risk(ctx, intent, target, own=None):
         valid = _instant(m.valid_from) <= now < min(_instant(m.expires_at), _instant(order["expires_at"]))
     except _INVALID:
         valid = False
-    if not valid or ctx.revoked is not False:
+    if not valid or ctx.revoked is not False or intent["occurred_at"][:10] != ctx.now[:10]:
         reasons.append("AUTH_EXPIRED")
     if (m.policy_hash != _POLICY_HASH or ctx.strategy_enabled is not True
             or not _natural(ctx.risk_version, 1) or not _natural(m.risk_version, 1)
@@ -309,7 +312,7 @@ def plan_t1(raw: bytes, ctx: Inputs, intake: Intake, keys: Keys) -> Plan:
         if isinstance(checked, Verdict):
             return Plan(checked)
         intent, target = checked
-        if (type(intake) is not Intake or intake.locked is not True
+        if (type(intake) is not Intake or intake.scope != SCOPE or intake.locked is not True
                 or type(intake.by_key) is not tuple or type(intake.by_id) is not tuple):
             return Plan(Verdict(("RISK_UNKNOWN",)))
         if intake.by_key or intake.by_id:

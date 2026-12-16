@@ -33,6 +33,7 @@ class Fence:
     original_hash: str
     work: tuple[str, str, str, str]  # I, R, authorization_id, reservation_id
     lease: Lease
+    locked: bool
     history_verified: bool
     terminal_empty: bool
     state: str
@@ -45,7 +46,7 @@ class Fence:
 def _original(intent, ctx, plan, fence):
     if (type(plan) is not Plan or type(fence) is not Fence or fence.scope != SCOPE
             or fence.issuer != "RISK" or plan.verdict != Verdict(()) or plan.replay_id is not None
-            or fence.history_verified is not True or fence.terminal_empty is not True):
+            or fence.locked is not True or fence.history_verified is not True or fence.terminal_empty is not True):
         return False
     decision = decode(plan.decision, "RiskDecision")
     issuance = _object(plan.issuance)
@@ -63,7 +64,7 @@ def _original(intent, ctx, plan, fence):
             and fence.work == (order["intent_id"], order["intent_id"],
                                risk["authorization_id"], risk["reservation_id"])
             and fence.original_hash == plan.binding_hash
-            == _binding(intent, ctx, decision, issuance, hold))
+            == _binding(intent, ctx, decision, issuance, plan.reservation))
 
 
 def _owner(stage, ctx, fence, presented, evaluated):
@@ -74,18 +75,19 @@ def _owner(stage, ctx, fence, presented, evaluated):
         return False
     if stage == "T2":
         return (fence.state == "READY" and fence.unattempted is True
-                and fence.attempt is fence.attempt_hash is fence.consumed_by is presented is None)
+                and fence.attempt is fence.attempt_hash is fence.consumed_by is None
+                and type(presented) is Lease and _natural(presented.epoch, 1) and presented == lease)
     a = fence.attempt
     return (fence.state == "ATTEMPTED" and fence.unattempted is False
             and type(a) is Attempt and type(presented) is Attempt and a == presented
             and _UUID.fullmatch(a.attempt_id) and a.attempt_id == fence.consumed_by
-            and a.binding_hash == fence.original_hash and a.lease == lease
+            and a.binding_hash == fence.original_hash and a.lease == lease and _natural(a.lease.epoch, 1)
             and digest(asdict(presented)) == digest(asdict(a)) == fence.attempt_hash
             and _instant(evaluated) <= _instant(a.claimed_at) <= _instant(ctx.now))
 
 
 def recheck(stage: str, raw: bytes, ctx: Inputs, plan: Plan, fence: Fence,
-            presented: Attempt | None) -> Verdict:
+            presented: Lease | Attempt) -> Verdict:
     """T2 before consumption, CALL just before dispatch, H3 inside acceptance."""
     if stage not in ("T2", "CALL", "H3"):
         return Verdict(("FORBIDDEN",))

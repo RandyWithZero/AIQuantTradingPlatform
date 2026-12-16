@@ -110,6 +110,7 @@ class Keys:
 @dataclass(frozen=True)
 class Intake:
     """Both unique-key reads under the same account lock. Empty tuples mean known absent."""
+    scope: tuple[str, str]
     by_key: tuple[bytes, ...]
     by_id: tuple[bytes, ...]
     locked: bool

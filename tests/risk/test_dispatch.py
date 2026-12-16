@@ -51,7 +51,7 @@ def test_original_and_ownership(stage, dispatch):
     _, raw, ctx, plan, fence, presented = dispatch(stage)
     for field, value in [
         ("original_hash", None), ("work", ()), ("scope", ("LIVE", "A")), ("issuer", "OTHER"),
-        ("terminal_empty", None), ("history_verified", False), ("state", "UNKNOWN"),
+        ("locked", None), ("terminal_empty", None), ("history_verified", False), ("state", "UNKNOWN"),
         ("unattempted", None), ("consumed_by", "other"), ("attempt_hash", "wrong"),
         ("lease", replace(fence.lease, epoch=True)), ("lease", replace(fence.lease, holder="other")),
     ]:
@@ -112,8 +112,31 @@ def test_two_contenders_under_synthetic_caller_lock(ctx, vectors, keys, intake):
             result = plan_t1(raw, replace(ctx, portfolio=book), intake, ids)
             if result.verdict.passed:
                 holds.append(result.reservation)
-            return result.verdict.passed
+            return result.verdict.primary
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sum(pool.map(compete, (100, 101))) == 1
+        assert set(pool.map(compete, (100, 101))) == {None, "LIMIT_EXCEEDED"}
     assert len(holds) == 1 and holds[0].reserved_cents == 10000
+
+
+def test_t2_requires_current_lease_and_empty_attempt(dispatch):
+    stage, raw, ctx, plan, fence, lease = dispatch("T2")
+    for old in (None, replace(lease, epoch=True), replace(lease, holder="former"),
+                replace(lease, expires_at=ctx.now)):
+        assert not recheck(stage, raw, ctx, plan, fence, old).passed
+    renewed = replace(fence, lease=replace(lease, epoch=2))
+    assert not recheck(stage, raw, ctx, plan, renewed, lease).passed
+    assert recheck(stage, raw, ctx, plan, renewed, renewed.lease).passed
+    assert not recheck(stage, raw, ctx, plan, replace(fence, attempt=dispatch("CALL")[-1]), lease).passed
+
+
+@pytest.mark.parametrize("stage", ["T2", "CALL", "H3"])
+def test_changed_snapshot_and_mandate(stage, dispatch):
+    _, raw, ctx, plan, fence, token = dispatch(stage)
+    own = ctx.portfolio.outstanding[0]
+    for change in ({"reservation_id": "00000000-0000-4000-8000-000000000055"}, {"currency": "HKD"}, {"state": "UNKNOWN"},
+                   {"shares": 9}, {"reserved_cents": 9999}):
+        p = replace(ctx.portfolio, outstanding=(replace(own, **change),))
+        assert not recheck(stage, raw, replace(ctx, portfolio=p), plan, fence, token).passed
+    m = replace(ctx.mandate, expires_at="2026-01-05T15:30:00.000Z")
+    assert not recheck(stage, raw, replace(ctx, mandate=m), plan, fence, token).passed
