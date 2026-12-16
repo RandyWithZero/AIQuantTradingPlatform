@@ -27,8 +27,17 @@ def lock_cash(conn):
 
 
 def deliver(conn, iid):
+    # Serialize on the same synthetic account as T1 until the outer commit.
+    lock_cash(conn)
     message = receive(conn, SCOPE, iid)
     if message is None:
+        bound = conn.execute("""
+            SELECT 1 FROM probe.todo JOIN data01.inbox
+            USING (environment, account_id, intent_id, authorization_id)
+            WHERE environment=%s AND account_id=%s AND intent_id=%s
+        """, (*SCOPE, iid)).fetchone()
+        if not bound:
+            raise RuntimeError("HOLD_ORPHAN_RECEIPT")
         return False
     conn.execute("INSERT INTO probe.todo VALUES (%s, %s, %s, %s)",
                  (*SCOPE, iid, message[2]["authorization_id"]))

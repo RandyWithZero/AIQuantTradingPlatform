@@ -251,12 +251,12 @@ def test_account_lock_reservation_audit_and_replay(db, binding):
     def evidence():
         return db.execute("""
             SELECT (SELECT available FROM probe.cash),
-                   (SELECT count(*) FROM probe.reservation),
-                   (SELECT count(*) FROM probe.audit),
+                   (SELECT count(*) FROM probe.reservation WHERE intent_id=ANY(%s)),
+                   (SELECT count(*) FROM probe.audit WHERE intent_id=ANY(%s)),
                    (SELECT count(*) FROM data01.intake WHERE intent_id=ANY(%s)),
                    (SELECT count(*) FROM data01.event_key WHERE intent_id=ANY(%s)),
                    (SELECT count(*) FROM data01.outbox WHERE intent_id=ANY(%s))
-        """, (ids, ids, ids)).fetchone()
+        """, (ids,) * 5).fetchone()
 
     with pytest.raises(psycopg.errors.CheckViolation):
         reserve(0, audit_ok=False)
@@ -303,6 +303,7 @@ def test_receive_rollback_crash_and_ack_loss(db, binding):
     with db.transaction():
         assert record(db, SCOPE, *binding)[0]
     with pytest.raises(psycopg.errors.NotNullViolation), db.transaction():
+        lock_cash(db)
         assert receive(db, SCOPE, iid) == binding[:3]
         db.execute("INSERT INTO probe.todo VALUES (%s,%s,%s,NULL)", (*SCOPE, iid))
     assert delivery_counts(db, iid) == (0, 0, 0)
@@ -341,3 +342,22 @@ os._exit(44)
             USING (environment, account_id, intent_id, authorization_id)
             WHERE environment=%s AND account_id=%s AND intent_id=%s
         """, (*SCOPE, iid)).fetchone() == binding[:3]
+
+
+def test_orphan_receipt_cannot_recreate_work(db, binding):
+    iid = identify(binding, "orphan")
+    with db.transaction():
+        lock_cash(db)
+        assert record(db, SCOPE, *binding)[0]
+        db.execute("INSERT INTO probe.reservation VALUES (%s, 10000)", (iid,))
+    # Inject a caller that committed the receipt without its durable task.
+    with db.transaction():
+        lock_cash(db)
+        assert receive(db, SCOPE, iid) == binding[:3]
+    with connect() as restarted:
+        with pytest.raises(RuntimeError, match="HOLD_ORPHAN_RECEIPT"), restarted.transaction():
+            deliver(restarted, iid)
+        assert delivery_counts(restarted, iid) == (1, 1, 0)
+        assert iid not in pending(restarted, SCOPE)
+        assert restarted.execute("SELECT cents FROM probe.reservation WHERE intent_id=%s",
+                                 (iid,)).fetchone() == (10000,)
