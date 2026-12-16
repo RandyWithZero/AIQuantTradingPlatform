@@ -74,10 +74,14 @@ def test_session(case):
     ("last-open", "cutoff", "TRADING_ENDED"),
     ("cutoff", "cutoff", "TRADING_ENDED"),
     ("pre-expiry", "pre-expiry", "TRADING_ENDED"),
-    ("pre-expiry", "expiry", "EXPIRED"),
-    ("pre-expiry", "post-expiry", "EXPIRED"),
     ("last-open", "expiry", "EXPIRED"),
+    ("cutoff", "expiry", "EXPIRED"),
+    ("pre-expiry", "expiry", "EXPIRED"),
     ("expiry", "expiry", "EXPIRED"),
+    ("last-open", "post-expiry", "EXPIRED"),
+    ("cutoff", "post-expiry", "EXPIRED"),
+    ("pre-expiry", "post-expiry", "EXPIRED"),
+    ("expiry", "post-expiry", "EXPIRED"),
 ])
 def test_option_decision_boundary(route, reader, source, decision, expected):
     terms = EXAMPLES[route]["binding"]["terms"]
