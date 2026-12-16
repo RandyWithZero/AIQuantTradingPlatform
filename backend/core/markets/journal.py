@@ -17,6 +17,7 @@ class Access:
     permitted: bool
     live_enabled: bool
     allow_options: bool
+    verified_snapshot: bool = False
 
 
 def _lock(db, access):
@@ -25,7 +26,7 @@ def _lock(db, access):
         raise ValueError("FORBIDDEN")
     require_scope(access.scope)
     require_transaction(db)
-    row = db.execute("""SELECT received, applied, chain, hold FROM core_account
+    row = db.execute("""SELECT received, applied, chain, seal, hold FROM core_account
                         WHERE environment='SIMULATOR' AND account_id='A' FOR UPDATE""").fetchone()
     if row is None:
         raise RuntimeError("MISSING_ACCOUNT")
@@ -39,7 +40,9 @@ def _link(previous, number, callback, route, source, proof, raw):
 
 def receive(db, access, *, callback, route, source, acceptance, raw):
     """T3. Save bytes and observed acceptance, including missing proof, before processing."""
-    received, _, chain, _ = _lock(db, access)
+    received, _, chain, _, _ = _lock(db, access)
+    if source == "VERIFIED_SNAPSHOT" and access.verified_snapshot is not True:
+        raise ValueError("FORBIDDEN")
     if (type(raw) is not bytes or (acceptance is not None and type(acceptance) is not bytes)
             or not all(identifier(k) for k in (callback, route, source))):
         raise ValueError("INVALID_DELIVERY")
@@ -56,7 +59,7 @@ def _receipt(book, row, link):
                 **book.apply(route, source, proof, raw))
 
 
-def _restore(db, received, applied, chain):
+def _restore(db, received, applied, chain, seal):
     rows = db.execute("""SELECT number, callback, route, source, acceptance, raw
                          FROM core_delivery ORDER BY number""").fetchall()
     receipts = db.execute("SELECT number, audit FROM core_receipt ORDER BY number").fetchall()
@@ -64,6 +67,7 @@ def _restore(db, received, applied, chain):
         return None
     book = Book()
     link = ""
+    prefix = ""
     head = None
     for number, row in enumerate(rows, 1):
         if row[0] != number:
@@ -73,17 +77,18 @@ def _restore(db, received, applied, chain):
             position, audit = receipts[number - 1]
             if book.frozen or position != number or digest(_receipt(book, row, link)) != digest(audit):
                 return None
+            prefix = digest([prefix, audit])
         elif number == applied + 1:
             head = row, link
-    if chain != link:
+    if chain != link or seal != prefix:
         return None
     return book, head
 
 
 def recover(db, access):
     """T4. Verify the whole prefix, then settle at most one FIFO delivery. ACK after commit."""
-    received, applied, chain, hold = _lock(db, access)
-    restored = _restore(db, received, applied, chain)
+    received, applied, chain, seal, hold = _lock(db, access)
+    restored = _restore(db, received, applied, chain, seal)
     if restored is None or hold != restored[0].frozen:
         db.execute("UPDATE core_account SET hold='HISTORY_INVALID'")
         return dict(code="HISTORY_INVALID", balances=None)
@@ -96,6 +101,7 @@ def recover(db, access):
         applied += 1
         code = audit["code"]
         db.execute("INSERT INTO core_receipt VALUES (%s,%s)", (applied, Jsonb(audit)))
-        db.execute("UPDATE core_account SET applied=%s, hold=%s", (applied, book.frozen))
+        db.execute("UPDATE core_account SET applied=%s, seal=%s, hold=%s",
+                   (applied, digest([seal, audit]), book.frozen))
     return dict(code=code, balances=book.balances(), frozen=book.frozen,
                 applied=applied, pending=received - applied)

@@ -61,6 +61,7 @@ class Book:
     events: dict = field(default_factory=dict)
     reports: dict = field(default_factory=dict)
     fills: dict = field(default_factory=dict)
+    snapshots: dict = field(default_factory=dict)
     frozen: str | None = None
 
     def reserved(self):
@@ -164,6 +165,12 @@ class Book:
             raise ValueError("SNAPSHOT_INVALID")
         if body["reservation_id"] != "R-" + key:
             raise ValueError("RESERVATION_MISMATCH")
+        snapshot_id = body["snapshot_id"]
+        content = encode(body)
+        if snapshot_id in self.snapshots:
+            if content != self.snapshots[snapshot_id]:
+                raise ValueError("SNAPSHOT_CONFLICT")
+            return dict(code="SNAPSHOT_REPLAY")
         cancel = body["status"] == "CANCELLED"
         filled = self.shares[key] == order.quantity
         if ((cancel and filled) or (not cancel and (
@@ -176,6 +183,7 @@ class Book:
                                ("shares", self.shares), ("reserved", held)):
             if encode(body[name]) != encode(expected):
                 raise ValueError(name.upper() + "_MISMATCH")
+        self.snapshots[snapshot_id] = content
         if release:
             self.cancelled.add(key)
             return dict(code="RELEASE", reservation_id=body["reservation_id"],

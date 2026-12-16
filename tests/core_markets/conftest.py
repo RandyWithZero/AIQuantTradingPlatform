@@ -22,6 +22,7 @@ CREATE TABLE core_account (
     received int NOT NULL DEFAULT 0,
     applied int NOT NULL DEFAULT 0 CHECK (applied BETWEEN 0 AND received),
     chain text NOT NULL DEFAULT '',
+    seal text NOT NULL DEFAULT '',
     hold text
 );
 INSERT INTO core_account(environment,account_id) VALUES ('SIMULATOR','A');
@@ -56,6 +57,12 @@ class Account:
     def send(self, delivery, **changes):
         with self.db.transaction():
             return receive(self.db, ACCESS, **(delivery | changes))
+
+    def snapshot(self, delivery):
+        # Separate trusted test adapter. No authority derived from the document.
+        reviewer = Access(("SIMULATOR", "A"), True, False, False, verified_snapshot=True)
+        with self.db.transaction():
+            return receive(self.db, reviewer, **delivery)
 
     def step(self):
         with self.db.transaction():
@@ -129,3 +136,8 @@ class Scenario:
                     reserved={"USD": 6000 if us and not cancel else 0 if us else 10000,
                               "HKD": 400000 if us else 0 if cancel else 200000})
         return self.delivery(body | changes, "VERIFIED_SNAPSHOT")
+
+
+@pytest.fixture
+def hong_kong():
+    return Scenario("HK-S")

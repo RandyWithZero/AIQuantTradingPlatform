@@ -11,7 +11,10 @@ from backend.core.markets.journal import receive, recover
 
 
 def check(account, delivery, expected):
-    account.send(delivery)
+    if delivery["source"] == "VERIFIED_SNAPSHOT":
+        account.snapshot(delivery)
+    else:
+        account.send(delivery)
     result = account.step()
     print("CORE02", delivery["route"], expected, result)
     assert result["code"] == expected
@@ -70,7 +73,8 @@ def test_verified_cancel_once(account, stock):
     released = check(account, stock.cut(), "RELEASE")
     assert released["cash"] == first["cash"]
     assert released["reserved"][stock.currency] == 0
-    assert check(account, stock.cut(), "MATCH") == released
+    assert check(account, stock.cut(), "SNAPSHOT_REPLAY") == released
+    assert check(account, stock.cut(snapshot_id="W16"), "MATCH") == released
     assert check(account, stock.fill(), "DUPLICATE") == released
     assert check(account, stock.fill(2), "LATE_FILL") == released
     assert [r["released"] for r in account.audit() if r["code"] == "RELEASE"] == [
@@ -94,7 +98,7 @@ def test_freeze_backlog(account, stock, column, code):
         data[column][stock.route if column == "shares" else stock.currency] += 1
     assert check(account, changed(cut, **data), code) == first
     account.send(stock.fill(2))
-    account.send(stock.cut())
+    account.snapshot(stock.cut())
     with account.connect() as db, db.transaction():
         assert recover(db, account.access) == dict(
             code="FROZEN", balances=first, frozen=code, applied=2, pending=2)
@@ -142,12 +146,13 @@ def test_forbidden(account, stock, access):
     "UPDATE core_receipt SET audit = audit - 'credit_cash'",
     "UPDATE core_delivery SET acceptance = NULL",
     "UPDATE core_account SET applied = 0",
+    "DELETE FROM core_receipt; UPDATE core_account SET applied = 0",
     "UPDATE core_account SET chain = ''",
 ])
 def test_lost_history(account, stock, damage):
     check(account, stock.fill(), "BOOKED")
     account.db.execute(damage)
-    account.send(stock.cut())
+    account.snapshot(stock.cut())
     for _ in range(2):
         assert account.step() == dict(code="HISTORY_INVALID", balances=None)
     assert all("released" not in row for row in account.audit())
@@ -196,3 +201,33 @@ with Writer.connect(dsn, options="-c search_path=" + schema, autocommit=True) as
     assert account.step()["code"] == ("IDLE" if phase == "after_commit" else "BOOKED")
     check(account, stock.fill(), "DUPLICATE")
     assert [r["code"] for r in account.audit()] == ["BOOKED", "DUPLICATE"]
+
+
+def test_snapshot_requires_separate_authority(account, stock):
+    check(account, stock.fill(), "BOOKED")
+    with pytest.raises(ValueError, match="FORBIDDEN"):
+        account.send(stock.cut())
+    initial = check(account, stock.cut(False), "MATCH")
+    assert check(account, stock.cut(), "SNAPSHOT_CONFLICT") == initial
+    assert all("released" not in row for row in account.audit())
+
+
+def test_execution_price_conflict(account, stock):
+    initial = check(account, stock.fill(), "BOOKED")
+    assert check(account, stock.fill(event_id="new", report_id="new", price_minor=stock.limit),
+                 "EXECUTION_CONFLICT") == initial
+
+
+def test_alias_and_reused_event(account, stock):
+    initial = check(account, stock.fill(), "BOOKED")
+    assert check(account, stock.fill(event_id="alias", sequence=5), "DUPLICATE") == initial
+    assert check(account, stock.fill(event_id="alias", sequence=6), "EVENT_CONFLICT") == initial
+
+
+@pytest.mark.parametrize("field,value,code", [("qty_delta", 1, "QUANTITY_INVALID"),
+                                             ("price_minor", 1998, "PRICE_INVALID"),
+                                             ("qty_unit", "LOT", "BINDING_MISMATCH")])
+def test_hk_units(account, hong_kong, field, value, code):
+
+    hk = hong_kong
+    assert check(account, hk.fill(**{field: value}), code)["shares"]["HK-S"] == 0

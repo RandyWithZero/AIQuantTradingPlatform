@@ -92,3 +92,10 @@ def test_fixed_plan_and_denied_context(sample):
         trial(route, patch(raw, price_minor=200), history, context=CONTEXT)
     with pytest.raises(ValueError, match="FORBIDDEN"):
         trial(route, raw, history, context=replace(CONTEXT, permitted=False))
+
+
+def test_reversal_requires_original(sample):
+    route, raw, history = sample
+    bad = patch(history[1], kind="VOID", event_id="v", reverses="unknown")
+    result = trial(route, raw, history[:2] + (bad,), context=CONTEXT)
+    assert result.reason == "REVERSAL_INVALID" and len(result.lines) == 2
