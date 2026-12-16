@@ -1,0 +1,270 @@
+{
+  "US-S": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000201",
+    "contract_id": "US-S",
+    "binding": {
+      "market": "US",
+      "venue": "SIM-US-EQ",
+      "security_type": "STOCK",
+      "instrument_id": "SYNTH",
+      "calendar_id": "US-EQ",
+      "calendar_version": "us-eq-2",
+      "currency": "USD",
+      "quote_unit": "SHARE",
+      "tick_minor": 1,
+      "qty_unit": "SHARE",
+      "qty_step": 1,
+      "lot_size": 1
+    },
+    "as_of": "2026-03-09T13:30:00.000Z",
+    "side": "BUY",
+    "price_minor": 1000,
+    "qty": 10,
+    "lots": 10,
+    "stages": {
+      "Quote": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+      "Signal": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+      "OrderIntent": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+      "RiskDecision": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+      "ExecutionReport": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+      "Audit": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b"
+    }
+  },
+  "US-C": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000202",
+    "contract_id": "US-C",
+    "binding": {
+      "market": "US",
+      "venue": "SIM-US-OPT",
+      "security_type": "OPTION",
+      "instrument_id": "SYNTH-C10",
+      "calendar_id": "US-OPT",
+      "calendar_version": "us-opt-2",
+      "currency": "USD",
+      "quote_unit": "PREMIUM_UNIT",
+      "tick_minor": 5,
+      "qty_unit": "CONTRACT",
+      "qty_step": 1,
+      "lot_size": 1,
+      "terms": {
+        "underlying": "US-S",
+        "right": "CALL",
+        "strike_minor": 1000,
+        "strike_unit": "SHARE",
+        "series": "STANDARD",
+        "effective_date": "2026-03-06",
+        "last_trade_at": "2026-03-20T19:45:00.000Z",
+        "expires_at": "2026-03-20T20:00:00.000Z",
+        "multiplier": 100,
+        "deliverable": {
+          "contract_id": "US-S",
+          "qty": 100,
+          "unit": "SHARE"
+        }
+      }
+    },
+    "as_of": "2026-03-09T13:35:00.000Z",
+    "side": "BUY",
+    "price_minor": 100,
+    "qty": 1,
+    "lots": 1,
+    "stages": {
+      "Quote": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e",
+      "Signal": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e",
+      "OrderIntent": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e",
+      "RiskDecision": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e",
+      "ExecutionReport": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e",
+      "Audit": "3088b0fbc744be49dadc5f789d3b455db9147673e32e55513d4210cb9036d25e"
+    }
+  },
+  "US-P": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000203",
+    "contract_id": "US-P",
+    "binding": {
+      "market": "US",
+      "venue": "SIM-US-OPT",
+      "security_type": "OPTION",
+      "instrument_id": "SYNTH-P12A",
+      "calendar_id": "US-OPT",
+      "calendar_version": "us-opt-2",
+      "currency": "USD",
+      "quote_unit": "PREMIUM_UNIT",
+      "tick_minor": 5,
+      "qty_unit": "CONTRACT",
+      "qty_step": 1,
+      "lot_size": 1,
+      "terms": {
+        "underlying": "US-S",
+        "right": "PUT",
+        "strike_minor": 1200,
+        "strike_unit": "SHARE",
+        "series": "ADJUSTED",
+        "effective_date": "2026-03-09",
+        "last_trade_at": "2026-03-20T19:45:00.000Z",
+        "expires_at": "2026-03-20T20:00:00.000Z",
+        "multiplier": 37,
+        "deliverable": {
+          "contract_id": "US-S",
+          "qty": 75,
+          "unit": "SHARE"
+        }
+      }
+    },
+    "as_of": "2026-03-09T13:35:00.000Z",
+    "side": "SELL",
+    "price_minor": 125,
+    "qty": 3,
+    "lots": 3,
+    "stages": {
+      "Quote": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f",
+      "Signal": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f",
+      "OrderIntent": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f",
+      "RiskDecision": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f",
+      "ExecutionReport": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f",
+      "Audit": "d2e7232bd88f7588ecd8a7b5cb518afd0f6efffe47c82cd04bbc3ce37ea8ac2f"
+    }
+  },
+  "HK-S": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000204",
+    "contract_id": "HK-S",
+    "binding": {
+      "market": "HK",
+      "venue": "SIM-HK-EQ",
+      "security_type": "STOCK",
+      "instrument_id": "HK_SYNTH",
+      "calendar_id": "HK-EQ",
+      "calendar_version": "hk-eq-2",
+      "currency": "HKD",
+      "quote_unit": "SHARE",
+      "tick_minor": 5,
+      "qty_unit": "SHARE",
+      "qty_step": 100,
+      "lot_size": 100
+    },
+    "as_of": "2026-03-09T05:00:00.000Z",
+    "side": "BUY",
+    "price_minor": 2000,
+    "qty": 200,
+    "lots": 2,
+    "stages": {
+      "Quote": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+      "Signal": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+      "OrderIntent": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+      "RiskDecision": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+      "ExecutionReport": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+      "Audit": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da"
+    }
+  },
+  "HK-C": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000205",
+    "contract_id": "HK-C",
+    "binding": {
+      "market": "HK",
+      "venue": "SIM-HK-OPT",
+      "security_type": "OPTION",
+      "instrument_id": "HK_SYNTH-C20",
+      "calendar_id": "HK-OPT",
+      "calendar_version": "hk-opt-2",
+      "currency": "HKD",
+      "quote_unit": "PREMIUM_UNIT",
+      "tick_minor": 2,
+      "qty_unit": "CONTRACT",
+      "qty_step": 1,
+      "lot_size": 1,
+      "terms": {
+        "underlying": "HK-S",
+        "right": "CALL",
+        "strike_minor": 2000,
+        "strike_unit": "SHARE",
+        "series": "STANDARD",
+        "effective_date": "2026-03-06",
+        "last_trade_at": "2026-03-20T07:30:00.000Z",
+        "expires_at": "2026-03-20T08:00:00.000Z",
+        "multiplier": 50,
+        "deliverable": {
+          "contract_id": "HK-S",
+          "qty": 50,
+          "unit": "SHARE"
+        }
+      }
+    },
+    "as_of": "2026-03-09T05:05:00.000Z",
+    "side": "BUY",
+    "price_minor": 80,
+    "qty": 2,
+    "lots": 2,
+    "stages": {
+      "Quote": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d",
+      "Signal": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d",
+      "OrderIntent": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d",
+      "RiskDecision": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d",
+      "ExecutionReport": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d",
+      "Audit": "ec546860f7e9f7cd69278d44274121a24a0040a423b3d884caa7296bc4d0195d"
+    }
+  },
+  "HK-P": {
+    "schema_version": "2.0.0",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "trace_id": "00000000-0000-4000-8000-000000000206",
+    "contract_id": "HK-P",
+    "binding": {
+      "market": "HK",
+      "venue": "SIM-HK-OPT",
+      "security_type": "OPTION",
+      "instrument_id": "HK_SYNTH-P18A",
+      "calendar_id": "HK-OPT",
+      "calendar_version": "hk-opt-2",
+      "currency": "HKD",
+      "quote_unit": "PREMIUM_UNIT",
+      "tick_minor": 2,
+      "qty_unit": "CONTRACT",
+      "qty_step": 1,
+      "lot_size": 1,
+      "terms": {
+        "underlying": "HK-S",
+        "right": "PUT",
+        "strike_minor": 1800,
+        "strike_unit": "SHARE",
+        "series": "ADJUSTED",
+        "effective_date": "2026-03-09",
+        "last_trade_at": "2026-03-20T07:30:00.000Z",
+        "expires_at": "2026-03-20T08:00:00.000Z",
+        "multiplier": 40,
+        "deliverable": {
+          "contract_id": "HK-S",
+          "qty": 60,
+          "unit": "SHARE"
+        }
+      }
+    },
+    "as_of": "2026-03-09T05:05:00.000Z",
+    "side": "SELL",
+    "price_minor": 120,
+    "qty": 3,
+    "lots": 3,
+    "stages": {
+      "Quote": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4",
+      "Signal": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4",
+      "OrderIntent": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4",
+      "RiskDecision": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4",
+      "ExecutionReport": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4",
+      "Audit": "817864fd2736e4c097732a72c0418a00e61f6230d2bf06f586b07cf0fc032cb4"
+    }
+  }
+}
