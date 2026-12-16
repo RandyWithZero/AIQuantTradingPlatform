@@ -11,6 +11,7 @@ import pytest
 from backend.data import market_quotes
 from backend.options import market
 from backend.risk.markets.checks import Request
+from backend.risk.model import Exposure, Limits, Mandate, Portfolio, Session
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,11 +36,12 @@ def patch(obj, path, value):
 def observe():
     """Trace backend calls so a new execution or persistence path fails the test."""
     previews, unexpected = [], []
+    constructors = {cls.__init__.__code__ for cls in (Exposure, Limits, Mandate, Portfolio, Session)}
     allowed = {"backend.data.market_quotes", "backend.options.market", "backend.options.chain",
                "backend.risk.markets.checks", "backend.risk.markets.gate"}
 
     def trace(frame, event, arg):
-        if event != "call":
+        if event != "call" or frame.f_code in constructors:
             return
         module = frame.f_globals.get("__name__", "")
         if frame.f_code is market.preview_market.__code__:
@@ -123,6 +125,8 @@ def test_no_cross_route_claim(option, scenario, observe):
     assert stock.gate.enter(stock.route, stock.request).primary == "SIM_RESERVED"
     before = stock.gate.reservations
     stock.change(history=option.ctx.history)
+    assert stock.gate.before_call(option.route, option.request).primary == "QUOTE_FUTURE"
+    stock.change(now=option.ctx.now)
     assert stock.gate.before_call(option.route, option.request).primary == "OPTIONS_DISABLED"
     assert stock.gate.before_call(stock.route, option.request).primary == "INTENT_CONFLICT"
     assert stock.gate.reservations == before

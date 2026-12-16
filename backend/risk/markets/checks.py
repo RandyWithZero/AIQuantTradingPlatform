@@ -66,7 +66,8 @@ def _natural(value, minimum=0):
 def instant(value):
     try:
         result = datetime.fromisoformat(value)
-        if type(value) is str and value.endswith("Z") and result.isoformat(timespec="milliseconds").replace("+00:00", "Z") == value:
+        if (type(value) is str and value.endswith("Z")
+                and result.isoformat(timespec="milliseconds").replace("+00:00", "Z") == value):
             return result
     except (ValueError, TypeError):
         pass
@@ -110,17 +111,22 @@ def market(route: str, req: Request, ctx: Evidence):
     # The only non-static snapshot fields besides as_of are query side/price/qty/lots.
     require(data == source and query.as_of == quote.as_of, "QUOTE_MISMATCH")
     require(data["adjustment_version"] == "raw-v1", "ADJUSTMENT_UNKNOWN")
-    if route not in ("US-S", "HK-S"):
+    if route in ("US-S", "HK-S"):
+        require(query.contract_status == quote.contract_status == "CONTRACT_VALID", "ROUTE_MISMATCH")
+    else:
         preview_market(json.dumps(sample), route=route, context=ctx.session.boundary)
-        raise ValueError("OPTIONS_DISABLED")
-    require(query.contract_status == quote.contract_status == "CONTRACT_VALID", "ROUTE_MISMATCH")
     return sample, quote
 
 
-def authorize(ctx: Evidence, req: Request, sample: dict):
+def check_health(ctx: Evidence):
     require(ctx.kill_switch is False, "KILL_SWITCH")
     require(ctx.frozen is False, "ACCOUNT_FROZEN")
     require(ctx.connected is True and ctx.healthy is True and ctx.reconciled is True, "HEALTH_UNKNOWN")
+    require(ctx.revoked is False, "AUTH_EXPIRED")
+    require(ctx.strategy_enabled is True, "POLICY_MISMATCH")
+
+
+def authorize(ctx: Evidence, req: Request, sample: dict):
     m = ctx.mandate
     rule = sample["binding"]
     require(type(m) is Mandate and m.scope == SCOPE and identifier(m.strategy_run_id)
@@ -132,11 +138,11 @@ def authorize(ctx: Evidence, req: Request, sample: dict):
             and _natural(m.tick_cents, 1) and m.tick_cents == rule["tick_minor"]
             and _natural(m.fee_cents) and m.fee_cents == 0, "AUTH_SCOPE_MISMATCH")
     now = instant(ctx.now)
-    require(ctx.revoked is False and instant(m.valid_from) <= now < min(
+    require(instant(m.valid_from) <= now < min(
         instant(m.expires_at), instant(req.expires_at)), "AUTH_EXPIRED")
-    require(ctx.strategy_enabled is True and _natural(ctx.risk_version, 1)
-            and _natural(m.risk_version, 1) and m.risk_version == ctx.risk_version
-            and ctx.policy_hash == m.policy_hash and re.fullmatch("[0-9a-f]{64}", m.policy_hash), "POLICY_MISMATCH")
+    require(_natural(m.risk_version, 1) and m.risk_version == ctx.risk_version
+            and ctx.policy_hash == m.policy_hash and re.fullmatch("[0-9a-f]{64}", m.policy_hash),
+            "POLICY_MISMATCH")
 
 
 def check_limits(ctx: Evidence, sample: dict, quote: MarketQuote, local: tuple[Exposure, ...],

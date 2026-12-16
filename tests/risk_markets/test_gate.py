@@ -104,8 +104,7 @@ def test_limits(stock, limit):
 def test_outstanding(stock, boundary):
     m = stock.ctx.mandate
     row = Exposure(m.scope, "other", "hold", m.instrument, m.currency, "OPEN", 100, 1000, 100000)
-    stock.position(outstanding=(row, row), reserved_cents=100000, shares=200)
-    stock.position(outstanding=(row, replace(row, reservation_id="alias")))
+    stock.position(outstanding=(row, replace(row, reservation_id="alias")), reserved_cents=100000)
     exercise(stock, boundary, stock.request, "EXPOSURE_UNKNOWN")
     stock.position(outstanding=(replace(row, state="UNKNOWN"),))
     exercise(stock, boundary, stock.request, "EXPOSURE_UNKNOWN")
@@ -122,8 +121,11 @@ def test_quote_window(stock, boundary, age):
     stock.change(now=now)
     stock.position(as_of=now)
     code = "SIM_RECHECKED" if stock.gate.reservations else "SIM_RESERVED"
-    exercise(stock, boundary, stock.request,
-             "QUOTE_FUTURE" if age < 0 else "QUOTE_STALE" if age >= 5000 else code)
+    if age < 0:
+        code = "CLOCK_UNTRUSTED" if stock.gate.reservations else "QUOTE_FUTURE"
+    elif age >= 5000:
+        code = "QUOTE_STALE"
+    exercise(stock, boundary, stock.request, code)
 
 
 def test_clock_and_mandate_equality(stock, boundary):
@@ -189,12 +191,22 @@ def test_quote_binding(stock, boundary):
     exercise(stock, boundary, stock.request, "QUOTE_MISMATCH")
 
 
-def test_epoch_change(stock):
+@pytest.mark.parametrize("field,value,reason", [
+    ("revoked", True, "AUTH_EXPIRED"), ("connected", False, "HEALTH_UNKNOWN"),
+    ("kill_switch", True, "KILL_SWITCH"), ("frozen", True, "ACCOUNT_FROZEN"),
+])
+def test_epoch_change(stock, field, value, reason):
     exercise(stock, stock.gate.enter, stock.request, "SIM_RESERVED")
-    stock.change(revoked=True, risk_version=2)
-    exercise(stock, stock.gate.before_call, stock.request, "AUTH_EXPIRED")
-    stock.change(revoked=False)
+    stock.change(**{field: value})
+    exercise(stock, stock.gate.before_call, stock.request, reason)
+    stock.change(**{field: not value})
+    exercise(stock, stock.gate.before_call, stock.request, "POLICY_MISMATCH")
+    stock.change(risk_version=2)
     stock.mandate(risk_version=2)
+    exercise(stock, stock.gate.before_call, stock.request, "POLICY_MISMATCH")
+    exercise(stock, stock.gate.enter, replace(stock.request, key="K2", intent_id="I2"), "SIM_RESERVED")
+    stock.change(risk_version=1)
+    stock.mandate(risk_version=1)
     exercise(stock, stock.gate.before_call, stock.request, "POLICY_MISMATCH")
 
 

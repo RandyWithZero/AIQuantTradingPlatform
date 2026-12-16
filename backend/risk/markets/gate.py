@@ -1,7 +1,7 @@
 """Single-process synthetic decisions. No executable token, queue or gateway."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from threading import Lock
@@ -9,7 +9,9 @@ from threading import Lock
 from backend.data.outbox import SCOPE, digest
 from backend.risk.model import Exposure, Mandate
 
-from .checks import Evidence, Request, access, authorize, check_limits, identifier, instant, market, require
+from .checks import (
+    Evidence, Request, access, authorize, check_health, check_limits, identifier, instant, market, require,
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,8 @@ class MarketGate:
         self._by_key: dict[str, _Entry] = {}
         self._by_id: dict[str, _Entry] = {}
         self._checked: set[str] = set()
+        self._min_version = 1
+        self._last_time: dict[str, str] = {}
         self._audit: list[Audit] = []
 
     @property
@@ -93,16 +97,19 @@ class MarketGate:
                 at = ctx.now
                 if route in ("US-S", "HK-S"):
                     original = self._by_key.get(req.key) or self._by_id.get(req.intent_id)
+                    self._fence(route, ctx)
                     if original:
                         require(original.request_hash == fingerprint and original.request == req,
                                 "INTENT_CONFLICT")
                 sample, quote = market(route, req, ctx)
                 quote_hash = sha256(quote.raw).hexdigest()
+                require(route in ("US-S", "HK-S"), "OPTIONS_DISABLED")
                 authorize(ctx, req, sample)
                 code, delta = self._stock(stage, req, fingerprint, original, ctx, sample, quote)
             except ValueError as error:
                 reason = str(error)
-                code = reason if reason.isascii() and reason.isupper() and reason.isidentifier() else "RISK_UNKNOWN"
+                code = (reason if reason.isascii() and reason.isupper() and reason.isidentifier()
+                        else "RISK_UNKNOWN")
             except (TypeError, AttributeError, KeyError, RecursionError, OverflowError):
                 code = "RISK_UNKNOWN"
             row = Audit(stage, route if identifier(route) else "", code, fingerprint,
@@ -110,19 +117,31 @@ class MarketGate:
             self._audit.append(row)
             return row
 
+    def _fence(self, route, ctx):
+        # A trusted risk version is account-wide. Restoring a flag cannot revive an old decision.
+        version = ctx.risk_version
+        require(type(version) is int and self._min_version <= version < 10**20, "POLICY_MISMATCH")
+        self._min_version = version
+        try:
+            check_health(ctx)
+        except ValueError:
+            self._min_version = version + 1
+            raise
+        require(type(ctx.clock_skew_ms) is int and ctx.clock_skew_ms == 0, "CLOCK_UNTRUSTED")
+        require(ctx.now >= self._last_time.get(route, ctx.now), "CLOCK_UNTRUSTED")
+        self._last_time[route] = ctx.now
+
     def _stock(self, stage, req, fingerprint, original, ctx, sample, quote):
         if stage == "CALL":
             require(original is not None, "DECISION_MISSING")
             require(req.intent_id not in self._checked, "ALREADY_CHECKED")
         now = instant(ctx.now)
         if original:
-            require(now >= instant(original.at), "CLOCK_UNTRUSTED")
-            require(asdict(original.mandate) == asdict(ctx.mandate), "POLICY_MISMATCH")
+            require(original.mandate == ctx.mandate, "POLICY_MISMATCH")
         qty, price = sample["qty"], sample["price_minor"]
         hold = Exposure(SCOPE, req.intent_id, req.key, ctx.mandate.instrument, quote.currency,
                         "READY", qty, price, qty * price)
         entries = [e for e in self._by_key.values() if e.hold.currency == quote.currency]
-        require(all(instant(e.at) <= now for e in entries), "CLOCK_UNTRUSTED")
         recent = sum(e is not original and now - instant(e.at) < timedelta(minutes=1) for e in entries)
         check_limits(ctx, sample, quote, tuple(e.hold for e in entries), recent, hold,
                      recheck=original is not None)
