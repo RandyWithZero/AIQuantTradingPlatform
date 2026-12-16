@@ -1,0 +1,33 @@
+# CORE-01 模拟账本
+
+每个实例处理一个独立实验的 SIMULATOR/A、LOCAL_SIM 和一笔已接受且已映射的订单。使用仓库根目录的 `contracts/v1/events.schema.json` 和 ADR 0001。入口见 `tests/core/conftest.py` 和 `tests/core/test_api.py`。只有进程内构造函数，无默认账户、授权、网络服务或发单入口。
+
+## 接入
+
+1. 可信本地适配器分别提供原始 OrderIntent、RiskDecision 的 UTF-8 JSON 字节、已核验的 Acceptance 和分币种期初现金。Acceptance 代表上游已确认的签发、消费、接受和映射事实。测试显式构造合成凭据，产品接入须从受信记录读取，禁止从回调或请求生成。两个开关都须显式为 false。
+2. 用 `Ledger.consume(raw, source=..., callback_id=...)` 传入完整 ExecutionReport。来源与原始回调 ID 由适配器提供。未绑定输入只在独立隔离日志保留摘要和原因，不向账户暴露原文。不支持的消息需由上游隔离保留脱敏原件。
+3. `create_app(ledger, resolve=..., record_access=...)` 注入可信会话解析器和独立访问审计。解析器对未知或失效的合成 Bearer 返回 None。禁止将请求头中的角色或账户映射为授予的权限。两个只读路由均要求同域，拒绝查询参数和重复身份，越权统一 403，历史不一致返回 503。
+
+|GET 路径|角色与权限|结果|
+|---|---|---|
+|`/v1/SIMULATOR/accounts/A`|VIEWER 或 AUDITOR 且有 account:read|分币现金、USD 可用和预留、SYNTH 持仓、批数及冻结原因|
+|`/v1/SIMULATOR/accounts/A/audit`|AUDITOR 且有 audit:read|投递裁定、成交分录和首个对账差异，按提交顺序|
+
+## 记账和恢复
+
+- 仅 SYNTH、BUY、整股 SHARE、USD。输入为两位小数字符串，内部为整数分。每笔借记证券成本、贷记现金各为增量股数乘实际价，预留按余量乘限价重算。其他三字母币种只保留原币两位小数余额。无可信汇率时点和估值，`fx_as_of`、`total_value` 均为空。
+- 同域依次核 event_id、来源与 report_id、来源与 execution_id。回报序号只用于状态排序。重复成交保留新别名和审计，异价、别名冲突、超量或超价阻断新成交。只允许零费用。更正按域、来源和 correction_id 去重并关联原成交，进入待核，禁止自动冲正。状态回报不扣款，终态通知不能释放剩余预留。
+- 同一把锁内先固定收件，再提交包含审计和借贷分录的回执。每次重读按原序验证回执并重建持仓。断线后同一实例调用 `recover()` 处理队首未提交项。保留已提交回执后原键重投可去重。内存和单次重读开销随投递数线性增长，适用于小型合成样例。
+- `reconcile` 比对同源同域完整现金字典、股数及 USD 预留。差异保留原账并停写。只比较本地快照，无权补账、解除争议或释放预留。禁止用新实例绕过冻结。跨进程恢复、持久化事务、Outbox、H7 来源证明和多订单接入待上游契约。
+
+## 隔离验证
+
+在批准的断网容器内，从仓库根目录使用 Python 3.12 和预先准备的 wheel 目录执行。应用和测试不需要外部连接。
+
+```sh
+python -m pip install --no-index --find-links=/wheels -r tests/core/requirements.txt
+python -m pytest tests/core -q
+python -m pytest -q
+```
+
+QA-01 样例仅比较账本投递、批次和金额。没有模拟提交计数、真实进程重启或全生命周期网络观测。回退时停止写入并保留收件和审计证据，经独立 PR 回退代码，禁止用缺失历史的实例继续写账。
