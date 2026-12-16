@@ -10,12 +10,20 @@ import psycopg
 import pytest
 
 from backend.core.markets.journal import Access, receive, recover
+from backend.core.markets.samples import example
 
 
 EXAMPLES = json.loads(Path("contracts/market-v2/examples.json").read_bytes())
-ACCESS = Access(("SIMULATOR", "A"), True, False, False)
 DSN = "host=/run/data01 port=5432 dbname=data01_test user=data01_test connect_timeout=3"
 DDL = """
+CREATE TABLE offline_rejection (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    environment text NOT NULL CHECK (environment='SIMULATOR'),
+    account_id text NOT NULL CHECK (account_id='A'),
+    callback text NOT NULL, route text NOT NULL,
+    source text NOT NULL CHECK (source='OFFLINE_SAMPLE'),
+    raw bytea NOT NULL, reason text NOT NULL CHECK (reason='OFFLINE_REJECTED')
+);
 CREATE TABLE core_account (
     environment text PRIMARY KEY CHECK (environment='SIMULATOR'),
     account_id text NOT NULL CHECK (account_id='A'),
@@ -44,6 +52,24 @@ def wire(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _offline_plan():
+    """Pin the synthetic transport's entire sample set before accepting deliveries."""
+    raw = Path(__file__).with_name("trials.json").read_bytes()
+    if sha256(raw).hexdigest() != "9648151b2ab51623cd909de73a4852d21d642bc0db878fc7558744834140d09a":
+        raise RuntimeError("OFFLINE_PLAN_CHANGED")
+    fields = ("event_id", "kind", "at", "contracts", "reverses")
+    for route, case in json.loads(raw).items():
+        trace_id = example(route)["trace_id"]
+        for row in case["history"]:
+            event = dict(contract_id=route, trace_id=trace_id,
+                         source="OFFLINE_SAMPLE", currency=case["currency"],
+                         calendar_version=case["calendar"], **dict(zip(fields, row)))
+            yield sha256(wire(event)).hexdigest()
+
+
+ACCESS = Access(("SIMULATOR", "A"), True, False, False, offline_digests=frozenset(_offline_plan()))
+
+
 class Account:
     def __init__(self, db, schema):
         self.db = db
@@ -56,7 +82,7 @@ class Account:
 
     def send(self, delivery, **changes):
         with self.db.transaction():
-            return receive(self.db, ACCESS, **(delivery | changes))
+            return receive(self.db, self.access, **(delivery | changes))
 
     def snapshot(self, delivery):
         # Separate trusted test adapter. No authority derived from the document.
@@ -141,3 +167,8 @@ class Scenario:
 @pytest.fixture
 def hong_kong():
     return Scenario("HK-S")
+
+
+@pytest.fixture
+def stock_pair():
+    return {"US": Scenario("US-S"), "HK": Scenario("HK-S")}

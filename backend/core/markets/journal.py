@@ -7,7 +7,7 @@ from psycopg.types.json import Jsonb
 
 from backend.data.outbox import digest, require_scope, require_transaction
 
-from .samples import identifier
+from .samples import decode, identifier
 from .stocks import Book
 
 
@@ -18,14 +18,19 @@ class Access:
     live_enabled: bool
     allow_options: bool
     verified_snapshot: bool = False
+    # Canonical event digests from the adapter's independent static plan.
+    offline_digests: frozenset[str] = frozenset()
 
 
-def _lock(db, access):
+def _authorize(db, access):
     if (type(access) is not Access or access.permitted is not True
             or access.live_enabled is not False or access.allow_options is not False):
         raise ValueError("FORBIDDEN")
     require_scope(access.scope)
     require_transaction(db)
+
+
+def _lock(db):
     row = db.execute("""SELECT received, applied, chain, seal, hold FROM core_account
                         WHERE environment='SIMULATOR' AND account_id='A' FOR UPDATE""").fetchone()
     if row is None:
@@ -38,14 +43,32 @@ def _link(previous, number, callback, route, source, proof, raw):
                    None if proof is None else sha256(proof).hexdigest(), sha256(raw).hexdigest()])
 
 
-def receive(db, access, *, callback, route, source, acceptance, raw):
-    """T3. Save bytes and observed acceptance, including missing proof, before processing."""
-    received, _, chain, _, _ = _lock(db, access)
+def _confirmed_offline(access, source, acceptance, raw):
+    # source is transport metadata supplied by the trusted caller, never a JSON field.
+    if source != "OFFLINE_SAMPLE" or acceptance is not None or not access.offline_digests:
+        return False
+    try:
+        return digest(decode(raw)) in access.offline_digests
+    except (ValueError, RecursionError):
+        return False
+
+
+def receive(db, access, *, callback, route, source, acceptance, raw) -> int | str:
+    """Return a stock inbox number or OFFLINE_REJECTED. Commit before acknowledging."""
+    _authorize(db, access)
     if source == "VERIFIED_SNAPSHOT" and access.verified_snapshot is not True:
         raise ValueError("FORBIDDEN")
     if (type(raw) is not bytes or (acceptance is not None and type(acceptance) is not bytes)
             or not all(identifier(k) for k in (callback, route, source))):
         raise ValueError("INVALID_DELIVERY")
+    if _confirmed_offline(access, source, acceptance, raw):
+        # Keep the rejection durable without acquiring or advancing any stock state.
+        db.execute("""INSERT INTO offline_rejection
+                      (environment, account_id, callback, route, source, raw, reason)
+                      VALUES (%s,%s,%s,%s,%s,%s,'OFFLINE_REJECTED')""",
+                   (*access.scope, callback, route, source, raw))
+        return "OFFLINE_REJECTED"
+    received, _, chain, _, _ = _lock(db)
     row = (received + 1, callback, route, source, acceptance, raw)
     link = _link(chain, *row)
     db.execute("INSERT INTO core_delivery VALUES (%s,%s,%s,%s,%s,%s)", row)
@@ -87,7 +110,8 @@ def _restore(db, received, applied, chain, seal):
 
 def recover(db, access):
     """T4. Verify the whole prefix, then settle at most one FIFO delivery. ACK after commit."""
-    received, applied, chain, seal, hold = _lock(db, access)
+    _authorize(db, access)
+    received, applied, chain, seal, hold = _lock(db)
     restored = _restore(db, received, applied, chain, seal)
     if restored is None or hold != restored[0].frozen:
         db.execute("UPDATE core_account SET hold='HISTORY_INVALID'")
