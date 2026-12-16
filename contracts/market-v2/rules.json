@@ -1,0 +1,87 @@
+{
+  "version": "2.0.0",
+  "calendars": {
+    "US-EQ": {
+      "version": "us-eq-2", "zone": "America/New_York", "dst": true,
+      "sessions": {"FULL": [["09:30","16:00"]], "HALF": [["09:30","13:00"]], "CLOSED": []},
+      "days": {"2026-01-05":"FULL", "2026-03-06":"FULL", "2026-03-09":"FULL", "2026-03-10":"HALF", "2026-03-11":"CLOSED", "2026-03-20":"FULL"}
+    },
+    "US-OPT": {
+      "version": "us-opt-2", "zone": "America/New_York", "dst": true,
+      "sessions": {"FULL": [["09:35","16:00"]], "HALF": [["09:35","12:55"]], "CLOSED": []},
+      "days": {"2026-03-06":"FULL", "2026-03-09":"FULL", "2026-03-10":"HALF", "2026-03-11":"CLOSED", "2026-03-20":"FULL"}
+    },
+    "HK-EQ": {
+      "version": "hk-eq-2", "zone": "Asia/Hong_Kong", "dst": false,
+      "sessions": {"FULL": [["09:30","12:00"],["13:00","16:00"]], "HALF": [["09:30","12:00"]], "CLOSED": []},
+      "days": {"2026-01-05":"FULL", "2026-03-06":"FULL", "2026-03-09":"FULL", "2026-03-10":"HALF", "2026-03-11":"CLOSED", "2026-03-20":"FULL"}
+    },
+    "HK-OPT": {
+      "version": "hk-opt-2", "zone": "Asia/Hong_Kong", "dst": false,
+      "sessions": {"FULL": [["09:35","11:55"],["13:05","16:00"]], "HALF": [["09:35","11:55"]], "CLOSED": []},
+      "days": {"2026-03-06":"FULL", "2026-03-09":"FULL", "2026-03-10":"HALF", "2026-03-11":"CLOSED", "2026-03-20":"FULL"}
+    }
+  },
+  "contracts": {
+    "US-S": {
+      "market":"US", "venue":"SIM-US-EQ", "security_type":"STOCK", "instrument_id":"SYNTH",
+      "calendar_id":"US-EQ", "calendar_version":"us-eq-2",
+      "currency":"USD", "quote_unit":"SHARE", "tick_minor":1,
+      "qty_unit":"SHARE", "qty_step":1, "lot_size":1
+    },
+    "HK-S": {
+      "market":"HK", "venue":"SIM-HK-EQ", "security_type":"STOCK", "instrument_id":"HK_SYNTH",
+      "calendar_id":"HK-EQ", "calendar_version":"hk-eq-2",
+      "currency":"HKD", "quote_unit":"SHARE", "tick_minor":5,
+      "qty_unit":"SHARE", "qty_step":100, "lot_size":100
+    },
+    "US-C": {
+      "market":"US", "venue":"SIM-US-OPT", "security_type":"OPTION", "instrument_id":"SYNTH-C10",
+      "calendar_id":"US-OPT", "calendar_version":"us-opt-2",
+      "currency":"USD", "quote_unit":"PREMIUM_UNIT", "tick_minor":5,
+      "qty_unit":"CONTRACT", "qty_step":1, "lot_size":1,
+      "terms":{
+        "underlying":"US-S", "right":"CALL", "strike_minor":1000, "strike_unit":"SHARE",
+        "series":"STANDARD", "effective_date":"2026-03-06",
+        "last_trade_at":"2026-03-20T19:45:00.000Z", "expires_at":"2026-03-20T20:00:00.000Z",
+        "multiplier":100, "deliverable":{"contract_id":"US-S", "qty":100, "unit":"SHARE"}
+      }
+    },
+    "US-P": {
+      "market":"US", "venue":"SIM-US-OPT", "security_type":"OPTION", "instrument_id":"SYNTH-P12A",
+      "calendar_id":"US-OPT", "calendar_version":"us-opt-2",
+      "currency":"USD", "quote_unit":"PREMIUM_UNIT", "tick_minor":5,
+      "qty_unit":"CONTRACT", "qty_step":1, "lot_size":1,
+      "terms":{
+        "underlying":"US-S", "right":"PUT", "strike_minor":1200, "strike_unit":"SHARE",
+        "series":"ADJUSTED", "effective_date":"2026-03-09",
+        "last_trade_at":"2026-03-20T19:45:00.000Z", "expires_at":"2026-03-20T20:00:00.000Z",
+        "multiplier":37, "deliverable":{"contract_id":"US-S", "qty":75, "unit":"SHARE"}
+      }
+    },
+    "HK-C": {
+      "market":"HK", "venue":"SIM-HK-OPT", "security_type":"OPTION", "instrument_id":"HK_SYNTH-C20",
+      "calendar_id":"HK-OPT", "calendar_version":"hk-opt-2",
+      "currency":"HKD", "quote_unit":"PREMIUM_UNIT", "tick_minor":2,
+      "qty_unit":"CONTRACT", "qty_step":1, "lot_size":1,
+      "terms":{
+        "underlying":"HK-S", "right":"CALL", "strike_minor":2000, "strike_unit":"SHARE",
+        "series":"STANDARD", "effective_date":"2026-03-06",
+        "last_trade_at":"2026-03-20T07:30:00.000Z", "expires_at":"2026-03-20T08:00:00.000Z",
+        "multiplier":50, "deliverable":{"contract_id":"HK-S", "qty":50, "unit":"SHARE"}
+      }
+    },
+    "HK-P": {
+      "market":"HK", "venue":"SIM-HK-OPT", "security_type":"OPTION", "instrument_id":"HK_SYNTH-P18A",
+      "calendar_id":"HK-OPT", "calendar_version":"hk-opt-2",
+      "currency":"HKD", "quote_unit":"PREMIUM_UNIT", "tick_minor":2,
+      "qty_unit":"CONTRACT", "qty_step":1, "lot_size":1,
+      "terms":{
+        "underlying":"HK-S", "right":"PUT", "strike_minor":1800, "strike_unit":"SHARE",
+        "series":"ADJUSTED", "effective_date":"2026-03-09",
+        "last_trade_at":"2026-03-20T07:30:00.000Z", "expires_at":"2026-03-20T08:00:00.000Z",
+        "multiplier":40, "deliverable":{"contract_id":"HK-S", "qty":60, "unit":"SHARE"}
+      }
+    }
+  }
+}
