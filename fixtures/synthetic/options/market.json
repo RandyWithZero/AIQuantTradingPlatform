@@ -1,0 +1,18 @@
+{
+  "context": {
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "permitted": true,
+    "trusted_source": true,
+    "scope_matches": true,
+    "schema_version": "2.0.0",
+    "live_enabled": false,
+    "allow_options": false
+  },
+  "cases": [
+    {"id":"US-C-open","route":"US-C","side":"BUY","right":"CALL","currency":"USD","premium_total_minor":10000,"deliverable_shares":100},
+    {"id":"US-P-open","route":"US-P","side":"SELL","right":"PUT","currency":"USD","premium_total_minor":13875,"deliverable_shares":225},
+    {"id":"HK-C-open","route":"HK-C","side":"BUY","right":"CALL","currency":"HKD","premium_total_minor":8000,"deliverable_shares":100},
+    {"id":"HK-P-open","route":"HK-P","side":"SELL","right":"PUT","currency":"HKD","premium_total_minor":14400,"deliverable_shares":180}
+  ]
+}

@@ -57,3 +57,50 @@ v1 未定义调整生效日、行权方式、到期时刻或结算规则。UTC �
 空模板列表与重复到期日分别返回 `MISSING_TEMPLATE`、`DUPLICATE_EXPIRY`。
 无行情、延迟、未来或过期行情分别返回 `QUOTE_MISSING`、`QUOTE_DELAYED`、
 `QUOTE_FUTURE`、`QUOTE_STALE`。不补乘数、交割物或行情。
+
+## 美港期权离线快照 v2
+
+[ADR 0003](../../docs/adr/0003-market-snapshots.md) 的独立入口只接收单份合成 JSON 文本。
+从受信测试计划选取期权路由和上下文，保留原始输入，避免先解码再编码丢失重复键。
+以下示例用仓库已核对的样例集演示四份输入。v1 入口仍拒绝 PUT，两个版本不互转。
+
+```python
+import json
+from pathlib import Path
+from backend.options.chain import Context
+from backend.options.market import preview_market
+
+plan = json.loads(Path("fixtures/synthetic/options/market.json").read_bytes())
+samples = json.loads(Path("contracts/market-v2/examples.json").read_bytes())
+context = Context(**plan["context"])
+for case in plan["cases"]:
+    route = case["route"]
+    row = preview_market(json.dumps(samples[route]), route=route, context=context)
+    print(case["id"], row.status, row.currency, row.premium_total_minor, row.deliverable_shares)
+```
+
+|样例 ID 与方向|系列、标的及每股行权价|张数 × 每报价单位权利金（分）× 乘数|权利金绝对额|张数 × 每张交割股数|
+|---|---|---|---|---|
+|US-C-open · BUY CALL|标准 US-S，10 USD|1 × 100 × 100|100.00 USD|1 × 100 = 100|
+|US-P-open · SELL PUT|调整 US-S，12 USD|3 × 125 × 37|138.75 USD|3 × 75 = 225|
+|HK-C-open · BUY CALL|标准 HK-S，20 HKD|2 × 80 × 50|80.00 HKD|2 × 50 = 100|
+|HK-P-open · SELL PUT|调整 HK-S，18 HKD|3 × 120 × 40|144.00 HKD|3 × 60 = 180|
+
+仅限 2.0.0 的[固定规则](../../contracts/market-v2/rules.json)。标准和调整系列分别于
+2026-03-06、03-09 当地零时生效。按独立期权日历校验普通日、半日、午休与休市。
+美国 US-OPT / us-opt-2 用 America/New_York，权利金每档 5 美分。
+香港 HK-OPT / hk-opt-2 用 Asia/Hong_Kong，每档 2 港分。
+2026-03-20 当地交易截止分别为 15:45 和 15:30，均在当地 16:00 到期。
+截止起拒绝为 `TRADING_ENDED`，到期起为 `EXPIRED`，未知日为 `CALENDAR_UNKNOWN`。
+
+完整快照的提交判定恒为 `OPTIONS_DISABLED`，无提交方法。缺件抛出 `Rejected`，
+双缺时 `reasons` 依次为 `OPTION_MULTIPLIER_INVALID` 和 `OPTION_DELIVERABLE_INVALID`。
+缺报价字段为 `SCHEMA_INVALID`，错绑币种为 `BINDING_MISMATCH`。
+六处引用只绑定静态条款。时点、方向、价格与数量逐次校验，不能凭引用证明行情新鲜或获得授权。
+规则未定义行权方式和结算规则，预览不产生行权、指派、交割、资金或持仓变化。
+
+在含完整仓库导出的隔离容器内执行
+`python -m pytest tests/options/test_market.py -q -s -p no:cacheprovider`。
+`REPLAY` 后依次为向量 ID、预期首码、实测首码、入口次数和调用其他后端模块的次数。
+每个向量首读后重放两次，观测限当前线程的同步 Python 调用，跨模块交易状态须另行联测。
+回退时停用 v2 读取，保留原始快照、规则及拒绝记录，经独立复核另提回退 PR。
