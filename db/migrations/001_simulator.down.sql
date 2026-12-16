@@ -9,6 +9,7 @@ BEGIN
 END;
 $$;
 DROP VIEW data01.outbox;
+DROP VIEW data01.inbox;
 DROP TABLE data01.delivery;
 DROP TABLE data01.event_key;
 DROP TABLE data01.intake;

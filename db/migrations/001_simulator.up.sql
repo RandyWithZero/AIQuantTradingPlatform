@@ -87,6 +87,15 @@ CREATE TABLE data01.delivery (
         REFERENCES data01.intake (environment, account_id, intent_id, authorization_id)
 );
 
+-- Each receipt is also the durable inbox reference. Recovery can read the
+-- original handoff even after the notification has disappeared from pending.
+-- This historical view never implies that an order is still READY.
+CREATE VIEW data01.inbox AS
+    SELECT d.environment, d.account_id, d.intent_id, d.authorization_id,
+           i.intent, i.decision, i.issuance, i.issuance_hash
+    FROM data01.delivery d JOIN data01.intake i
+        USING (environment, account_id, intent_id, authorization_id);
+
 CREATE TABLE data01.quote (
     environment text NOT NULL CHECK (environment = 'SIMULATOR'),
     account_id text NOT NULL CHECK (account_id = 'A'),

@@ -113,8 +113,19 @@ def _existing(conn, scope, order):
     return rows[0][1]
 
 
+def replay(conn, scope, intent):
+    """Read the winner under a reacquired account lock after rolling back all of T1."""
+    require_scope(scope)
+    require_transaction(conn)
+    original = _existing(conn, scope, canonical_intent(intent))
+    if original is None:
+        # A collision on an event, grant or reservation alone is not a replay.
+        raise ValueError("REFERENCE_MISMATCH")
+    return original
+
+
 def record(conn, scope, intent, decision, issuance, now):
-    """Return (created, original decision). Only the winner may reserve and audit T1."""
+    """Return (created, original decision). Let UniqueViolation abort the outer T1."""
     require_scope(scope)
     require_transaction(conn)
     order = canonical_intent(intent)
@@ -123,23 +134,18 @@ def record(conn, scope, intent, decision, issuance, now):
         return False, original
     validate_binding(intent, decision, issuance, now)
     grant = (Jsonb(issuance), digest(issuance)) if issuance is not None else (None, None)
+    # A racing loser must also roll back any earlier writes in the account transaction.
     inserted = conn.execute("""
         INSERT INTO data01.intake
             (environment, account_id, intent, decision, issuance, issuance_hash)
         VALUES (%s, %s, %s, %s, %s, %s)
-        ON CONFLICT DO NOTHING RETURNING decision
+        RETURNING decision
     """, (*scope, Jsonb(intent), Jsonb(decision), *grant)).fetchone()
-    if inserted:
-        return True, inserted[0]
-    # READ COMMITTED needs a fresh statement snapshot after losing an insert race.
-    original = _existing(conn, scope, order)
-    if original is None:
-        raise ValueError("REFERENCE_MISMATCH")
-    return False, original
+    return True, inserted[0]
 
 
 def pending(conn, scope):
-    """Unacknowledged notification IDs. No high-water cursor can skip a late commit."""
+    """Scan on a fresh snapshot after H2, never on the submitting transaction."""
     require_scope(scope)
     return [row[0] for row in conn.execute("""
         SELECT o.intent_id FROM data01.outbox o

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -14,8 +15,10 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 
-from backend.data.outbox import SCOPE, digest, pending, receive, record
+from backend.data import outbox
+from backend.data.outbox import SCOPE, digest, pending, receive, record, replay
 from backend.data.quotes import lookup, store
+from caller_fixture import DDL, deliver, delivery_counts, lock_cash
 
 pytestmark = pytest.mark.skipif(os.getenv("DATA01_OPS_TEST") != "1",
                                 reason="NOT RUN: requires isolated Ops PostgreSQL fixture")
@@ -37,6 +40,7 @@ def migrated():
         db.execute(DOWN)
         assert db.execute("SELECT to_regnamespace('data01')").fetchone() == (None,)
         db.execute(UP)
+        db.execute(DDL)
 
 
 @pytest.fixture
@@ -120,30 +124,56 @@ os._exit(42)
     with connect() as restarted:
         assert iid in pending(restarted, SCOPE)
         with restarted.transaction():
-            assert receive(restarted, SCOPE, iid) == binding[:3]
+            assert deliver(restarted, iid)
+    assert delivery_counts(db, iid) == (1, 1, 1)
     for _ in range(2):
         with db.transaction():
-            assert receive(db, SCOPE, iid) is None
+            assert not deliver(db, iid)
             assert not record(db, SCOPE, *binding)[0]
         assert iid not in pending(db, SCOPE)
     with connect() as other, pytest.raises(psycopg.errors.RaiseException):
         other.execute(DOWN)
 
 
-def test_concurrent_delivery(db, binding):
+def test_concurrent_delivery(db, binding, monkeypatch):
     iid = identify(binding, "race")
     start = Barrier(2, timeout=8)
 
-    def worker(action):
+    # Force two prechecks to miss. Deliberately omit the caller lock here to
+    # exercise the last line of defence even if a writer violates the lock order.
+    validate = outbox.validate_binding
+
+    def both_missed(*args):
+        validate(*args)
+        start.wait()
+
+    monkeypatch.setattr(outbox, "validate_binding", both_missed)
+
+    def worker(number):
+        with connect() as con:
+            try:
+                with con.transaction():
+                    con.execute("INSERT INTO probe.before_insert VALUES (%s)", (number,))
+                    assert record(con, SCOPE, *binding) == (True, binding[1])
+                return number
+            except psycopg.errors.UniqueViolation:
+                with con.transaction():
+                    lock_cash(con)
+                    assert replay(con, SCOPE, binding[0]) == binding[1]
+                return None
+
+    def consume(_):
         with connect() as con, con.transaction():
             start.wait()
-            if action == "record":
-                return record(con, SCOPE, *binding)[0]
-            return receive(con, SCOPE, iid) is not None
+            return deliver(con, iid)
 
     with ThreadPoolExecutor(2) as pool:
-        for action in ("record", "receive"):
-            assert sorted(pool.map(worker, [action] * 2)) == [False, True]
+        results = list(pool.map(worker, (1, 2)))
+        assert results.count(None) == 1
+        winner = next(n for n in results if n is not None)
+        assert db.execute("SELECT writer FROM probe.before_insert").fetchall() == [(winner,)]
+        assert sorted(pool.map(consume, range(2))) == [False, True]
+    assert delivery_counts(db, iid) == (1, 1, 1)
     assert iid not in pending(db, SCOPE)
 
 
@@ -192,3 +222,122 @@ def test_caller_rollback_has_no_partial_effect(db, binding):
     assert iid not in pending(db, SCOPE)
     with db.transaction(force_rollback=True):
         assert record(db, SCOPE, *binding)[0]
+
+
+def test_account_lock_reservation_audit_and_replay(db, binding):
+    first, second = binding, deepcopy(binding)
+    ids = [identify(first, "cash-1"), identify(second, "cash-2")]
+    start = Barrier(2, timeout=8)
+
+    def reserve(index, *, race=False, audit_ok=True):
+        iid = ids[index]
+        message = (first, second)[index]
+        with connect() as con, con.transaction():
+            if race:
+                start.wait()
+            available = lock_cash(con)
+            created, decision = record(con, SCOPE, *message)
+            if not created:
+                return "replayed"
+            assert decision["payload"]["reserved_amount"] == "100.00"
+            if available < 10000:
+                raise ValueError("insufficient synthetic cash")
+            con.execute("UPDATE probe.cash SET available=available-10000 "
+                        "WHERE environment=%s AND account_id=%s", SCOPE)
+            con.execute("INSERT INTO probe.reservation VALUES (%s, 10000)", (iid,))
+            con.execute("INSERT INTO probe.audit VALUES (%s, %s)", (iid, audit_ok))
+            return "created"
+
+    def evidence():
+        return db.execute("""
+            SELECT (SELECT available FROM probe.cash),
+                   (SELECT count(*) FROM probe.reservation),
+                   (SELECT count(*) FROM probe.audit),
+                   (SELECT count(*) FROM data01.intake WHERE intent_id=ANY(%s)),
+                   (SELECT count(*) FROM data01.event_key WHERE intent_id=ANY(%s)),
+                   (SELECT count(*) FROM data01.outbox WHERE intent_id=ANY(%s))
+        """, (ids, ids, ids)).fetchone()
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        reserve(0, audit_ok=False)
+    assert evidence() == (10000, 0, 0, 0, 0, 0)
+
+    def contender(index):
+        try:
+            return reserve(index, race=True)
+        except ValueError as exc:
+            assert str(exc) == "insufficient synthetic cash"
+            return "rolled_back"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(contender, range(2)))
+    assert sorted(results) == ["created", "rolled_back"]
+    winner = results.index("created")
+    assert set(pending(db, SCOPE)).intersection(ids) == {ids[winner]}
+    assert evidence() == (0, 1, 1, 1, 2, 1)
+    for _ in range(2):
+        assert reserve(winner) == "replayed"
+        assert evidence() == (0, 1, 1, 1, 2, 1)
+
+
+def test_late_commit_below_previous_scan(db, binding):
+    high = deepcopy(binding)
+    low_id = identify(binding, "low")
+    high_id = identify(high, "high")
+    if low_id > high_id:
+        binding, high = high, binding
+        low_id, high_id = high_id, low_id
+    with connect() as slow, slow.transaction():
+        assert record(slow, SCOPE, *binding)[0]
+        with db.transaction():
+            assert record(db, SCOPE, *high)[0]
+        assert set(pending(db, SCOPE)).intersection((low_id, high_id)) == {high_id}
+        with db.transaction():
+            assert deliver(db, high_id)
+    with connect() as restarted:
+        assert set(pending(restarted, SCOPE)).intersection((low_id, high_id)) == {low_id}
+
+
+def test_receive_rollback_crash_and_ack_loss(db, binding):
+    iid = identify(binding, "ack-loss")
+    with db.transaction():
+        assert record(db, SCOPE, *binding)[0]
+    with pytest.raises(psycopg.errors.NotNullViolation), db.transaction():
+        assert receive(db, SCOPE, iid) == binding[:3]
+        db.execute("INSERT INTO probe.todo VALUES (%s,%s,%s,NULL)", (*SCOPE, iid))
+    assert delivery_counts(db, iid) == (0, 0, 0)
+    assert iid in pending(db, SCOPE)
+
+    child = """
+import os, sys, psycopg
+sys.path.insert(0, 'tests/data')
+from caller_fixture import deliver
+with psycopg.connect(sys.argv[1]) as conn:
+    with conn.transaction():
+        assert deliver(conn, sys.argv[2])
+        if sys.argv[3] == "before":
+            os._exit(43)
+os._exit(44)
+"""
+    for phase, code in (("before", 43), ("after", 44)):
+        result = subprocess.run([sys.executable, "-c", child, DSN, str(iid), phase], timeout=15)
+        assert result.returncode == code
+        assert delivery_counts(db, iid) == ((1, 1, 1) if phase == "after" else (0, 0, 0))
+        assert (iid in pending(db, SCOPE)) == (phase == "before")
+
+    start = Barrier(2, timeout=8)
+
+    def redeliver(_):
+        with connect() as con, con.transaction():
+            start.wait()
+            return deliver(con, iid)
+
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(redeliver, range(2))) == [False, False]
+    with connect() as restarted:
+        assert delivery_counts(restarted, iid) == (1, 1, 1)
+        assert restarted.execute("""
+            SELECT intent, decision, issuance FROM probe.todo JOIN data01.inbox
+            USING (environment, account_id, intent_id, authorization_id)
+            WHERE environment=%s AND account_id=%s AND intent_id=%s
+        """, (*SCOPE, iid)).fetchone() == binding[:3]
