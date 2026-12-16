@@ -1,0 +1,40 @@
+{
+  "books": {
+    "US-S": {"bid_minor": 999, "ask_minor": 1000},
+    "US-C": {"bid_minor": 95, "ask_minor": 100},
+    "US-P": {"bid_minor": 125, "ask_minor": 130},
+    "HK-S": {"bid_minor": 1995, "ask_minor": 2000},
+    "HK-C": {"bid_minor": 78, "ask_minor": 80},
+    "HK-P": {"bid_minor": 120, "ask_minor": 122}
+  },
+  "sessions": [
+    {"id":"D2-US-S-winter","route":"US-S","as_of":"2026-03-06T14:30:00.000Z","at":"2026-03-06T14:30:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-US-S-dst","route":"US-S","as_of":"2026-03-09T13:30:00.000Z","at":"2026-03-09T13:30:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-US-S-pre-open","route":"US-S","as_of":"2026-03-09T13:29:59.999Z","at":"2026-03-09T13:30:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-US-S-close","route":"US-S","as_of":"2026-03-09T19:59:59.999Z","at":"2026-03-09T20:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-US-S-half","route":"US-S","as_of":"2026-03-10T16:59:59.999Z","at":"2026-03-10T17:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-US-S-at-option-cutoff","route":"US-S","as_of":"2026-03-20T19:45:00.000Z","at":"2026-03-20T19:45:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-HK-S-open","route":"HK-S","as_of":"2026-03-09T01:30:00.000Z","at":"2026-03-09T01:30:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-HK-S-lunch","route":"HK-S","as_of":"2026-03-09T03:59:59.999Z","at":"2026-03-09T04:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-S-am-to-pm","route":"HK-S","as_of":"2026-03-09T03:59:59.999Z","at":"2026-03-09T05:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-S-reopen","route":"HK-S","as_of":"2026-03-09T05:00:00.000Z","at":"2026-03-09T05:00:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-HK-S-half","route":"HK-S","as_of":"2026-03-10T03:59:59.999Z","at":"2026-03-10T04:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-S-at-option-cutoff","route":"HK-S","as_of":"2026-03-20T07:30:00.000Z","at":"2026-03-20T07:30:00.000Z","expect":"CONTRACT_VALID"},
+    {"id":"D2-US-C-winter","route":"US-C","as_of":"2026-03-06T14:35:00.000Z","at":"2026-03-06T14:35:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-US-C-stock-open","route":"US-C","as_of":"2026-03-09T13:30:00.000Z","at":"2026-03-09T13:30:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-US-C-dst","route":"US-C","as_of":"2026-03-09T13:35:00.000Z","at":"2026-03-09T13:35:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-US-C-half","route":"US-C","as_of":"2026-03-10T16:54:59.999Z","at":"2026-03-10T16:55:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-US-C-cutoff","route":"US-C","as_of":"2026-03-20T19:44:59.999Z","at":"2026-03-20T19:45:00.000Z","expect":"TRADING_ENDED"},
+    {"id":"D2-US-P-expiry","route":"US-P","as_of":"2026-03-20T20:00:00.000Z","at":"2026-03-20T20:00:00.000Z","expect":"EXPIRED"},
+    {"id":"D2-US-P-adjusted","route":"US-P","as_of":"2026-03-09T13:35:00.000Z","at":"2026-03-09T13:35:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-HK-C-open","route":"HK-C","as_of":"2026-03-09T01:35:00.000Z","at":"2026-03-09T01:35:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-HK-C-lunch","route":"HK-C","as_of":"2026-03-09T03:54:59.999Z","at":"2026-03-09T03:55:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-C-am-to-pm","route":"HK-C","as_of":"2026-03-09T03:54:59.999Z","at":"2026-03-09T05:05:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-C-stock-reopen","route":"HK-C","as_of":"2026-03-09T05:00:00.000Z","at":"2026-03-09T05:00:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-C-reopen","route":"HK-C","as_of":"2026-03-09T05:05:00.000Z","at":"2026-03-09T05:05:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-HK-C-half","route":"HK-C","as_of":"2026-03-10T03:54:59.999Z","at":"2026-03-10T03:55:00.000Z","expect":"SESSION_CLOSED"},
+    {"id":"D2-HK-P-adjusted","route":"HK-P","as_of":"2026-03-09T05:05:00.000Z","at":"2026-03-09T05:05:00.000Z","expect":"OPTIONS_DISABLED"},
+    {"id":"D2-HK-P-cutoff","route":"HK-P","as_of":"2026-03-20T07:29:59.999Z","at":"2026-03-20T07:30:00.000Z","expect":"TRADING_ENDED"},
+    {"id":"D2-HK-P-expiry","route":"HK-P","as_of":"2026-03-20T08:00:00.000Z","at":"2026-03-20T08:00:00.000Z","expect":"EXPIRED"}
+  ]
+}
