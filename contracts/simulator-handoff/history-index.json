@@ -1,0 +1,344 @@
+{
+  "US-C": {
+    "path": "fixtures/synthetic/option-lifecycle/US-C.json",
+    "file_sha256": "241d600ee328b764946bc0af4971df844d726577b44d1ee131657da3485f8d71",
+    "plan_sha256": "ed4c35e65a2538e10261a0415e622e4224d700c9983c8ccca97e8c79748b2ff7",
+    "header": {
+      "version": "option-history-1",
+      "source": "STATIC_SYNTHETIC",
+      "contract_id": "US-C",
+      "position_sha256": "218ea24afc11747bec4a7ce3f5751d883f9ea9435f48fb209abdff7cf93b2891",
+      "calendar_version": "us-opt-2",
+      "currency": "USD",
+      "exercise_style": "EXPLICIT_ONLY",
+      "settlement": "SHARES_AT_STRIKE",
+      "initial_cash_minor": 300000,
+      "initial_shares": 0
+    },
+    "events": [
+      {
+        "ordinal": 1,
+        "pointer": "/events/0",
+        "event": {
+          "id": "US-C/1",
+          "kind": "POSITION",
+          "at": "2026-03-09T13:35:00.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 2,
+        "pointer": "/events/1",
+        "event": {
+          "id": "US-C/2",
+          "kind": "PENDING",
+          "at": "2026-03-09T13:35:01.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 3,
+        "pointer": "/events/2",
+        "event": {
+          "id": "US-C/3",
+          "kind": "CANCEL",
+          "at": "2026-03-09T13:35:02.000Z",
+          "qty": 1,
+          "target": "US-C/2"
+        }
+      },
+      {
+        "ordinal": 4,
+        "pointer": "/events/3",
+        "event": {
+          "id": "US-C/4",
+          "kind": "EXERCISE",
+          "at": "2026-03-10T14:00:00.000Z",
+          "qty": 1
+        }
+      }
+    ]
+  },
+  "US-P": {
+    "path": "fixtures/synthetic/option-lifecycle/US-P.json",
+    "file_sha256": "4b01e93611b26430258b31d3a025091bde4501af865d11b3020677b47c0e6067",
+    "plan_sha256": "a4dd47df1b00204350b966bdd63d00e8ccc60e98b9d3362fb772588c94e7b64f",
+    "header": {
+      "version": "option-history-1",
+      "source": "STATIC_SYNTHETIC",
+      "contract_id": "US-P",
+      "position_sha256": "33d25fdcc46b47a96e7d5a694191245a8e72c76a329e1c7a9f5f94a71f571f9f",
+      "calendar_version": "us-opt-2",
+      "currency": "USD",
+      "exercise_style": "EXPLICIT_ONLY",
+      "settlement": "SHARES_AT_STRIKE",
+      "initial_cash_minor": 300000,
+      "initial_shares": 0
+    },
+    "events": [
+      {
+        "ordinal": 1,
+        "pointer": "/events/0",
+        "event": {
+          "id": "US-P/1",
+          "kind": "POSITION",
+          "at": "2026-03-09T13:35:00.000Z",
+          "qty": 3
+        }
+      },
+      {
+        "ordinal": 2,
+        "pointer": "/events/1",
+        "event": {
+          "id": "US-P/2",
+          "kind": "PENDING",
+          "at": "2026-03-09T13:35:01.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 3,
+        "pointer": "/events/2",
+        "event": {
+          "id": "US-P/3",
+          "kind": "CANCEL",
+          "at": "2026-03-09T13:35:02.000Z",
+          "qty": 1,
+          "target": "US-P/2"
+        }
+      },
+      {
+        "ordinal": 4,
+        "pointer": "/events/3",
+        "event": {
+          "id": "US-P/4",
+          "kind": "ASSIGNMENT",
+          "at": "2026-03-10T14:00:00.000Z",
+          "qty": 2
+        }
+      },
+      {
+        "ordinal": 5,
+        "pointer": "/events/4",
+        "event": {
+          "id": "US-P/5",
+          "kind": "REVERSE",
+          "at": "2026-03-10T14:00:01.000Z",
+          "qty": 2,
+          "target": "US-P/4"
+        }
+      },
+      {
+        "ordinal": 6,
+        "pointer": "/events/5",
+        "event": {
+          "id": "US-P/6",
+          "kind": "ASSIGNMENT",
+          "at": "2026-03-10T14:00:02.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 7,
+        "pointer": "/events/6",
+        "event": {
+          "id": "US-P/7",
+          "kind": "OBSERVE",
+          "at": "2026-03-20T19:59:59.999Z",
+          "qty": 0
+        }
+      },
+      {
+        "ordinal": 8,
+        "pointer": "/events/7",
+        "event": {
+          "id": "US-P/8",
+          "kind": "EXPIRY",
+          "at": "2026-03-20T20:00:00.000Z",
+          "qty": 0
+        }
+      },
+      {
+        "ordinal": 9,
+        "pointer": "/events/8",
+        "event": {
+          "id": "US-P/9",
+          "kind": "LAPSE",
+          "at": "2026-03-20T20:00:00.001Z",
+          "qty": 2
+        }
+      }
+    ]
+  },
+  "HK-C": {
+    "path": "fixtures/synthetic/option-lifecycle/HK-C.json",
+    "file_sha256": "4bcd7b665471088d25cb31139de96763c2afc2507c847453e415f8a45ea6cdc8",
+    "plan_sha256": "051fc1c7bef4d7a25eb2d4b138009f7aec0f7d9bebe4eb9eb0c2e304e21c81de",
+    "header": {
+      "version": "option-history-1",
+      "source": "STATIC_SYNTHETIC",
+      "contract_id": "HK-C",
+      "position_sha256": "c54fced8042c3a3a3e53bb2a3b52a27bd1333a5bb7c8c31fd80e9b412b7cbd94",
+      "calendar_version": "hk-opt-2",
+      "currency": "HKD",
+      "exercise_style": "EXPLICIT_ONLY",
+      "settlement": "SHARES_AT_STRIKE",
+      "initial_cash_minor": 300000,
+      "initial_shares": 0
+    },
+    "events": [
+      {
+        "ordinal": 1,
+        "pointer": "/events/0",
+        "event": {
+          "id": "HK-C/1",
+          "kind": "POSITION",
+          "at": "2026-03-09T05:05:00.000Z",
+          "qty": 2
+        }
+      },
+      {
+        "ordinal": 2,
+        "pointer": "/events/1",
+        "event": {
+          "id": "HK-C/2",
+          "kind": "PENDING",
+          "at": "2026-03-09T05:05:01.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 3,
+        "pointer": "/events/2",
+        "event": {
+          "id": "HK-C/3",
+          "kind": "CANCEL",
+          "at": "2026-03-09T05:05:02.000Z",
+          "qty": 1,
+          "target": "HK-C/2"
+        }
+      },
+      {
+        "ordinal": 4,
+        "pointer": "/events/3",
+        "event": {
+          "id": "HK-C/4",
+          "kind": "EXERCISE",
+          "at": "2026-03-10T02:00:00.000Z",
+          "qty": 2
+        }
+      }
+    ]
+  },
+  "HK-P": {
+    "path": "fixtures/synthetic/option-lifecycle/HK-P.json",
+    "file_sha256": "b806cd2e0d1b64ef11a783f951cfce1974086029cc4842a8ad5127577b8fd912",
+    "plan_sha256": "87cc2448b30049e3636ee12ad098432df9d46d2d6926a310297037f071121e80",
+    "header": {
+      "version": "option-history-1",
+      "source": "STATIC_SYNTHETIC",
+      "contract_id": "HK-P",
+      "position_sha256": "7c4166fb6e460ab12518b0b426398898a1b29ac02ab117b78c902744b009a4f1",
+      "calendar_version": "hk-opt-2",
+      "currency": "HKD",
+      "exercise_style": "EXPLICIT_ONLY",
+      "settlement": "SHARES_AT_STRIKE",
+      "initial_cash_minor": 300000,
+      "initial_shares": 0
+    },
+    "events": [
+      {
+        "ordinal": 1,
+        "pointer": "/events/0",
+        "event": {
+          "id": "HK-P/1",
+          "kind": "POSITION",
+          "at": "2026-03-09T05:05:00.000Z",
+          "qty": 3
+        }
+      },
+      {
+        "ordinal": 2,
+        "pointer": "/events/1",
+        "event": {
+          "id": "HK-P/2",
+          "kind": "PENDING",
+          "at": "2026-03-09T05:05:01.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 3,
+        "pointer": "/events/2",
+        "event": {
+          "id": "HK-P/3",
+          "kind": "CANCEL",
+          "at": "2026-03-09T05:05:02.000Z",
+          "qty": 1,
+          "target": "HK-P/2"
+        }
+      },
+      {
+        "ordinal": 4,
+        "pointer": "/events/3",
+        "event": {
+          "id": "HK-P/4",
+          "kind": "ASSIGNMENT",
+          "at": "2026-03-10T02:00:00.000Z",
+          "qty": 2
+        }
+      },
+      {
+        "ordinal": 5,
+        "pointer": "/events/4",
+        "event": {
+          "id": "HK-P/5",
+          "kind": "REVERSE",
+          "at": "2026-03-10T02:00:01.000Z",
+          "qty": 2,
+          "target": "HK-P/4"
+        }
+      },
+      {
+        "ordinal": 6,
+        "pointer": "/events/5",
+        "event": {
+          "id": "HK-P/6",
+          "kind": "ASSIGNMENT",
+          "at": "2026-03-10T02:00:02.000Z",
+          "qty": 1
+        }
+      },
+      {
+        "ordinal": 7,
+        "pointer": "/events/6",
+        "event": {
+          "id": "HK-P/7",
+          "kind": "OBSERVE",
+          "at": "2026-03-20T07:59:59.999Z",
+          "qty": 0
+        }
+      },
+      {
+        "ordinal": 8,
+        "pointer": "/events/7",
+        "event": {
+          "id": "HK-P/8",
+          "kind": "EXPIRY",
+          "at": "2026-03-20T08:00:00.000Z",
+          "qty": 0
+        }
+      },
+      {
+        "ordinal": 9,
+        "pointer": "/events/8",
+        "event": {
+          "id": "HK-P/9",
+          "kind": "LAPSE",
+          "at": "2026-03-20T08:00:00.001Z",
+          "qty": 2
+        }
+      }
+    ]
+  }
+}
