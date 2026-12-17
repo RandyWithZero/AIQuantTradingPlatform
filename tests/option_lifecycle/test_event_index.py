@@ -54,6 +54,12 @@ def test_originals_and_all_locations(route):
     history = json.loads(raw)
     position = json.loads(positions)[route]
     binding = position["binding"]
+    record = json.loads(result.index_raw)
+    assert result.index_raw == encode(record)
+    assert set(record) == {"path", "file_sha256", "plan_sha256", "header", "events"}
+    assert record["header"] == {k: v for k, v in history.items() if k != "events"}
+    assert len(record["events"]) == COUNTS[route]
+    print("INDEX", route, result.index_raw.decode())
     assert len(result.pages) == COUNTS[route]
     assert result.projection.status == "OPTIONS_DISABLED"
     assert not result.projection.duplicates
@@ -72,16 +78,19 @@ def test_originals_and_all_locations(route):
         for key in ("market", "security_type", "instrument_id", "venue", "currency",
                     "calendar_id", "calendar_version"):
             assert data[key] == binding[key]
-        assert data["file"] == f"fixtures/synthetic/option-lifecycle/{route}.json"
+        assert data["path"] == f"fixtures/synthetic/option-lifecycle/{route}.json"
         assert data["file_sha256"] == digest(raw)
         assert data["plan_sha256"] == digest(encode(history))
         assert data["position_file"] == "contracts/market-v2/examples.json"
         assert data["position_file_sha256"] == digest(positions)
         assert data["position_pointer"] == f"/{route}"
         assert data["position_sha256"] == history["position_sha256"] == digest(encode(position))
-        assert data["sequence"] == i + 1 and data["count"] == COUNTS[route]
+        assert data["ordinal"] == i + 1 and data["count"] == COUNTS[route]
         assert data["pointer"] == f"/events/{i}"
         assert data["event"] == event
+        for key in ("path", "file_sha256", "plan_sha256"):
+            assert record[key] == data[key]
+        assert record["events"][i] == {"ordinal": i + 1, "pointer": f"/events/{i}", "event": event}
         assert row.event_id == event["id"] == f"{route}/{i + 1}"
         assert (row.at, row.qty, row.target) == (event["at"], event["qty"], event.get("target"))
         actual = [asdict(row)[key] for key in EXPECTED["columns"]]
@@ -124,7 +133,7 @@ def test_same_position_cannot_bridge_other_histories(route, i, old_format):
 @pytest.mark.parametrize("field,value", [
     ("position_sha256", "0" * 64), ("plan_sha256", "0" * 64), ("file_sha256", "0" * 64),
     ("position_file_sha256", "0" * 64), ("position_pointer", "/HK-P"),
-    ("file", "another.json"), ("pointer", "/events/3"), ("sequence", 5.0),
+    ("path", "another.json"), ("pointer", "/events/3"), ("ordinal", 5.0),
     ("count", 5), ("calendar_version", "hk-opt-2"), ("trace_id", "other"),
     ("account_id", "B"), ("environment", "OTHER"), ("contract_id", "HK-P"),
 ])

@@ -28,6 +28,7 @@ _FILES = {
 class EventIndex:
     positions_raw: bytes
     history_raw: bytes
+    index_raw: bytes
     pages: tuple[bytes, ...]
     projection: History
 
@@ -52,8 +53,18 @@ def read_index(*, route: str, context: Context) -> EventIndex:
     text = raw.decode("utf-8")
     projection = replay(_canonical(position), text, route=route, context=context)
     history = _document(text)
+    reference = {"path": path, "file_sha256": _FILES[route], "plan_sha256": _digest(history)}
+    events = [
+        {"ordinal": i + 1, "pointer": f"/events/{i}", "event": event}
+        for i, event in enumerate(history["events"])
+    ]
+    # The handoff index preserves the entire original header. The standalone
+    # pages below carry extra scope and position evidence for log verification.
+    header = {k: value for k, value in history.items() if k != "events"}
+    record = {**reference, "header": header, "events": events}
     binding = position["binding"]
     common = {
+        **reference,
         "evidence_version": _EVIDENCE_VERSION,
         "format": history["version"],
         "source": history["source"],
@@ -74,17 +85,10 @@ def read_index(*, route: str, context: Context) -> EventIndex:
         "position_file_sha256": _POSITION_FILE_SHA,
         "position_pointer": f"/{route}",
         "position_sha256": history["position_sha256"],
-        "file": path,
-        "file_sha256": _FILES[route],
-        "plan_sha256": _digest(history),
-        "count": len(history["events"]),
+        "count": len(events),
     }
-    pages = tuple(
-        _canonical({**common, "sequence": i + 1, "pointer": f"/events/{i}",
-                    "event": event}).encode("ascii")
-        for i, event in enumerate(history["events"])
-    )
-    return EventIndex(positions, raw, pages, projection)
+    pages = tuple(_canonical({**common, **item}).encode("ascii") for item in events)
+    return EventIndex(positions, raw, _canonical(record).encode("ascii"), pages, projection)
 
 
 class PageRejected(Rejected):

@@ -55,18 +55,21 @@ from backend.options.lifecycle.index import read_index, verify_pages
 source = read_index(route="HK-P", context=ctx)
 positions = json.loads(source.positions_raw)
 history = json.loads(source.history_raw)
+record = json.loads(source.index_raw)
 for raw in source.pages:
     page = json.loads(raw)
+    assert record["events"][page["ordinal"] - 1]["event"] == page["event"]
     assert positions[page["route"]]["contract_id"] == page["contract_id"]
-    assert history["events"][page["sequence"] - 1] == page["event"]
+    assert history["events"][page["ordinal"] - 1] == page["event"]
 
 # 按独立日志重读的顺序传入各页，包括恢复时重投的已存前缀。
 checked = verify_pages(source.pages[:5] + source.pages, route="HK-P", context=ctx)
 assert checked.projection.rows == source.projection.rows
 ```
 
-- `positions_raw`、`history_raw` 保留原文件字节。每个 `pages` 元素是独立的 ASCII JSON 字节串，键排序、无空白或尾换行。原件路径和摘要为 `position_file`、`position_file_sha256`、`file`、`file_sha256`。两处 JSON Pointer 分别为 `position_pointer` 和 `pointer`。规范持仓和计划摘要分别为 `position_sha256` 和 `plan_sha256`，沿用原算法。
-- `evidence_version` 为 1.0.0，`schema_version` 为 2.0.0，`format` 为 option-history-1。页内保留来源、模拟域、路由、市场、品种、场所、合约、币种、日历和 trace。每条历史独立编号，`sequence` 从 1 起，`count` 为总页数。原事件放在 `event`，保留 `id`、`kind`、`qty`、生效时间 `at` 和原有的 `target`，不补引用。投影按相同序号和 ID 逐行核对，只有原件和页可供恢复。禁止将投影余额、trace 或计划摘要用作授权或单独判重。
+- `positions_raw`、`history_raw` 保留原文件字节。`index_raw` 是 simulator-handoff 静态索引中该路由对应的规范 JSON 字节串，含 `path`、`file_sha256`、`plan_sha256`、完整 `header` 和逐条的 `events`。只从原件导出，不读取预期表。
+- 每个 `pages` 元素是附有独立绑定信息的 ASCII JSON 字节串，键排序、无空白或尾换行。原件路径和摘要为 `position_file`、`position_file_sha256`、`path`、`file_sha256`。两处 JSON Pointer 分别为 `position_pointer` 和 `pointer`。规范持仓和计划摘要分别为 `position_sha256` 和 `plan_sha256`，沿用原算法。
+- `evidence_version` 为 1.0.0，`schema_version` 为 2.0.0，`format` 为 option-history-1。页内保留来源、模拟域、路由、市场、品种、场所、合约、币种、日历和 trace。每条历史独立编号，`ordinal` 从 1 起，`count` 为总页数。原事件放在 `event`，保留 `id`、`kind`、`qty`、生效时间 `at` 和原有的 `target`，不补引用。投影按相同序号和 ID 逐行核对，只有原件和页可供恢复。禁止将投影余额、trace 或计划摘要用作授权或单独判重。
 - `verify_pages` 从头比对全量日志。已核页的逐字节重复可出现在任意后续位置，含终态后。未来页提前到达报 `SEQUENCE_INVALID`，尾部短缺报 `PAGE_MISSING`。错版、错路由、同 ID 改文及残损页分别报 `VERSION_INVALID`、`ROUTE_MISMATCH`、`EVENT_CONFLICT`、`PAGE_INVALID`。首错抛出 `PageRejected`，保留去重后的已核页 `prefix`、对照原页 `expected` 和来件 `incoming`。调用方保存原日志，隔离冲突，补证后从头复核。没有执行器、持久化游标或部分试算输出。
 - 两地 CALL 各 4 页，PUT 各 9 页。PUT 第 5 页冲回第 4 页，第 6 页重新指派一张，三页都要保留。原 OMS 的 offline-history-1 仅含两条 PUT 历史，各 5 项。原 Core 的 OFFLINE_SAMPLE 为独立试算，HK-C 单张 50 股后冲回。两者均不得拼入本索引。此处 HK-C 第 4 页仍为两张共 100 股。
 
