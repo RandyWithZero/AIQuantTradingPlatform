@@ -145,20 +145,24 @@ class MarketGate:
         require(ctx.now >= self._last_time.get(route, ctx.now), "CLOCK_UNTRUSTED")
         self._last_time[route] = ctx.now
 
-    def _stock(self, stage, req, fingerprint, original, ctx, sample, quote):
-        if stage == "CALL":
-            require(original is not None, "DECISION_MISSING")
-            require(req.intent_id not in self._checked, "ALREADY_CHECKED")
+    def _assess(self, req, original, ctx, sample, quote, reservation_id):
         now = instant(ctx.now)
         if original:
             require(original.mandate == ctx.mandate, "POLICY_MISMATCH")
         qty, price = sample["qty"], sample["price_minor"]
-        hold = Exposure(SCOPE, req.intent_id, req.key, ctx.mandate.instrument, quote.currency,
+        hold = Exposure(SCOPE, req.intent_id, reservation_id, ctx.mandate.instrument, quote.currency,
                         "READY", qty, price, qty * price)
         entries = [e for e in self._by_key.values() if e.hold.currency == quote.currency]
         recent = sum(e is not original and now - instant(e.at) < timedelta(minutes=1) for e in entries)
         check_limits(ctx, sample, quote, tuple(e.hold for e in entries), recent, hold,
                      recheck=original is not None)
+        return hold
+
+    def _stock(self, stage, req, fingerprint, original, ctx, sample, quote):
+        if stage == "CALL":
+            require(original is not None, "DECISION_MISSING")
+            require(req.intent_id not in self._checked, "ALREADY_CHECKED")
+        hold = self._assess(req, original, ctx, sample, quote, req.key)
         if stage == "PREVIEW":
             return "SIM_PREVIEW", 0
         if stage == "CALL":
