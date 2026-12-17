@@ -7,12 +7,12 @@ import pytest
 
 from tests.core_markets.conftest import Scenario
 
-from .plan import HERE, STOCKS, report, wire
+from .plan import HERE, STOCKS, frozen, report, wire
 
 
 def delivery(route, mode):
     case = route + "-" + mode
-    plan = json.loads((HERE / "join" / (case + ".json")).read_bytes())
+    plan = frozen(route, mode)
     stock = Scenario(route)
     assert stock.binding["quote_hash"] == plan["quote_sha256"]
     return stock.fill(execution_id=plan["execution_id"], event_id="E-" + case,

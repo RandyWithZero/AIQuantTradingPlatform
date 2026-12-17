@@ -19,7 +19,7 @@ from .plan import OPTIONS, STOCKS, check_bytes, report, rows, wire
 
 
 @pytest.fixture(autouse=True)
-def observe(account, request):
+def observe(account, db, request):
     """Observe actual Python entry points on this thread and the separate Core schema."""
     watch = {
         "backend.oms.stock": {"intake", "receive", "dispatch"},
@@ -36,6 +36,13 @@ def observe(account, request):
             if module in watch and name in watch[module]:
                 hits.append(module + "." + name)
 
+    def oms_counts():
+        return db.execute("""
+            SELECT (SELECT count(*) FROM oms_fact), (SELECT count(*) FROM oms_audit),
+                   revision, state FROM oms_control
+        """).fetchone()
+
+    initial = oms_counts()
     before = account.step()
     previous = sys.getprofile()
     sys.setprofile(trace)
@@ -44,9 +51,11 @@ def observe(account, request):
     finally:
         sys.setprofile(previous)
     after = account.step()
-    report(request.node.name, calls=hits, before=before, after=after)
+    final = oms_counts()
+    report(request.node.name, calls=hits, before=before, after=after, oms_before=initial, oms_after=final)
+    assert initial == final and initial[:3] == (0, 0, 0)
     assert before["balances"] == after["balances"]
-    if "MIMIC" in request.node.name:
+    if request.node.callspec.params.get("target") == "MIMIC":
         assert hits == ["backend.core.markets.stocks.apply"]
         assert [r["code"] for r in account.audit()] == ["MISSING_ACCEPTANCE"]
     else:

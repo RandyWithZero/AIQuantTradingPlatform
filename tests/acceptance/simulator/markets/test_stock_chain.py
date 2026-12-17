@@ -15,11 +15,7 @@ from tests.oms.conftest import Source, Trial, connect
 from tests.oms.test_recovery_boundaries import hint
 from tests.oms.test_stock import race
 
-from .plan import HERE, STOCKS, quote, report, risk, wire
-
-
-def frozen(route, mode):
-    return json.loads((HERE / "join" / f"{route}-{mode}.json").read_bytes())
+from .plan import STOCKS, frozen, quote, report, risk
 
 
 def experiment(db, route):
@@ -161,7 +157,11 @@ def test_raw_gateway_boundary(route, mode, db, account):
     assert source.calls == len(t.facts("attempt")) == len(t.facts("consumption")) == 1
     assert t.state()["frozen"] and t.state()["reserved"] == t.case["reserve"]
     assert not any(t.facts(k) for k in ("mapping", "confirmation", "fill", "release"))
-    report(route + "-" + mode, gate=list(map(asdict, s.gate.audit)), ticket=source.ticket,
+    transitions = db.execute(
+        "SELECT seq,action,result,snapshot FROM oms_audit ORDER BY seq").fetchall()
+    report(route + "-" + mode, transitions=transitions, origin=t.facts("origin")[0],
+           attempt=t.facts("attempt")[0], consumption=t.facts("consumption")[0],
+           gate=list(map(asdict, s.gate.audit)), ticket=source.ticket,
            grant=asdict(source.grant), calls=source.calls, events=[raw.hex() for raw in snap.events],
            hashes=[sha256(raw).hexdigest() for raw in snap.events], state=t.state())
 

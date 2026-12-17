@@ -1,6 +1,7 @@
 import csv
 import json
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -56,22 +57,33 @@ def quote(case):
 
 def risk(route, case=None):
     """Each independent scenario starts from the frozen, external cash plan."""
-    from dataclasses import replace
-
     case = case or "Q-" + route
     now = QUOTES[case]["at"]
     raw = quote(case)
     s = Scenario(route, at=now)
     expiry = shift(now, 60000)
     assert POLICY == PLAN["policy_hash"]
-    s.change(history=(raw,))
+    assert (PLAN["environment"], PLAN["account_id"]) == ("SIMULATOR", "A")
+    assert PLAN["live_enabled"] is PLAN["allow_options"] is False
+    s.change(history=(raw,), risk_version=PLAN["risk_version"], clock_skew_ms=PLAN["clock_skew_ms"])
     s.request = replace(s.request, key="R-" + route, intent_id="I-" + route, raw=raw,
                         strategy_run_id=PLAN["strategy_run_id"], strategy_version=PLAN["strategy_version"],
                         expires_at=expiry, quote_hash=sha256(raw).hexdigest())
     if route in STOCKS:
         s.position(cash_cents=PLAN["initial_cash_minor"][s.ctx.portfolio.currency])
-        s.mandate(expires_at=expiry, limits=Limits(**PLAN["limits"]))
+        s.mandate(valid_from=shift(now, PLAN["valid_from_ms_relative"]), expires_at=expiry,
+                  fee_cents=PLAN["fee_cents"], limits=Limits(**PLAN["limits"]))
     return s
+
+
+def frozen(route, mode):
+    case = route + "-" + mode
+    [entry] = [r for r in rows("join") if r["id"] == case]
+    raw = (HERE / "join" / (case + ".json")).read_bytes()
+    assert sha256(raw).hexdigest() == entry["frozen_plan_sha256"]
+    plan = json.loads(raw)
+    assert plan["execution_id"] == entry["execution_id"]
+    return plan
 
 
 def report(case, **observed):
