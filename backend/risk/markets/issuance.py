@@ -109,6 +109,10 @@ def _observe(ctx, approval):
                            boundary.live_enabled, boundary.allow_options)
 
 
+class _SupersededLease(Exception):
+    """Reject only this late caller. The verified READY still belongs to another epoch."""
+
+
 def _dispatch_check(stage, ctx, submitted, issued, view, presented):
     """Verify both source evidence and Relay's committed fence, including the actual ticket."""
     fence, terminal, source = view.fence, view.terminal, issued.source
@@ -121,9 +125,21 @@ def _dispatch_check(stage, ctx, submitted, issued, view, presented):
             and fence.original_hash == issued.original_hash, "BINDING_CHANGED")
     lease = fence.lease
     oms.check_lease(lease, ctx.now)
-    require(stage == "H3" or lease.holder == ctx.session.principal, "LEASE_INVALID")
     observation = _observe(ctx, approval)
     original = oms.validate(submitted.request, observation)
+    # A stale caller can arrive before the new owner. No clearance is created
+    # here, and an ambiguous lease or incomplete READY still fences the order.
+    if (stage == "T2" and type(presented) is Lease and type(presented.epoch) is int
+            and 0 < presented.epoch < lease.epoch
+            and identifier(presented.holder) and presented.holder == ctx.session.principal
+            and identifier(lease.holder)
+            and fence.state == "READY" and fence.unattempted is True
+            and fence.attempt is fence.attempt_hash is fence.consumed_by is None
+            and view.ticket_hash is view.grant is None and fence.terminal_empty is True
+            and digest(original) == fence.original_hash):
+        instant(presented.expires_at)  # The previous epoch may already have expired.
+        raise _SupersededLease
+    require(stage == "H3" or lease.holder == ctx.session.principal, "LEASE_INVALID")
     oms.recheck(stage, submitted.request, observation, original, fence, presented)
     if stage == "T2":
         require(view.ticket_hash is view.grant is None, "UNEXPECTED_ATTEMPT")

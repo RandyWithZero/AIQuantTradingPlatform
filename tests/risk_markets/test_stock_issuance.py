@@ -58,6 +58,7 @@ class Lab:
         stock.mandate(expires_at=req.expires_at)
         stock.position(cash_cents=100000 if self.route == "US-S" else 1000000)
         self.sub = submission(self.route, req)
+        self.principal = "worker1"
         self.lease = Lease("worker1", 1, shift(now, 120000))
         self.source = Source("LOCAL_SIM", str(uuid4()), str(uuid4()))
         self.reads, self.views, self.rows = [], [], []
@@ -69,7 +70,7 @@ class Lab:
         self.reads.append(stage)
         role = {"T1": "RISK", "T2": "EXECUTOR", "CALL": "EXECUTOR", "H3": "LOCAL_SIM"}[stage]
         ctx = self.stock.ctx
-        return replace(ctx, session=Session(ctx.session.boundary, "worker1", role, stage))
+        return replace(ctx, session=Session(ctx.session.boundary, self.principal, role, stage))
 
     def read_locked(self, stage, route, key, intent):
         self.views.append(stage)
@@ -406,3 +407,102 @@ def test_window_end_exclusive(lab, stage):
     lab.until(stage)
     lab.stock.change(now=end)
     lab.deny(stage, "AUTH_EXPIRED")
+
+
+def install_successor(lab):
+    lab.advance("T1")
+    current = replace(lab.lease, epoch=2, holder="worker2")
+    lab.fence = replace(lab.fence, lease=current)
+    return current
+
+
+@pytest.mark.parametrize("arrival", ["direct", "old_first", "old_expired"])
+def test_ready_takeover(lab, arrival):
+    current = install_successor(lab)
+    holds = lab.gate.reservations
+    assert [h.reserved_cents for h in holds] == [10000 if lab.route == "US-S" else 400000]
+    if arrival != "direct":
+        if arrival == "old_expired":
+            lab.lease = replace(lab.lease, expires_at=lab.stock.ctx.now)
+        lab.deny("T2", "LEASE_INVALID")
+        assert lab.gate.audit[-1].stage == "T2"
+        assert lab.gate.audit[-1].original_hash == lab.rows[0].request_hash
+        assert lab.fence.state == "READY" and lab.fence.unattempted is True
+        assert lab.fence.attempt is lab.fence.consumed_by is None
+        assert lab.gate.counts == Counts(1, 1, 0, 0)
+
+    lab.principal, lab.lease = current.holder, current
+    lab.advance("T2")
+    assert lab.fence.consumed_by == lab.attempt.attempt_id and lab.attempt.lease == current
+    call = lab.advance("CALL")
+    guard = lab.advance("H3")
+    assert call.clearance.grant == guard.clearance.grant
+    assert guard.clearance.grant.owner == current.holder
+    assert lab.gate.counts == Counts(1, 1, 1, 1) and lab.gate.reservations == holds
+    assert lab.reads == lab.views == ["T1"] + ["T2"] * (1 if arrival == "direct" else 2) + ["CALL", "H3"]
+    lab.deny("T2", "ALREADY_CLAIMED")
+    lab.deny("H3", "REPEATED_H3")
+
+
+@pytest.mark.parametrize("fault", [
+    "same_epoch", "future_epoch", "zero_epoch", "bool_epoch", "wrong_owner", "bad_expiry",
+    "current_expired", "current_epoch", "current_holder", "attempt", "attempt_hash",
+    "consumed_by", "unattempted", "state", "work", "origin", "terminal_empty", "terminal",
+    "ticket_hash", "grant", "locked", "history_verified", "reservations", "source",
+])
+def test_ambiguous_first_t2_still_fences(lab, fault):
+    current = install_successor(lab)
+    ready = lab.fence
+    old = lab.lease
+    presented_fields = {
+        "same_epoch": dict(epoch=2), "future_epoch": dict(epoch=3), "zero_epoch": dict(epoch=0),
+        "bool_epoch": dict(epoch=True), "wrong_owner": dict(holder="worker3"),
+        "bad_expiry": dict(expires_at=None),
+    }
+    current_fields = {
+        "current_expired": dict(expires_at=lab.stock.ctx.now),
+        "current_epoch": dict(epoch=True), "current_holder": dict(holder=""),
+    }
+    fence_fields = {
+        "attempt": Attempt("prior", ready.original_hash, lab.lease, lab.stock.ctx.now),
+        "attempt_hash": "prior", "consumed_by": "prior", "unattempted": False,
+        "state": "ATTEMPTED", "work": (), "origin": "wrong", "terminal_empty": False,
+    }
+    if fault in presented_fields:
+        lab.lease = replace(lab.lease, **presented_fields[fault])
+    elif fault in current_fields:
+        lab.fence = replace(ready, lease=replace(current, **current_fields[fault]))
+    elif fault in fence_fields:
+        field = "original_hash" if fault == "origin" else fault
+        lab.fence = replace(ready, **{field: fence_fields[fault]})
+    else:
+        values = dict(terminal=None, ticket_hash="prior", grant="prior", locked=False,
+                      history_verified=False, reservations=(), source=None)
+        lab.overrides = {fault: values[fault]}
+    lab.deny("T2")
+    lab.fence, lab.overrides = ready, {}
+    lab.lease = old
+    assert lab.deny("T2") in ("FENCED", "COMMIT_UNKNOWN")
+    lab.principal, lab.lease = current.holder, current
+    assert lab.deny("T2") in ("FENCED", "COMMIT_UNKNOWN")
+    assert lab.gate.counts == Counts(1, 1, 0, 0)
+
+
+@pytest.mark.parametrize("fault", ["revoked", "clock", "commit", "funds"])
+def test_successor_must_reread_after_stale(lab, fault):
+    current = install_successor(lab)
+    lab.deny("T2", "LEASE_INVALID")
+    lab.principal, lab.lease = current.holder, current
+    original = lab.stock.ctx
+    if fault == "revoked":
+        lab.stock.change(revoked=True)
+    elif fault == "clock":
+        lab.stock.change(now=None)
+    elif fault == "commit":
+        lab.overrides = dict(by_id=())
+    else:
+        lab.stock.position(cash_cents=0)
+    lab.deny("T2", {"revoked": "AUTH_EXPIRED", "clock": "CLOCK_UNTRUSTED",
+                    "commit": "COMMIT_UNKNOWN", "funds": "LIMIT_EXCEEDED"}[fault])
+    lab.stock.ctx, lab.overrides = original, {}
+    assert lab.deny("T2") in ("POLICY_MISMATCH", "COMMIT_UNKNOWN", "FENCED")

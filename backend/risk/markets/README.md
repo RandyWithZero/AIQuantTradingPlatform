@@ -27,6 +27,7 @@
 - 先取外层账户事务锁，再取模拟源锁，保持到该阶段提交或接受结束。所有写者、时钟和权限源须遵守同一边界。内部锁只串行化本实例。两个读者都由协调器安装，不得回调或从请求填充。各阶段 `read(stage, route)` 读取完整 Evidence，角色依次为 RISK、EXECUTOR、EXECUTOR、LOCAL_SIM。两地独立 UTC 时钟，共享账户风险版本。持仓、行情、授权和限额每次重算，外部挂单排除本实例已计入的占用。融资、换汇、Greeks 或指派敞口未覆盖时标记持仓不完整。
 - `read_locked(stage, route, key, intent_id)` 返回 `issuance.Locked`。从受信同库取经审计核验的原签发，分别按双键读取摘要元组，空元组表示已证不存在。另读本实验全部原签发摘要与实际剩余预留分值对，每单一次。须与实例记录完全相符。缺项、回滚孤儿或读取不明冻结新增，禁止内存补签或换实例绕过。仅覆盖原单接受前的全额预留。后续成交、释放或重启由持久恢复流程处理。
 - T1 的 `presented=None`。原行情 SHA-256、原风险请求指纹、`approval.intent_hash` 和 `order_hash` 分别核对四个原像。受信输入限定 run/v2，LOCAL_SIM 源实例与世代固定。首次 SIM_ISSUED 生成独立决定、授权和预留 ID。窗口起点取签发时刻，终点取请求与授权到期较早者。Relay 将原件、完整 Issuance、`oms.market.validate(request, clearance.observation)` 的结果、预留、outbox 和审计同事务固化。`Issuance.digest()` 使用规范 JSON，`original_hash` 专指 OMS 原件摘要。摘要用于对照，不能充当授权。相同双键重投返回 REPLAY 和原记录，无 clearance。存量只投影一次。
+- READY 换租后，只有证实锁内原件、额度、终局空证据、当前租约均有效，且未领取、无消费、尝试、票据和 Grant 时，才将已核身份且世代严格更早的请求单独记为 LEASE_INVALID。旧租约本身可以已过期，格式必须有效。该请求无许可，当前持有者仍须从头复核。其他租约异常沿用原阻断，已有冻结不会解除。
 - T2 出示 Lease，读已提交原单、READY Fence 和原源 Terminal。仅一次通过。Relay 同事务唯一消费、写尝试，claimed_at 取本次 Observation.now。CALL 与 H3 均出示已提交 Attempt，独立读 ATTEMPTED Fence、Terminal 和实际 ticket 规范摘要，核消费归属和租约。CALL 返回 Grant 与 Review。Bridge 在接受锁内执行一次 H3，读取实际 Grant 与 ticket，重新生成 Review 并比对 CALL，禁止重复消费。任何失败均不得以原许可重发或释放。接受日志、消费事务、H7 与记账在其他模块。
 - `counts` 为本实例累计签发、预留、CALL 和 H3 通过数。`issuances`、`reservations`、`audit` 提供只读快照。四份完整期权请求仅拒绝并审计。跨进程、事务回滚和全链路的调用与持久写入仍须独立观测。
 

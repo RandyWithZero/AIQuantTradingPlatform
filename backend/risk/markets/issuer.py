@@ -8,7 +8,9 @@ from backend.risk.dispatch import Lease
 
 from .checks import Evidence, access, authorize, identifier, market, require
 from .gate import Audit, MarketGate, _Entry, _fingerprint
-from .issuance import Clearance, Issuance, Locked, Source, Submission, _dispatch_check, _sign, bind
+from .issuance import (
+    Clearance, Issuance, Locked, Source, Submission, _dispatch_check, _sign, _SupersededLease, bind,
+)
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,8 @@ class StockIssuer(MarketGate):
                     self._by_key[req.key] = self._by_id[req.intent_id] = entry
                     self._issued[req.intent_id] = issued
                     code, delta = "SIM_ISSUED", hold.reserved_cents
+            except _SupersededLease:
+                code = "LEASE_INVALID"
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
                 reason = str(exc)
                 code = (reason if type(exc) is ValueError and reason.isascii()
@@ -173,9 +177,10 @@ class StockIssuer(MarketGate):
     def _dispatch(self, stage, ctx, submission, issued, view, presented):
         ref = issued.hold.intent_id
         require(ref not in self._blocked, "FENCED")
-        clearance = _dispatch_check(stage, ctx, submission, issued, view, presented)
         if stage == "T2":
             require(ref not in self._claims, "ALREADY_CLAIMED")
+        clearance = _dispatch_check(stage, ctx, submission, issued, view, presented)
+        if stage == "T2":
             self._claims[ref] = (view.fence.lease, ctx.now)
         else:
             require(self._claims.get(ref) == (view.fence.lease, presented.claimed_at),
