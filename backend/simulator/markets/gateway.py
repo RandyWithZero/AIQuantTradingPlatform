@@ -1,5 +1,6 @@
 """One in-memory source per consumed synthetic attempt. No transport or ledger."""
 
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from threading import Lock
@@ -49,6 +50,19 @@ class Gateway:
             quote_digest=sha256(order.raw).hexdigest(),
         )
         self._install(review)
+
+    def _stage(self):
+        """Private SIM-03 write buffer for an already decided gateway.
+
+        Events are immutable tuples of bytes. Post-decision operations update
+        scalars and the fill index, never the identity or contract binding.
+        """
+        with self._lock:
+            require(self._events, "NOT_DECIDED")
+            staged = copy(self)
+            staged._lock = Lock()
+            staged._fills = self._fills.copy()
+            return staged
 
     def _authorize(self, session, action):
         # Trusted, read-only resolver returns (environment, account, route, principal, actions).

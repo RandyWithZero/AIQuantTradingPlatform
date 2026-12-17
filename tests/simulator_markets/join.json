@@ -1,0 +1,134 @@
+[
+  {
+    "execution_id": "QA02-HK-S-CANCEL-01",
+    "fee_minor": 0,
+    "intent": "I-HK-S",
+    "market_ref": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+    "oms_sha256": "4b2f2b5ddc4df7abc094ad531d8e05199db53dfd4fddef984d3e6275df0daa0a",
+    "order_sha256": "95837b4a85c996b86978bff2d14a62984227d8efcee77a27ae2a39678e8c4b0f",
+    "price_minor": 1995,
+    "qty_delta": 100,
+    "quote_sha256": "0fe85f9d82accea451b71ed734b2d46dcc0e9d0d1fcc4f2c02238ec646185880",
+    "reservation_key": "R-HK-S",
+    "risk_sha256": "bd54a97a2cb37bb0ab666604886f6a3a6b71e8d2a057b038e657e0af742937c8",
+    "route": "HK-S",
+    "scenario": "HK-S-CANCEL",
+    "sequence": 3,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000204"
+  },
+  {
+    "execution_id": "QA02-HK-S-FULL-01",
+    "fee_minor": 0,
+    "intent": "I-HK-S",
+    "market_ref": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+    "oms_sha256": "4b2f2b5ddc4df7abc094ad531d8e05199db53dfd4fddef984d3e6275df0daa0a",
+    "order_sha256": "95837b4a85c996b86978bff2d14a62984227d8efcee77a27ae2a39678e8c4b0f",
+    "price_minor": 2000,
+    "qty_delta": 200,
+    "quote_sha256": "0fe85f9d82accea451b71ed734b2d46dcc0e9d0d1fcc4f2c02238ec646185880",
+    "reservation_key": "R-HK-S",
+    "risk_sha256": "bd54a97a2cb37bb0ab666604886f6a3a6b71e8d2a057b038e657e0af742937c8",
+    "route": "HK-S",
+    "scenario": "HK-S-FULL",
+    "sequence": 2,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000204"
+  },
+  {
+    "execution_id": "QA02-HK-S-LOST-01",
+    "fee_minor": 0,
+    "intent": "I-HK-S",
+    "market_ref": "ca121c00ea8e5f56a6cb2beb2f4f9958d6ab1019958d1ef36d8fb3f3339081da",
+    "oms_sha256": "4b2f2b5ddc4df7abc094ad531d8e05199db53dfd4fddef984d3e6275df0daa0a",
+    "order_sha256": "95837b4a85c996b86978bff2d14a62984227d8efcee77a27ae2a39678e8c4b0f",
+    "price_minor": 1995,
+    "qty_delta": 100,
+    "quote_sha256": "0fe85f9d82accea451b71ed734b2d46dcc0e9d0d1fcc4f2c02238ec646185880",
+    "reservation_key": "R-HK-S",
+    "risk_sha256": "bd54a97a2cb37bb0ab666604886f6a3a6b71e8d2a057b038e657e0af742937c8",
+    "route": "HK-S",
+    "scenario": "HK-S-LOST",
+    "sequence": 2,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000204"
+  },
+  {
+    "execution_id": "QA02-US-S-CANCEL-01",
+    "fee_minor": 0,
+    "intent": "I-US-S",
+    "market_ref": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+    "oms_sha256": "df67528f80488382dcc50b502cbd2ceec31399c5e3cd7e2696d53953ca79dd0f",
+    "order_sha256": "40bd6b4b1448f8c580b46f711da775b1c50e2c0a7feb421686052b166349b846",
+    "price_minor": 999,
+    "qty_delta": 4,
+    "quote_sha256": "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+    "reservation_key": "R-US-S",
+    "risk_sha256": "4bdc822b82408a8b4bf03f728b9718020404404044a4a7bb5545045b2be3b32b",
+    "route": "US-S",
+    "scenario": "US-S-CANCEL",
+    "sequence": 3,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000201"
+  },
+  {
+    "execution_id": "QA02-US-S-FULL-01",
+    "fee_minor": 0,
+    "intent": "I-US-S",
+    "market_ref": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+    "oms_sha256": "df67528f80488382dcc50b502cbd2ceec31399c5e3cd7e2696d53953ca79dd0f",
+    "order_sha256": "40bd6b4b1448f8c580b46f711da775b1c50e2c0a7feb421686052b166349b846",
+    "price_minor": 1000,
+    "qty_delta": 10,
+    "quote_sha256": "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+    "reservation_key": "R-US-S",
+    "risk_sha256": "4bdc822b82408a8b4bf03f728b9718020404404044a4a7bb5545045b2be3b32b",
+    "route": "US-S",
+    "scenario": "US-S-FULL",
+    "sequence": 2,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000201"
+  },
+  {
+    "execution_id": "QA02-US-S-LOST-01",
+    "fee_minor": 0,
+    "intent": "I-US-S",
+    "market_ref": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+    "oms_sha256": "df67528f80488382dcc50b502cbd2ceec31399c5e3cd7e2696d53953ca79dd0f",
+    "order_sha256": "40bd6b4b1448f8c580b46f711da775b1c50e2c0a7feb421686052b166349b846",
+    "price_minor": 999,
+    "qty_delta": 4,
+    "quote_sha256": "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+    "reservation_key": "R-US-S",
+    "risk_sha256": "4bdc822b82408a8b4bf03f728b9718020404404044a4a7bb5545045b2be3b32b",
+    "route": "US-S",
+    "scenario": "US-S-LOST",
+    "sequence": 2,
+    "source_scope": [
+      "SIMULATOR",
+      "A",
+      "LOCAL_SIM"
+    ],
+    "trace": "00000000-0000-4000-8000-000000000201"
+  }
+]
