@@ -41,11 +41,13 @@ def _idle(db):
         raise RuntimeError("OUTER_TRANSACTION")
 
 
-def initialize(db):
+def initialize(db, *, source=None):
     """Create once in an empty isolated lab schema. Never reinitialize on recovery."""
     _idle(db)
     state = dict(status="EMPTY", frozen=False, since=None, lease=None, reserved=0,
                  last_time=None, watermark=0, deliveries=0)
+    if source is not None:
+        state = dict(source=source, orders={"US-S": state.copy(), "HK-S": state.copy()})
     with db.transaction():
         db.execute(DDL)
         db.execute("INSERT INTO oms_control VALUES (%s,%s,%s,0,%s,false)",
@@ -78,7 +80,9 @@ class Locked:
     def hold(self, code, now):
         s = self.state
         s["frozen"] = True
-        if s["since"] is None:
+        if self.get("attempt") and not self.get("mapping"):
+            now = self.get("attempt")["value"]["claimed_at"]
+        if s["since"] is None or (now is not None and now < s["since"]):
             s["since"] = now
         if s["status"] != "NEEDS_REVIEW":
             s["status"] = "UNKNOWN" if self.get("attempt") else "HOLD"
@@ -141,3 +145,35 @@ def locked(db, action):
                    (seq, action, tx.result, anchor, fingerprint, Jsonb(snapshot)))
         db.execute("UPDATE oms_control SET state=%s, revision=%s, fingerprint=%s",
                    (Jsonb(state), seq, fingerprint))
+
+
+def committed(db):
+    """Called under the account row lock. Never include pending in-memory facts."""
+    state, revision, anchor, damaged = db.execute("""
+        SELECT state, revision, fingerprint, damaged FROM oms_control
+        WHERE environment=%s AND account_id=%s FOR SHARE
+    """, SCOPE).fetchone()
+    facts = _read(db)
+    if damaged or not _intact(db, revision, anchor, state, facts):
+        raise ValueError("HISTORY_DAMAGED")
+    return Locked(db, state, facts, revision)
+
+
+def order_view(account, route):
+    """Per-order projection of a single locked aggregate and audit revision."""
+    prefix = route + ":"
+    facts = {kind[len(prefix):]: entries.copy() for kind, entries in account.facts.items()
+             if kind.startswith(prefix)}
+    # This lab has exactly one (SIMULATOR, A, LOCAL_SIM) namespace.
+    # Route selects a projection, never a component of the execution key.
+    fills = {x: fill for x, fill in account.facts.get("fill", {}).items()
+             if fill["ticket"]["route"] == route}
+    if fills:
+        facts["fill"] = fills
+    return Locked(account.db, account.state["orders"][route], facts, account.revision)
+
+
+def merge_order(account, route, tx):
+    for kind, key, _ in tx.pending:
+        account.add(kind if kind == "fill" else route + ":" + kind, tx.get(kind, key), key)
+    account.outcome(tx.result)
