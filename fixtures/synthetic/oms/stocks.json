@@ -1,0 +1,14 @@
+{
+  "US-S": {
+    "id": "D2-US-S-dst", "intent_id": "us-001", "key": "demo-us",
+    "calendar": "us-eq-2", "currency": "USD", "cash": 100000,
+    "reserve": 10000, "partial": 4, "remaining": 6000,
+    "expires_at": "2026-03-09T13:31:00.000Z", "lease_end": "2026-03-09T13:32:00.000Z"
+  },
+  "HK-S": {
+    "id": "D2-HK-S-reopen", "intent_id": "hk-001", "key": "demo-hk",
+    "calendar": "hk-eq-2", "currency": "HKD", "cash": 1000000,
+    "reserve": 400000, "partial": 100, "remaining": 200000,
+    "expires_at": "2026-03-09T05:01:00.000Z", "lease_end": "2026-03-09T05:02:00.000Z"
+  }
+}
