@@ -112,7 +112,9 @@ def observation(cell):
         return "NOT RUN"
     unknown = set(cell) != {"samples", "coverage", "audit"} or not cell.get("audit")
     unknown |= cell.get("coverage") != GRID["coverage"]
-    samples = cell.get("samples", {})
+    samples = cell.get("samples")
+    if not isinstance(samples, dict):
+        return "UNKNOWN"
     unknown |= set(samples) != set(GRID["metrics"])
     for values in samples.values():
         if (not isinstance(values, list) or len(values) != 4
@@ -137,6 +139,8 @@ def test_coverage_dimensions():
     assert observation(None) == "NOT RUN"
     for field in ("samples", "audit", "coverage"):
         trial = cell()
+        trial[field] = None
+        assert observation(trial) == "UNKNOWN"
         del trial[field]
         assert observation(trial) == "UNKNOWN"
     for domain in GRID["coverage"]:

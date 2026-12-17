@@ -147,19 +147,24 @@ def test_duplicate_or_inconsistent_original():
     assert reconcile(rows, deepcopy(rows)) == "FROZEN"
 
 
-def journal(route):
-    # Static projection of a LOST prefix. ACK.sequence never determines log position.
+def journal(route, fill=None):
+    # Static projection of a single-order prefix. ACK.sequence never determines log position.
     row = links(route)
     accepted = dict(ticket=row["ticket"], order_id=row["grant_ref"], position=7)
-    fill = read(f"join/{route}-LOST.json", INPUTS["plans"][f"{route}-LOST"])
+    if fill is None:
+        fill = read(f"join/{route}-LOST.json", INPUTS["plans"][f"{route}-LOST"])
     records = [dict(position=i, kind="MARKER", content=None) for i in range(1, 7)]
     records += [dict(position=7, kind="ACCEPTED", content=accepted),
-                dict(position=8, kind="MATCH", content=fill),
-                dict(position=9, kind="BARRIER", content=3)]
+                dict(position=8, kind="MATCH", content=fill)]
     stock = STOCKS[route]
     remaining = stock["sim02_order_digest_input"]["qty"] - fill["qty_delta"]
     cash = stock["cash_minor"] - fill["price_minor"] * fill["qty_delta"]
-    values = [[accepted], [[row["mapping"], remaining]], [fill], [],
+    cancelled = fill.get("scenario", "").endswith("-CANCEL")
+    status = "FILLED" if remaining == 0 else "CANCELLED" if cancelled else "OPEN"
+    if status != "OPEN":
+        records.append(dict(position=9, kind="STATUS", content=status))
+    records.append(dict(position=len(records) + 1, kind="BARRIER", content=3))
+    values = [[accepted], [[row["mapping"], status, remaining]], [fill], [],
               [[route, fill["qty_delta"]]], [[stock["currency"], cash]], [[stock["currency"], 0]]]
     pages = [dict(stream=s, rows=v, index=0, next=None, prefix=digest(records))
              for s, v in zip(STREAMS, values, strict=True)]
@@ -168,10 +173,12 @@ def journal(route):
 
 
 def inspect_cut(source, before, candidate, earliest_barrier):
-    if not candidate.get("acceptance"):
+    if not candidate or not candidate.get("acceptance"):
         return "MISSING_ACCEPTANCE"
     if candidate["acceptance"] != source["records"][6]["content"]:
         return "ACCEPTANCE_MISMATCH"
+    if set(candidate) != set(source) or not candidate.get("records") or not candidate.get("pages"):
+        return "FROZEN"
     records = candidate["records"]
     if (len(records) != len(before) + 1 or records[:-1] != before
             or records[-1]["kind"] != "BARRIER" or candidate["head"] != digest(records)
@@ -194,12 +201,16 @@ def test_fresh_order_cut(route):
     prefix = source["records"][:-1]
     assert inspect_cut(source, prefix, deepcopy(source), 9) == "ORDER_ONLY"
     assert inspect_cut(source, source["records"], source, 9) == "FROZEN"  # rollback
+    altered = deepcopy(source)
+    altered["records"][0]["kind"] = "ACK"
+    altered["head"] = digest(altered["records"])
+    assert inspect_cut(altered, altered["records"][:-1], altered, 9) == "FROZEN"
     assert inspect_cut(source, prefix, source, 7) == "FROZEN"  # hint covered too early
     assert inspect_cut(source, prefix, dict(source, acceptance=None), 9) == "MISSING_ACCEPTANCE"
     for wrong in (dict(sequence=1), dict(source["acceptance"], position=1),
                   dict(source["acceptance"], order_id=f"O-{route}")):
         assert inspect_cut(source, prefix, dict(source, acceptance=wrong), 9) == "ACCEPTANCE_MISMATCH"
-    for field in ("ticket", "manifest", "head"):
+    for field in ("ticket", "manifest", "head", "pages", "records"):
         assert inspect_cut(source, prefix, dict(source, **{field: None}), 9) == "FROZEN"
 
 
@@ -219,11 +230,15 @@ def test_even_rehashed_pages_need_current_source(stream, fault):
     assert inspect_cut(source, source["records"][:-1], copy, 9) == "FROZEN"
 
 
-def compare_execution(seen, projection, proof):
+def compare_execution(seen, projection, source, copy):
+    proof = inspect_cut(source, source["records"][:-1], copy, len(source["records"]))
     if proof != "ORDER_ONLY":
         return proof
-    key = (*SCOPE, projection["execution_id"])
     body = digest({k: v for k, v in projection.items() if k not in ("event_id", "report_id")})
+    if (source["ticket"] != links(projection["route"])["ticket"]
+            or body != digest(source["records"][7]["content"])):
+        return "FROZEN"
+    key = (*SCOPE, projection["execution_id"])
     if key in seen:
         return "REPLAY" if seen[key] == body else "EXECUTION_CONFLICT"
     seen[key] = body
@@ -240,22 +255,26 @@ def test_x1_across_markets_in_one_scope(routes):
         # Retain only X, quantity, price and sequence from the two separate experiments.
         projection = {k: raw[k] for k in ("execution_id", "qty_delta", "price_minor", "sequence")}
         projection.update(route=route, event_id="E-" + route, report_id="M-" + route)
-        source = journal(route)
-        prefix = source["records"][:-1]
+        # A separate symbolic order cut of this projection, never the raw SIM-02 ACK.
+        economic = {k: v for k, v in projection.items() if k not in ("event_id", "report_id")}
+        source = journal(route, economic)
         for bad, reason in [(None, "MISSING_ACCEPTANCE"), (dict(sequence=1), "ACCEPTANCE_MISMATCH")]:
-            result = inspect_cut(source, prefix, dict(source, acceptance=bad), 9)
-            assert compare_execution(seen, projection, result) == reason
+            copy = dict(source, acceptance=bad)
+            assert compare_execution(seen, projection, source, copy) == reason
             assert len(seen) == index
         # Isolated key comparison only. No claim that the #14 sources share an acceptance.
+        copy = deepcopy(source)
+        changed = dict(projection, price_minor=projection["price_minor"] + 1)
+        assert compare_execution(seen, changed, source, copy) == "FROZEN"
         before = seen.copy()
         expected = "EXECUTION_CONFLICT" if index else "FIRST"
-        assert compare_execution(seen, projection, "ORDER_ONLY") == expected
+        assert compare_execution(seen, projection, source, copy) == expected
         if index:
             assert seen == before
         else:
             for suffix in ("", "-D"):
                 alias = dict(projection, event_id="E-" + route + suffix, report_id="M-" + route + suffix)
-                assert compare_execution(seen, alias, "ORDER_ONLY") == "REPLAY"
+                assert compare_execution(seen, alias, source, copy) == "REPLAY"
     assert list(seen) == [(*SCOPE, "X1")]
 
 
@@ -276,9 +295,13 @@ def test_two_orders_shared_account(scenario):
         currency = stock["currency"]
         cash[currency] = stock["cash_minor"]
         holds[currency] = order["qty"] * order["price_minor"]
-        for suffix in ("", "", "-D"):
+        source = journal(route, plan)
+        copy = deepcopy(source)
+        for suffix, expected in (("", "FIRST"), ("", "REPLAY"), ("-D", "REPLAY")):
             alias = dict(plan, event_id="E-" + key + suffix, report_id="M-" + key + suffix)
-            if compare_execution(executions, alias, "ORDER_ONLY") == "FIRST":
+            outcome = compare_execution(executions, alias, source, copy)
+            assert outcome == expected
+            if outcome == "FIRST":
                 cash[currency] -= plan["qty_delta"] * plan["price_minor"]
                 holds[currency] -= plan["qty_delta"] * order["price_minor"]
     assert len(executions) == 2
@@ -341,3 +364,24 @@ def test_status_and_order_cut_cannot_release():
         assert releases([partial], terminal) == ("FROZEN", {})
     assert releases([hk, hk], terminal) == ("PENDING", {"HK-S": 200000})
     assert releases([hk, hk, us, us], terminal) == ("COMPLETE", {"HK-S": 200000, "US-S": 6000})
+
+
+def recovery(original, reader, age_ms):
+    # Age is measured from the immutable claim, even if the current lease changed.
+    identity = ("instance", "generation", "ref")
+    if not reader or any(original[k] != reader.get(k) for k in identity):
+        return "NEEDS_REVIEW" if age_ms >= 30000 else "UNKNOWN", ()
+    return ("NEEDS_REVIEW", ()) if age_ms >= 30000 else ("UNKNOWN", (original["ref"],))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("field", ["instance", "generation", "ref"])
+def test_no_read_of_substitute_or_extension_by_new_lease(route, field):
+    claim = links(route)["attempt"]
+    reader = dict(claim, lease=dict(claim["lease"], epoch=2))
+    wrong = dict(reader, **{field: "substitute"})
+    for age in (20000, 29999):
+        assert recovery(claim, wrong, age) == ("UNKNOWN", ())
+        assert recovery(claim, reader, age) == ("UNKNOWN", (claim["ref"],))
+    for source in (reader, wrong, None):
+        assert recovery(claim, source, 30000) == ("NEEDS_REVIEW", ())
