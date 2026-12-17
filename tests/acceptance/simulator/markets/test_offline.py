@@ -46,8 +46,11 @@ def observe(account, request):
     after = account.step()
     report(request.node.name, calls=hits, before=before, after=after)
     assert before["balances"] == after["balances"]
-    assert not hits
-    if "MIMIC" not in request.node.name:
+    if "MIMIC" in request.node.name:
+        assert hits == ["backend.core.markets.stocks.apply"]
+        assert [r["code"] for r in account.audit()] == ["MISSING_ACCEPTANCE"]
+    else:
+        assert not hits
         assert before == after and not account.audit()
 
 
