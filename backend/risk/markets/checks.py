@@ -13,7 +13,8 @@ from backend.options.market import preview_market
 from backend.risk.model import Exposure, Limits, Mandate, Portfolio, Session
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
-_ROLES = {"PREVIEW": "RISK", "ENTRY": "RISK", "CALL": "EXECUTOR",
+_ROLES = {"PREVIEW": "RISK", "ENTRY": "RISK", "T1": "RISK",
+          "T2": "EXECUTOR", "CALL": "EXECUTOR", "H3": "LOCAL_SIM",
           "CANCEL": "RECOVERY", "RECONCILE": "RECOVERY"}
 
 
