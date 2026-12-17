@@ -1,7 +1,7 @@
 """One trusted local source, one serial history per stock, one execution namespace."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from threading import RLock
 from uuid import uuid4
 
@@ -28,6 +28,11 @@ class _Journal:
     pending: bool = False
     revision: int = 0
     current: bool = False
+
+    def stage(self):
+        """Share only immutable inputs and previously committed rows."""
+        return replace(self, gateway=self.gateway._stage(), records=self.records.copy(),
+                       events=self.events.copy(), fills=self.fills.copy())
 
     def append(self, kind, identity, content):
         self.records.append(record(len(self.records) + 1, kind, identity, content))
@@ -133,8 +138,11 @@ class Source:
         with self.lock:
             require(type(ticket) is dict and ticket.get("instance") == self.instance_id
                     and ticket.get("generation") == self.generation, "SOURCE_CHANGED")
-            ref = ticket["ref"]
+            ref = ticket.get("ref")
             b = self._bound(ref)
+            require((ticket.get("environment"), ticket.get("account_id")) == DOMAIN
+                    and ticket.get("route") == b.config.route and ticket.get("intent_id") == ref,
+                    "SCOPE_MISMATCH")
             counts = self._counts[ref]
             counts["calls"] += 1
             require(ref not in self._attempted, "ALREADY_ATTEMPTED")
@@ -200,6 +208,7 @@ class Source:
             # Never qualify X by contract, route or order. SIM-02 checks exact replay economics.
             for other in self._journals.values():
                 require(other is j or execution_id not in other.fills, "EXECUTION_CONFLICT")
+            j = j.stage()
             raw = j.gateway.match(self, ref, execution_id, qty, price_minor)
             if execution_id not in j.fills:
                 fill = dict(ticket=a.ticket, order_id=a.order_id, execution_id=execution_id,
@@ -209,29 +218,32 @@ class Source:
                 j.append("MATCH", execution_id, fill)
                 j.fills[execution_id] = fill
                 j.events.append(raw)
-                self._counts[ref]["fills"] += 1
                 if sum(f["qty_delta"] for f in j.fills.values()) == j.proof.origin["qty"]:
                     j.status, j.pending = "FILLED", False
                     j.append("STATUS", a.order_id, j.status)
+                self._journals[ref] = j
+                self._counts[ref]["fills"] += 1
             return raw
 
     def cancel(self, ref):
         with self.lock:
-            j = self._get(ref)
+            j = self._get(ref).stage()
             raw = j.gateway.cancel(self, ref)
             if not j.pending:
                 j.pending, j.current = True, False
                 j.events.append(raw)
+                self._journals[ref] = j
             return raw
 
     def confirm_cancel(self, ref):
         with self.lock:
-            j = self._get(ref, offline=True)
+            j = self._get(ref, offline=True).stage()
             raw = j.gateway.confirm_cancel(self, ref)
             if j.pending:
                 j.pending, j.status = False, "CANCELLED"
                 j.events.append(raw)
                 j.append("STATUS", j.accepted.order_id, j.status)
+                self._journals[ref] = j
             return raw
 
     def verify(self, ref, callback):
@@ -263,8 +275,11 @@ class Source:
     def complete(self, ref, cut, revision):
         with self.lock:
             j = self._get(ref)
-            return (j.current and type(cut) is Snapshot and positive(revision)
-                    and revision == j.revision and digest(asdict(cut)) == digest(asdict(j.snapshot())))
+            try:
+                return (j.current and type(cut) is Snapshot and positive(revision)
+                        and revision == j.revision and digest(asdict(cut)) == digest(asdict(j.snapshot())))
+            except (TypeError, ValueError):
+                return False
 
     def evidence(self, ref):
         """Independent order read. Sequence numbers index events only, never records."""

@@ -234,6 +234,14 @@ def test_two_markets(lab, case):
             assert s.complete_account(cut)
     for counts in s.counts().values():
         assert all(counts[k] == 1 for k in ("calls", "guards", "submissions", "acceptances", "fills"))
+    for t in trials:
+        data = s.evidence(t.ref)
+        print("SIM03-EVIDENCE", encode(dict(
+            case=case, ref=t.ref, instance=data["instance"], scope=data["scope"],
+            version=data["version"], proof=asdict(data["proof"]), accepted=asdict(data["accepted"]),
+            records=data["records"], raw_hex=[e.hex() for e in data["events"]],
+            lost_ack=data["lost_ack"], confirmations=t.facts("confirmation"),
+            counts=s.counts()[t.ref], account=cut)).decode())
 
 
 @pytest.mark.parametrize("first", [0, 1])
@@ -365,3 +373,72 @@ def test_wrong_source_zero_reads_and_timeout(lab):
         t.now = shift(t.now, 1)
         assert restarted.recover() == "NEEDS_REVIEW"
     assert before == other.counts() and s.counts()[t.ref]["calls"] == 1
+
+
+def test_interrupted_match_never_exposes_partial_publication(lab, monkeypatch):
+    from backend.simulator.markets import journal
+
+    s, (t, _) = lab()
+    assert t.oms.dispatch(t.lease) == "ACCEPTED"
+    ref = t.ref
+    original = s.evidence(ref)
+    append = journal.record
+
+    def interrupt(position, kind, identity, content):
+        if kind == "STATUS":
+            raise InterruptedError
+        return append(position, kind, identity, content)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "record", interrupt)
+        with pytest.raises(InterruptedError):
+            s.match(ref, "X1", 10, 1000)
+    assert s.evidence(ref) == original and s.counts()[ref]["fills"] == 0
+    with pytest.raises(ValueError, match="SEQUENCE_INVALID"):
+        s.replay(ref, (2,))
+    s.match(ref, "X2", 4, 999)
+    s.match(ref, "X3", 6, 1000)
+    assert t.oms.recover() == "FILLED"
+    assert s.counts()[ref]["fills"] == len(t.facts("fill")) == 2
+    assert t.facts("confirmation")[0]["pages"][5]["rows"] == [["USD", 90004]]
+
+
+@pytest.mark.parametrize("field", ["instance", "generation", "account_id", "environment", "route",
+                                   "authorization_id", "attempt"])
+def test_ticket_must_be_original(lab, monkeypatch, field):
+    s, (t, _) = lab()
+    submit = s.submit
+
+    def changed(ticket, guard):
+        ticket[field] = "other"
+        return submit(ticket, guard)
+
+    monkeypatch.setattr(s, "submit", changed)
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    assert s.lookup(t.ref) is None and s.counts()[t.ref]["submissions"] == 0
+
+
+def test_revocation_in_guard_prevents_submission(lab, monkeypatch):
+    s, (t, _) = lab()
+    submit = s.submit
+
+    def revoke(ticket, guard):
+        t.ctx = replace(t.ctx, revoked=True)
+        return submit(ticket, guard)
+
+    monkeypatch.setattr(s, "submit", revoke)
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    assert t.stages == ["T1", "T2", "CALL", "H3"]
+    assert s.counts()[t.ref]["guards"] == 1 and s.counts()[t.ref]["submissions"] == 0
+    assert not t.facts("mapping") and not t.facts("release")
+
+
+def test_replay_cannot_reenter_guard_or_replace_mapping(lab):
+    s, (t, _) = lab()
+    assert t.oms.dispatch(t.lease) == "ACCEPTED"
+    accepted = s.lookup(t.ref)
+    with pytest.raises(ValueError, match="ALREADY_ATTEMPTED"):
+        s.submit(accepted.ticket, lambda: pytest.fail("second guard"))
+    assert s.lookup(t.ref) == accepted
+    counts = s.counts()[t.ref]
+    assert counts["calls"] == 2 and counts["acceptances"] == counts["submissions"] == 1
