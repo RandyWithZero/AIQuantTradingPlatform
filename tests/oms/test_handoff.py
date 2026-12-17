@@ -291,3 +291,138 @@ def test_claimed_deadline(lab, route, case, monkeypatch):
         assert result == ("UNKNOWN" if ms < 30000 else "NEEDS_REVIEW")
         assert view["state"]["since"] == start and counts["barriers"] == 0
         t.retained(route)
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("step", ["T1", "RECEIVE", "T2", "CALL"])
+def test_commit_reply_lost(lab, route, step):
+    t = lab()
+    req = t.inputs[route].request
+    o = t.open(route)
+    uncertain = t.open(route, Disconnect(t.db, 2 if step == "CALL" else 1))
+    if step == "T1":
+        assert uncertain.intake(req) == "COMMIT_UNKNOWN/PENDING"
+        assert o.intake(req) == "REPLAY"
+        assert t.account.issuer.counts.reservations == 1
+    elif step == "RECEIVE":
+        assert o.intake(req) == "CREATED"
+        assert uncertain.receive(req.intent_id) == "COMMIT_UNKNOWN/READY"
+        assert o.receive(req.intent_id) == "ACK"
+    else:
+        t.ready(route)
+        assert uncertain.dispatch(t.lease[route]) == (
+            "COMMIT_UNKNOWN/OPEN" if step == "CALL" else "COMMIT_UNKNOWN/UNKNOWN")
+        assert o.dispatch(t.lease[route]) == "NOT_READY"
+        if step == "T2":
+            t.retained(route)
+            assert t.source.counts()[req.intent_id]["calls"] == 0
+        else:
+            t.once(route)
+    assert t.view(route)["state"]["reserved"] == FULL[route]
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("stage", ["T2", "CALL", "H3"])
+def test_revoked(lab, route, stage):
+    t = lab()
+    o = t.ready(route)
+    t.override[stage] = {"revoked": True}
+    assert o.dispatch(t.lease[route]) == ("RISK_HOLD" if stage == "T2" else "UNKNOWN")
+    t.retained(route)
+    counts = t.source.counts()[t.join[route]["intent"]]
+    assert counts["calls"] == int(stage == "H3") and counts["submissions"] == 0
+    assert o.dispatch(t.lease[route]) == "NOT_READY"
+
+
+@pytest.mark.parametrize("route", STOCKS)
+def test_wrong_source_and_missing_pages(lab, route, monkeypatch):
+    t = lab("LOST")
+    s, ref = t.source, t.join[route]["intent"]
+    assert t.ready(route).dispatch(t.lease[route]) == "UNKNOWN"
+    t.match(route)
+    wrong = Account(s.generation, list(t.inputs.values()), t.now.__getitem__)
+    with t.connect() as db:
+        o = wrong.open(db, route, lambda *_: pytest.fail("no authority"), t.connect)
+        before = wrong.source.counts()
+        assert o.recover() == "UNKNOWN" and wrong.source.counts() == before
+        t.retained(route)
+    s.reconnect(ref)
+    query = s.query
+    for i in range(7):
+        def missing(ref, revision):
+            cut = query(ref, revision)
+            assert s.complete(ref, cut, revision)
+            cut.pages.pop(i)
+            cut.manifest["hashes"] = [digest(p) for p in cut.pages]
+            return cut
+
+        with monkeypatch.context() as patch:
+            patch.setattr(s, "query", missing)
+            assert t.restart(route) == "UNKNOWN"
+        t.retained(route)
+    assert s.counts()[ref]["barriers"] == 7
+    t.db.execute("ALTER TABLE oms_fact ADD CONSTRAINT interrupt CHECK(kind NOT LIKE '%:confirmation')")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        t.open(route).recover()
+    t.db.execute("ALTER TABLE oms_fact DROP CONSTRAINT interrupt")
+    t.retained(route)
+    old = s.head(ref)
+    assert t.restart(route) == "OPEN"
+    assert t.view(route)["state"]["watermark"] == old.position + 1
+    assert len(t.view(route)["facts"]["fill"]) == 1 and s.counts()[ref]["barriers"] == 9
+
+
+@pytest.mark.parametrize("route", STOCKS)
+def test_early_report(lab, route):
+    from backend.oms.proof import verify_cut
+
+    t = lab("LOST")
+    o = t.ready(route)
+    s, p = t.source, t.join[route]
+    ref, x = p["intent"], p["execution_id"]
+    assert o.dispatch(t.lease[route]) == "UNKNOWN"
+    s.reconnect(ref)
+    hint = dict(event_id="E", report_id="R", fill={"execution_id": x})
+    assert o.notify(hint) == "QUARANTINE"
+    assert "delivery" not in t.view(route)["facts"]
+    before = s.query(ref, 20)
+    t.match(route)
+    after = s.query(ref, 21)
+    fill = s.evidence(ref)["fills"][x]
+    original = t.view(route)["facts"]["origin"]["one"]
+    args = after, original, asdict(s.lookup(ref)), 21, None
+    with pytest.raises(ValueError, match="CALLBACK_BEFORE_MATCH"):
+        verify_cut(*args, {x: (19, 0, digest(fill))})
+    assert verify_cut(*args, {x: (21, before.watermark, digest(fill))})[0] == "OPEN"
+    t.retained(route)
+
+
+@pytest.mark.parametrize("route", STOCKS)
+def test_collisions_and_damaged_consumption(lab, route):
+    t = lab()
+    o = t.ready(route)
+    request = t.inputs[route].request
+    for field in ("key", "intent_id", "quote"):
+        assert o.intake(replace(request, **{field: b"{}" if field == "quote" else "other"})) == "INTENT_CONFLICT"
+    assert t.account.issuer.counts.authorizations == 1
+    assert o.dispatch(t.lease[route]) == "ACCEPTED"
+    t.db.execute("DELETE FROM oms_fact WHERE kind=%s", (route + ":consumption",))
+    assert o.recover() == "HISTORY_DAMAGED"
+    with pytest.raises(ValueError, match="HISTORY_DAMAGED"):
+        evidence(t.db)
+    assert t.source.counts()[request.intent_id]["lookups"] == 0
+
+
+@pytest.mark.parametrize("route", STOCKS)
+def test_rollback_after_claim(lab, route):
+    t = lab()
+    o = t.ready(route)
+    t.db.execute("ALTER TABLE oms_fact ADD CONSTRAINT interrupt CHECK(kind NOT LIKE '%:attempt')")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        o.dispatch(t.lease[route])
+    t.db.execute("ALTER TABLE oms_fact DROP CONSTRAINT interrupt")
+    # The one-process issuer remembers the proposal. A DB rollback cannot silently re-arm it.
+    assert o.dispatch(t.lease[route]) == "RISK_HOLD"
+    assert not {"attempt", "consumption", "release"} & t.view(route)["facts"].keys()
+    assert t.source.counts()[t.join[route]["intent"]]["calls"] == 0
+    t.retained(route)

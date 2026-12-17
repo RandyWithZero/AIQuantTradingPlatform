@@ -5,10 +5,10 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 
 from backend.data.outbox import SCOPE, digest
-from backend.risk.markets.issuance import Clearance, Locked, Source as Identity, Submission
+from backend.risk.markets.issuance import Clearance, Issuance, Locked, Source as Identity, Submission
 from backend.risk.markets.issuer import StockIssuer
 from backend.simulator.markets.evidence import Config, STOCKS
-from backend.simulator.markets.handoff import Binding, Handoff
+from backend.simulator.markets.handoff import Binding, Handoff, check_handoff, mark
 from backend.simulator.markets.journal import Source
 
 from . import store
@@ -21,6 +21,8 @@ class _Stage:
     tx: store.Locked
     route: str
     read: object
+    source: dict
+    issued: Issuance | None = None
     fence: object = None
     ticket: dict | None = None
     call: Clearance | None = None
@@ -69,6 +71,7 @@ class Account:
         require(set(self._inputs) == set(STOCKS), "ROUTE_MISMATCH")
         bindings = [Binding(Config(*SCOPE, False, False, route), s.order, s.request, fault)
                     for route, s in self._inputs.items()]
+        self._bindings = {b.config.route: b for b in bindings}
         self._clock = clock
         self._active = ContextVar("oms_stage")
         self.source = Source(generation, bindings, self._handoff, clock)
@@ -181,7 +184,7 @@ def _verify_account(account, cut):
 
 
 class _Orders(Orders):
-    _preflight = Orders._preflight | {"issuance", "risk", "call"}
+    _preflight = Orders._preflight | {"issuance", "submission", "risk", "call"}
 
     def __init__(self, account, db, route, read, reconnect):
         self._account, self._route, self._read = account, route, read
@@ -199,13 +202,27 @@ class _Orders(Orders):
             tx = store.order_view(account, route)
             if action in ("T1", "T2", "CALL"):
                 stack.enter_context(lab.source.lock)
-            active = _Stage(tx, route, self._read)
+            active = _Stage(tx, route, self._read, account.state["source"])
             token = lab._active.set(active)
             try:
                 yield tx
             finally:
                 lab._active.reset(token)
             store.merge_order(account, route, tx)
+
+    def _check_source(self, tx):
+        super()._check_source(tx)
+        active = self._account._active.get()
+        require(active.source == asdict(_identity(self.source)), "SOURCE_CHANGED")
+
+    def _record_origin(self, tx, original):
+        issued = self._account._active.get().issued
+        require(issued.original_hash == digest(original), "ISSUANCE_MISMATCH")
+        super()._record_origin(tx, original)
+        tx.add("issuance", asdict(issued))
+        risk = self._sub.risk
+        tx.add("submission", dict(risk=dict(asdict(risk), raw=risk.raw.decode()),
+                                  order=dict(asdict(self._sub.order), raw=self._sub.order.raw.decode())))
 
     def _validate_input(self, request):
         super()._validate_input(request)
@@ -225,7 +242,7 @@ class _Orders(Orders):
         require(clearance.observation.now == self.clock(), "CLOCK_UNTRUSTED")
         if stage == "T1":
             require(result.audit.primary == "SIM_ISSUED", "ISSUANCE_MISSING")
-            tx.add("issuance", asdict(issued))
+            active.issued = issued
         else:
             require(issued.digest() == digest(tx.get("issuance")), "ISSUANCE_MISMATCH")
         if stage == "CALL":
@@ -239,9 +256,12 @@ class _Orders(Orders):
 
     def _submit(self, ticket, guard):
         self._account._active.get().ticket = ticket
-        return super()._submit(ticket, guard)
+        result = super()._submit(ticket, guard)
+        grant = self._account._active.get().call.grant
+        require(result.order_id == grant.digest(), "GRANT_MISMATCH")
+        return result
 
-    def _verify_source(self, tx, accepted, cut, fills):
+    def _verify_source(self, tx, accepted, cut, fills, before, after):
         ref = accepted["ticket"]["ref"]
         original = self.source.evidence(ref)
         proof = original["proof"]
@@ -257,13 +277,25 @@ class _Orders(Orders):
                 and digest(proof.consumption) == digest(tx.get("consumption"))
                 and digest(original["records"]) == digest(cut.records)
                 and digest(original["fills"]) == digest(fills), "SOURCE_MISMATCH")
+        # Verify the actual six markers against the independent, retained H3 read.
+        expected = []
+        binding = self._account._bindings[self._route]
+        mark(expected, "BOUND", [SCOPE, "LOCAL_SIM", self._instance, original["generation"],
+                                 ref, self._route, binding.order.digest()])
+        check_handoff(binding, accepted["ticket"], proof, proof.review.now, expected)
+        events = original["events"]
+        require(expected == cut.records[:6] and events
+                and events == self.source.replay(ref, tuple(range(1, len(events) + 1))),
+                "SOURCE_MISMATCH")
+        self._check_source(tx)
         account = store.committed(tx.db)
         for other in STOCKS:
             if other != self._route:
                 prior = store.order_view(account, other).facts.get("fill", {})
                 require(not fills.keys() & prior.keys(), "EXECUTION_CONFLICT")
         # Source originals survive a rolled-back CALL. Preserve their provenance.
-        tx.add("source", dict(proof=asdict(proof), events=[e.decode() for e in original["events"]],
+        tx.add("source", dict(before=asdict(before), after=asdict(after), proof=asdict(proof),
+                              events=[e.decode() for e in events],
                               lost_ack=original["lost_ack"]), str(cut.watermark))
 
     def _settle(self, tx, status, remainder, watermark):

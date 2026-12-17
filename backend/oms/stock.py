@@ -137,6 +137,9 @@ class Orders:
     def _validate_input(self, request):
         require(type(request) is Request, "INVALID_INTENT")
 
+    def _record_origin(self, tx, original):
+        tx.add("origin", original)
+
     @_resolve_disconnect
     def intake(self, request):
         with self._locked(self.db, "T1") as tx:
@@ -162,7 +165,7 @@ class Orders:
                 original = validate(request, obs)
             except _BAD as exc:
                 return tx.outcome(str(exc) if type(exc) is ValueError else "INVALID_INPUT")
-            tx.add("origin", original)
+            self._record_origin(tx, original)
             tx.add("outbox", _binding(original))
             tx.state.update(status="PENDING", reserved=obs.approval.amount_minor)
             return tx.outcome("CREATED")
@@ -297,6 +300,8 @@ class Orders:
         with ExitStack() as stack, self._locked(self.db, "REPORT") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
+            if tx.state["status"] == "NEEDS_REVIEW":
+                return tx.outcome("NEEDS_REVIEW")
             try:
                 ticket = _ticket(tx)
                 ref = ticket["ref"]
@@ -372,9 +377,10 @@ class Orders:
                                                       revision, prior, bounds)
                 require(self.source.complete(ref, cut, revision) is True, "STALE_CUT")
                 self._check_source(tx)
-                verify_append(before, self.source.head(ref), ticket, cut.records)
-                self._verify_source(tx, accepted, cut, fills)
+                after = self.source.head(ref)
+                verify_append(before, after, ticket, cut.records)
                 self._check_source(tx)
+                self._verify_source(tx, accepted, cut, fills, before, after)
             except _BAD:
                 return tx.hold("UNKNOWN", now)
             if not tx.get("mapping"):
@@ -388,7 +394,7 @@ class Orders:
             # Reconciliation alone never grants permission to unfreeze.
             return tx.outcome(status)
 
-    def _verify_source(self, tx, accepted, cut, fills):
+    def _verify_source(self, tx, accepted, cut, fills, before, after):
         """The paired coordinator additionally verifies the SIM-03 originals."""
 
     def _settle(self, tx, status, remainder, watermark):
