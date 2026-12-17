@@ -41,3 +41,34 @@ for route in ("US-C", "US-P", "HK-C", "HK-P"):
 逐行期望和压力价格见 `fixtures/synthetic/option-lifecycle/expected.json`。压力损益为末现金减初始现金加末股数乘给定股价，不改变既定历史。调整 PUT 先指派两张，冲回后改为一张。资金不足按每一步检查，即使末余额可能为正也要隔离。单改乘数或交割物的敏感性只在纯算术层验证，改动固定条款的快照仍拒绝。
 
 执行 `python -m pytest tests/option_lifecycle -vv -rs -p no:cacheprovider`，加 `-s` 查看逐行期望、实测、拒因和本线程其他后端调用数。再以完整仓库导出运行全套。观测只覆盖同步 Python 调用。跨模块恢复、交易账与持仓零增量须另行联测。回退先停用新增读取方和下游写入，冻结未决，保留原始证据，独立提交回退 PR。v1 与 market-v2 原件不变。
+
+## 只读原件与事件索引 1.0.0
+
+`backend.options.lifecycle.index` 只读上面四条历史及原始持仓文件，沿用同一个
+`ctx`。入口每次先核对模拟域和权限，再按指定路由读取固定文件、核对原字节 SHA-256
+并执行完整的 `replay`。缺件报 `ORIGINAL_MISSING`，包括换行在内的任何字节变化均报
+`ORIGINAL_MISMATCH`。只读日志或独立试算可取相同原件，试算方须自行核算。
+
+```python
+from backend.options.lifecycle.index import read_index, verify_pages
+
+source = read_index(route="HK-P", context=ctx)
+positions = json.loads(source.positions_raw)
+history = json.loads(source.history_raw)
+for raw in source.pages:
+    page = json.loads(raw)
+    assert positions[page["route"]]["contract_id"] == page["contract_id"]
+    assert history["events"][page["sequence"] - 1] == page["event"]
+
+# 按独立日志重读的顺序传入各页，包括恢复时重投的已存前缀。
+checked = verify_pages(source.pages[:5] + source.pages, route="HK-P", context=ctx)
+assert checked.projection.rows == source.projection.rows
+```
+
+- `positions_raw`、`history_raw` 保留原文件字节。每个 `pages` 元素是独立的 ASCII JSON 字节串，键排序、无空白或尾换行。原件路径和摘要为 `position_file`、`position_file_sha256`、`file`、`file_sha256`。两处 JSON Pointer 分别为 `position_pointer` 和 `pointer`。规范持仓和计划摘要分别为 `position_sha256` 和 `plan_sha256`，沿用原算法。
+- `evidence_version` 为 1.0.0，`schema_version` 为 2.0.0，`format` 为 option-history-1。页内保留来源、模拟域、路由、市场、品种、场所、合约、币种、日历和 trace。每条历史独立编号，`sequence` 从 1 起，`count` 为总页数。原事件放在 `event`，保留 `id`、`kind`、`qty`、生效时间 `at` 和原有的 `target`，不补引用。投影按相同序号和 ID 逐行核对，只有原件和页可供恢复。禁止将投影余额、trace 或计划摘要用作授权或单独判重。
+- `verify_pages` 从头比对全量日志。已核页的逐字节重复可出现在任意后续位置，含终态后。未来页提前到达报 `SEQUENCE_INVALID`，尾部短缺报 `PAGE_MISSING`。错版、错路由、同 ID 改文及残损页分别报 `VERSION_INVALID`、`ROUTE_MISMATCH`、`EVENT_CONFLICT`、`PAGE_INVALID`。首错抛出 `PageRejected`，保留去重后的已核页 `prefix`、对照原页 `expected` 和来件 `incoming`。调用方保存原日志，隔离冲突，补证后从头复核。没有执行器、持久化游标或部分试算输出。
+- 两地 CALL 各 4 页，PUT 各 9 页。PUT 第 5 页冲回第 4 页，第 6 页重新指派一张，三页都要保留。原 OMS 的 offline-history-1 仅含两条 PUT 历史，各 5 项。原 Core 的 OFFLINE_SAMPLE 为独立试算，HK-C 单张 50 股后冲回。两者均不得拼入本索引。此处 HK-C 第 4 页仍为两张共 100 股。
+
+运行 `python -m pytest tests/option_lifecycle/test_event_index.py -vv -s -p no:cacheprovider`，
+`STEP` 依次列出页面、原基准和本次试算。完整性核验不覆盖日志持久化、独立账务复算或跨进程交易零增量。
