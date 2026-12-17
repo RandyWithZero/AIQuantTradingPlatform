@@ -1,5 +1,6 @@
 """ADR 0004. Compare static evidence only. No grants, writers or executable orders."""
 from copy import deepcopy
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -87,11 +88,12 @@ def test_four_distinct_preimages(route):
 def links(route):
     # Opaque record locators in a disjoint test namespace, never an Approval or Grant.
     stock = STOCKS[route]
-    origin = dict(scope=SCOPE, ref=stock["oms_request"]["intent_id"],
+    origin = dict(scope=SCOPE.copy(), ref=stock["oms_request"]["intent_id"],
                   key=stock["oms_request"]["key"], **hashes(stock))
     issue = dict(origin=origin, decision=f"risk/{route}/1", authorization=f"risk/{route}/2",
                  reservation=f"risk/{route}/3", risk_version=stock["risk_version"])
-    attempt = dict(issue=digest(issue), id=f"journal/{route}/1", lease=stock["lease"],
+    attempt = dict(issue=digest(issue), id=f"journal/{route}/1", lease=stock["lease"].copy(),
+                   claimed_at=stock["clock"],
                    instance=f"sim/{route}", generation="g1", ref=origin["ref"])
     return dict(issue=issue, attempt=attempt,
                 consumption=dict(authorization=issue["authorization"], consumed_by=attempt["id"]),
@@ -99,22 +101,24 @@ def links(route):
                 review_ref=f"source/{route}/review", mapping=origin["ref"])
 
 
+# A fixed, independent input for each synthetic issuer record. No returned mutable
+# row shares a scope or lease with these inputs. Compare complete, typed JSON so
+# a blank ID, plan label or recomputed chain cannot replace a pinned reference.
+ISSUANCES = frozenset(digest(links(route)) for route in ROUTES)
+
+
 def reconcile(originals, copies):
-    # Exactly two originals per group. Replays can only repeat the *whole* association.
-    if len(originals) != 2 or len(copies) != 2:
+    if not all(isinstance(rows, list) and len(rows) == len(ROUTES) for rows in (originals, copies)):
         return "FROZEN"
-    for field in ("authorization", "reservation", "decision"):
-        if len({row["issue"][field] for row in originals}) != 2:
-            return "FROZEN"
-    if len({row["attempt"]["id"] for row in originals}) != 2:
+    fingerprints = list(map(digest, originals))
+    if set(fingerprints) != ISSUANCES or fingerprints != list(map(digest, copies)):
         return "FROZEN"
-    for row, copy in zip(originals, copies):
-        a, issue = row["attempt"], row["issue"]
-        if (digest(row) != digest(copy) or a["issue"] != digest(issue)
-                or row["ticket"] != digest(a) or a["ref"] != row["mapping"]
-                or a["ref"] != issue["origin"]["ref"] or issue["origin"]["scope"] != SCOPE
+    for row in originals:
+        attempt, issue = row["attempt"], row["issue"]
+        if (attempt["issue"] != digest(issue) or row["ticket"] != digest(attempt)
+                or attempt["ref"] != row["mapping"] or attempt["ref"] != issue["origin"]["ref"]
                 or row["consumption"] != dict(authorization=issue["authorization"],
-                                              consumed_by=a["id"])):
+                                              consumed_by=attempt["id"])):
             return "FROZEN"
     return "CONSISTENT"
 
@@ -147,50 +151,105 @@ def test_duplicate_or_inconsistent_original():
     assert reconcile(rows, deepcopy(rows)) == "FROZEN"
 
 
-def journal(route, fill=None):
-    # Static projection of a single-order prefix. ACK.sequence never determines log position.
+def frozen_fills():
+    """Separate input to the verifier, independent of either observed journal."""
+    for case, checksum in INPUTS["plans"].items():
+        yield read(f"join/{case}.json", checksum)
+    for route in ROUTES:
+        raw = read(f"x1/{route}.fill.json", INPUTS["stocks"][route]["x1_sha256"])
+        yield dict(route=route, execution_id=raw["execution_id"], sequence=raw["sequence"],
+                   price_minor=raw["price_minor"], qty_delta=raw["qty_delta"])
+
+
+def before_query(route, fill):
     row = links(route)
     accepted = dict(ticket=row["ticket"], order_id=row["grant_ref"], position=7)
-    if fill is None:
-        fill = read(f"join/{route}-LOST.json", INPUTS["plans"][f"{route}-LOST"])
     records = [dict(position=i, kind="MARKER", content=None) for i in range(1, 7)]
     records += [dict(position=7, kind="ACCEPTED", content=accepted),
                 dict(position=8, kind="MATCH", content=fill)]
+    order = STOCKS[route]["sim02_order_digest_input"]
+    if fill["qty_delta"] == order["qty"]:
+        records.append(dict(position=9, kind="STATUS", content="FILLED"))
+    elif fill.get("scenario") == f"{route}-CANCEL":
+        records.append(dict(position=9, kind="STATUS", content="CANCELLED"))
+    return records
+
+
+# Record each first-query prefix before any barrier. This is a static input to
+# the exercise. Never recover the prior head by trimming a post-query read.
+PREFIXES = {digest(fill): before_query(fill["route"], fill) for fill in frozen_fills()}
+REVISION = 3
+
+
+def journal(route, fill=None):
+    # Build a candidate, including deliberately faulty MATCH inputs in negative tests.
+    if fill is None:
+        fill = read(f"join/{route}-LOST.json", INPUTS["plans"][f"{route}-LOST"])
+    records = before_query(route, fill)
+    accepted = records[6]["content"]
+    status = records[-1]["content"] if records[-1]["kind"] == "STATUS" else "OPEN"
+    records.append(dict(position=len(records) + 1, kind="BARRIER", content=REVISION))
     stock = STOCKS[route]
     remaining = stock["sim02_order_digest_input"]["qty"] - fill["qty_delta"]
     cash = stock["cash_minor"] - fill["price_minor"] * fill["qty_delta"]
-    cancelled = fill.get("scenario", "").endswith("-CANCEL")
-    status = "FILLED" if remaining == 0 else "CANCELLED" if cancelled else "OPEN"
-    if status != "OPEN":
-        records.append(dict(position=9, kind="STATUS", content=status))
-    records.append(dict(position=len(records) + 1, kind="BARRIER", content=3))
-    values = [[accepted], [[row["mapping"], status, remaining]], [fill], [],
+    values = [[accepted], [[links(route)["mapping"], status, remaining]], [fill], [],
               [[route, fill["qty_delta"]]], [[stock["currency"], cash]], [[stock["currency"], 0]]]
     pages = [dict(stream=s, rows=v, index=0, next=None, prefix=digest(records))
              for s, v in zip(STREAMS, values, strict=True)]
     return dict(records=records, pages=pages, manifest=list(map(digest, pages)),
-                acceptance=accepted, head=digest(records), ticket=row["ticket"])
+                acceptance=accepted, head=digest(records), ticket=accepted["ticket"])
+
+
+def expected_pages(prefix, head):
+    # Reproject the seven streams from the frozen input, including empty final pages.
+    fill = prefix[7]["content"]
+    route = fill["route"]
+    stock = STOCKS[route]
+    snapshot = json.loads(stock["oms_request"]["quote"])["snapshot"]
+    remaining = snapshot["qty"] - fill["qty_delta"]
+    status = prefix[8]["content"] if len(prefix) == 9 else "OPEN"
+    currency = snapshot["binding"]["currency"]
+    balance = stock["cash_minor"] - fill["qty_delta"] * fill["price_minor"]
+    rows = dict(outcomes=[prefix[6]["content"]],
+                orders=[[stock["oms_request"]["intent_id"], status, remaining]],
+                fills=[fill], corrections=[], positions=[[route, fill["qty_delta"]]],
+                balances=[[currency, balance]], unsettled=[[currency, 0]])
+    return [dict(stream=name, rows=rows[name], index=0, next=None, prefix=head)
+            for name in STREAMS]
 
 
 def inspect_cut(source, before, candidate, earliest_barrier):
-    if not candidate or not candidate.get("acceptance"):
+    if not isinstance(candidate, dict) or not candidate.get("acceptance"):
         return "MISSING_ACCEPTANCE"
-    if candidate["acceptance"] != source["records"][6]["content"]:
-        return "ACCEPTANCE_MISMATCH"
-    if set(candidate) != set(source) or not candidate.get("records") or not candidate.get("pages"):
+    if not isinstance(source, dict) or not isinstance(before, list) or len(before) < 8:
         return "FROZEN"
-    records = candidate["records"]
-    if (len(records) != len(before) + 1 or records[:-1] != before
-            or records[-1]["kind"] != "BARRIER" or candidate["head"] != digest(records)
-            or [r["position"] for r in records] != list(range(1, len(records) + 1))
-            or any(r["kind"] != "MARKER" or r["content"] is not None for r in records[:6])
-            or records[6]["kind"] != "ACCEPTED" or candidate["acceptance"]["position"] != 7
-            or candidate["acceptance"]["ticket"] != candidate["ticket"]
-            or not any(r["kind"] == "MATCH" and r["position"] < earliest_barrier for r in records)
-            or [p["stream"] for p in candidate["pages"]] != list(STREAMS)
-            or any(p["next"] is not None for p in candidate["pages"])
-            or candidate["manifest"] != list(map(digest, candidate["pages"]))
-            or digest(source) != digest(candidate)):
+    match = before[7]
+    if not isinstance(match, dict):
+        return "FROZEN"
+    prefix = PREFIXES.get(digest(match.get("content")))
+    if prefix is None or digest(before[:len(prefix)]) != digest(prefix):
+        return "FROZEN"
+    accepted = prefix[6]["content"]
+    if digest(source.get("acceptance")) != digest(accepted):
+        return "FROZEN"
+    if digest(candidate["acceptance"]) != digest(accepted):
+        return "ACCEPTANCE_MISMATCH"
+
+    # These vectors retry the same recovery revision. A rolled-back read may
+    # leave barriers, but no other records, after the pinned economic prefix.
+    watermark = len(before) + 1
+    if type(earliest_barrier) is not int or not len(prefix) < earliest_barrier <= watermark:
+        return "FROZEN"
+    barriers = [dict(position=i, kind="BARRIER", content=REVISION)
+                for i in range(len(prefix) + 1, watermark + 1)]
+    if digest(before[len(prefix):]) != digest(barriers[:-1]):
+        return "FROZEN"
+    records = prefix + barriers
+    head = digest(records)
+    pages = expected_pages(prefix, head)
+    expected = dict(records=records, pages=pages, manifest=list(map(digest, pages)),
+                    acceptance=accepted, head=head, ticket=accepted["ticket"])
+    if digest(source) != digest(expected) or digest(candidate) != digest(expected):
         return "FROZEN"
     return "ORDER_ONLY"
 
@@ -230,13 +289,20 @@ def test_even_rehashed_pages_need_current_source(stream, fault):
     assert inspect_cut(source, source["records"][:-1], copy, 9) == "FROZEN"
 
 
-def compare_execution(seen, projection, source, copy):
-    proof = inspect_cut(source, source["records"][:-1], copy, len(source["records"]))
+def compare_execution(seen, projection, source, copy, *, prior=None):
+    if not isinstance(projection, dict):
+        return "FROZEN"
+    body = digest({k: v for k, v in projection.items() if k not in ("event_id", "report_id")})
+    # Exact frozen MATCH binds scope, dual keys, trace, reference, all four
+    # preimages and economics. X1 has its own deliberately narrow projection.
+    prefix = PREFIXES.get(body)
+    if prefix is None:
+        return "FROZEN"
+    before = prefix if prior is None else prior
+    proof = inspect_cut(source, before, copy, len(prefix) + 1)
     if proof != "ORDER_ONLY":
         return proof
-    body = digest({k: v for k, v in projection.items() if k not in ("event_id", "report_id")})
-    if (source["ticket"] != links(projection["route"])["ticket"]
-            or body != digest(source["records"][7]["content"])):
+    if digest(before[:len(prefix)]) != digest(prefix):
         return "FROZEN"
     key = (*SCOPE, projection["execution_id"])
     if key in seen:
@@ -340,10 +406,11 @@ def test_dual_key_replay(route, field):
 def releases(cuts, expected):
     released = {}
     for cut in cuts:
-        if not cut or cut.get("kind") != "ACCOUNT":
+        if not isinstance(cut, dict) or cut.get("kind") != "ACCOUNT":
             return "FROZEN", released
-        route = cut["route"]
-        if route not in expected or digest(cut) != digest(expected[route]):
+        route = cut.get("route")
+        if (route not in ROUTES or route not in expected or "amount" not in cut
+                or digest(cut) != digest(expected[route])):
             return "FROZEN", released
         if route not in released:
             if route != list(expected)[len(released)]:
@@ -359,6 +426,10 @@ def test_status_and_order_cut_cannot_release():
     hk = dict(common, route="HK-S", amount=200000, held={"USD": 6000, "HKD": 0})
     us = dict(common, route="US-S", amount=6000, held={"USD": 0, "HKD": 0})
     terminal = {"HK-S": hk, "US-S": us}
+    for route, prior, retained in (("HK-S", [], {}), ("US-S", [hk], {"HK-S": 200000})):
+        broken = terminal[route].copy()
+        del broken["route"]
+        assert releases(prior + [broken, us], terminal) == ("FROZEN", retained)
     for partial in (None, dict(status="CANCELLED"), journal("HK-S"), us,
                     dict(hk, executions=executions[:1]), dict(hk, amount=400000)):
         assert releases([partial], terminal) == ("FROZEN", {})
@@ -366,12 +437,22 @@ def test_status_and_order_cut_cannot_release():
     assert releases([hk, hk, us, us], terminal) == ("COMPLETE", {"HK-S": 200000, "US-S": 6000})
 
 
-def recovery(original, reader, age_ms):
-    # Age is measured from the immutable claim, even if the current lease changed.
+def recover_at(original, reader, now):
+    elapsed = now - datetime.fromisoformat(original["claimed_at"])
+    if elapsed >= timedelta(milliseconds=30000):
+        return "NEEDS_REVIEW", ()
+    if elapsed < timedelta(0):
+        return "FROZEN", ()
     identity = ("instance", "generation", "ref")
     if not reader or any(original[k] != reader.get(k) for k in identity):
-        return "NEEDS_REVIEW" if age_ms >= 30000 else "UNKNOWN", ()
-    return ("NEEDS_REVIEW", ()) if age_ms >= 30000 else ("UNKNOWN", (original["ref"],))
+        return "UNKNOWN", ()
+    return "UNKNOWN", (original["ref"],)
+
+
+def recovery(original, reader, age_ms):
+    # Legacy relative-time vectors use the same absolute-clock comparator.
+    now = datetime.fromisoformat(original["claimed_at"]) + timedelta(milliseconds=age_ms)
+    return recover_at(original, reader, now)
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -385,3 +466,109 @@ def test_no_read_of_substitute_or_extension_by_new_lease(route, field):
         assert recovery(claim, reader, age) == ("UNKNOWN", (claim["ref"],))
     for source in (reader, wrong, None):
         assert recovery(claim, source, 30000) == ("NEEDS_REVIEW", ())
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("fault", ["grant_ref", "review_ref", "attempt", "authorization"])
+def test_rehashed_broken_original_and_copy(route, fault):
+    rows = [links(r) for r in ROUTES]
+    row = rows[ROUTES.index(route)]
+    if fault == "attempt":
+        row["attempt"]["id"] = row["consumption"]["consumed_by"] = None
+    elif fault == "authorization":
+        row["issue"]["authorization"] = row["consumption"]["authorization"] = None
+    else:
+        del row[fault]
+    row["attempt"]["issue"] = digest(row["issue"])
+    row["ticket"] = digest(row["attempt"])
+    assert reconcile(rows, deepcopy(rows)) == "FROZEN"
+
+
+def rehash(cut):
+    cut["head"] = digest(cut["records"])
+    for page in cut["pages"]:
+        page["prefix"] = cut["head"]
+    cut["manifest"] = list(map(digest, cut["pages"]))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("field", ["intent", "reservation_key", "source_scope", "quote_sha256",
+                                   "risk_sha256", "oms_sha256", "order_sha256"])
+def test_match_from_another_origin_never_claims_key(route, field):
+    plan = journal(route)["records"][7]["content"]
+    other = journal(ROUTES[ROUTES.index(route) - 1])["records"][7]["content"]
+    plan[field] = ["SIMULATOR", "A", "OTHER"] if field == "source_scope" else other[field]
+    source = journal(route, plan)
+    seen = {}
+    assert compare_execution(seen, plan, source, deepcopy(source)) == "FROZEN"
+    assert seen == {}
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("fault", ["missing", "crossed"])
+def test_x1_broken_grant_cannot_poison_later_replay(route, fault):
+    other = ROUTES[ROUTES.index(route) - 1]
+    claims = {f["route"]: f for f in frozen_fills() if f["execution_id"] == "X1"}
+    bad = journal(route, claims[route])
+    if fault == "missing":
+        del bad["acceptance"]["order_id"]
+    else:
+        bad["acceptance"]["order_id"] = links(other)["grant_ref"]
+    rehash(bad)
+    seen = {}
+    assert compare_execution(seen, claims[route], bad, deepcopy(bad)) == "FROZEN"
+    assert seen == {}
+    for r, expected in [(other, "FIRST"), (other, "REPLAY"), (route, "EXECUTION_CONFLICT")]:
+        source = journal(r, claims[r])
+        assert compare_execution(seen, claims[r], source, deepcopy(source)) == expected
+        assert len(seen) == 1
+
+
+@pytest.mark.parametrize("case", INPUTS["plans"])
+def test_source_and_copy_cannot_agree_away_a_broken_cut(case):
+    plan = read(f"join/{case}.json", INPUTS["plans"][case])
+    route = plan["route"]
+    source = journal(route, plan)
+    seen = {(*SCOPE, "prior"): "kept"}
+    original = seen.copy()
+
+    def frozen(cut):
+        assert compare_execution(seen, plan, cut, deepcopy(cut)) == "FROZEN"
+        assert seen == original
+
+    for i in range(len(STREAMS)):
+        for field, value in (("index", 1), ("next", 1), ("prefix", "old"),
+                             ("rows", [] if i != STREAMS.index("corrections") else ["spurious"])):
+            changed = deepcopy(source)
+            changed["pages"][i][field] = value
+            changed["manifest"] = list(map(digest, changed["pages"]))
+            frozen(changed)
+    for revision in (0, True, 2, 4):
+        changed = deepcopy(source)
+        changed["records"][-1]["content"] = revision
+        rehash(changed)
+        frozen(changed)
+    changed = deepcopy(source)
+    changed["acceptance"]["order_id"] = links(ROUTES[ROUTES.index(route) - 1])["grant_ref"]
+    rehash(changed)
+    frozen(changed)
+
+    prior = deepcopy(source["records"])
+    assert compare_execution(seen, plan, source, deepcopy(source), prior=prior) == "FROZEN"
+    retry = deepcopy(source)
+    retry["records"].append(dict(position=len(prior) + 1, kind="BARRIER", content=REVISION))
+    rehash(retry)
+    frozen(retry)  # two barriers since the initial head
+    assert compare_execution(seen, plan, retry, deepcopy(retry), prior=prior) == "FIRST"
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_late_call_and_lease_change_do_not_restart_deadline(route):
+    claim = links(route)["attempt"]
+    start = datetime.fromisoformat(claim["claimed_at"])
+    call = start + timedelta(milliseconds=100)
+    reader = dict(claim, lease=dict(claim["lease"], epoch=2))
+    assert recover_at(claim, reader, start + timedelta(seconds=20)) == ("UNKNOWN", (claim["ref"],))
+    for since_call in (29899, 29900, 29999, 30000):
+        expected = ("UNKNOWN", (claim["ref"],)) if since_call == 29899 else ("NEEDS_REVIEW", ())
+        assert recover_at(claim, reader, call + timedelta(milliseconds=since_call)) == expected

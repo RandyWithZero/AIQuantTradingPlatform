@@ -106,30 +106,47 @@ def test_stop_at_first_unverified_event(route, fault):
     assert prefix(route, copy) == (expected, "STOP")
 
 
-def observation(cell):
-    # Synthetic counters [before, after, attempts, writes]. No observations are inferred.
+# Static audit addresses are closed over the frozen input grid. Only an
+# independent reader can attest that an actual audit exists at that address.
+AUDIT_INDEX = {f"audit/{route}/{point}": (route, point)
+               for route, point in product(ROUTES, GRID["checkpoints"])}
+
+
+def observation(cell, expected_input=None):
+    """Check a standalone locator or bind it to an independently selected input."""
     if cell is None:
         return "NOT RUN"
-    unknown = set(cell) != {"samples", "coverage", "audit"} or not cell.get("audit")
-    unknown |= cell.get("coverage") != GRID["coverage"]
-    samples = cell.get("samples")
-    if not isinstance(samples, dict):
+    if not isinstance(cell, dict) or not isinstance(cell.get("samples"), dict):
         return "UNKNOWN"
+    ref = cell.get("audit")
+    address = AUDIT_INDEX.get(ref) if type(ref) is str else None
+    unknown = address is None or (expected_input is not None and address != expected_input)
+    unknown |= set(cell) != {"samples", "coverage", "audit"}
+    unknown |= cell.get("coverage") != GRID["coverage"]
+    samples = cell["samples"]
     unknown |= set(samples) != set(GRID["metrics"])
     for values in samples.values():
-        if (not isinstance(values, list) or len(values) != 4
-                or not all(type(n) is int for n in values)):
+        if not isinstance(values, list):
             unknown = True
             continue
-        before, after, attempts, writes = values
-        if before != after or attempts or writes:
+        # A missing field cannot hide an observed change in a different slot.
+        unknown |= len(values) != 4
+        before, after, attempts, writes = (values[:4] + [None] * 4)[:4]
+        if type(before) is not int or type(after) is not int:
+            unknown = True
+        elif before != after:
             return "NONZERO"
+        for counter in (attempts, writes):
+            if type(counter) is not int or counter < 0:
+                unknown = True
+            elif counter > 0:
+                return "NONZERO"
     return "UNKNOWN" if unknown else "STATIC_ZERO"
 
 
-def cell():
+def cell(route="US-C", checkpoint="preview"):
     return dict(samples={k: [0, 0, 0, 0] for k in GRID["metrics"]},
-                audit="example/audit", coverage=list(GRID["coverage"]))
+                audit=f"audit/{route}/{checkpoint}", coverage=list(GRID["coverage"]))
 
 
 def test_coverage_dimensions():
@@ -152,26 +169,46 @@ def test_coverage_dimensions():
 @pytest.mark.parametrize("route,checkpoint", product(ROUTES, GRID["checkpoints"]))
 def test_missing_is_not_zero_and_rollback_is_visible(route, checkpoint):
     for metric in GRID["metrics"]:
-        trial = cell()
-        trial["audit"] = f"example/{route}/{checkpoint}"
-        assert observation(trial) == "STATIC_ZERO"
+        trial = cell(route, checkpoint)
+        assert observation(trial, (route, checkpoint)) == "STATIC_ZERO"
         del trial["samples"][metric]
-        assert observation(trial) == "UNKNOWN"
+        assert observation(trial, (route, checkpoint)) == "UNKNOWN"
         for values, result in [([0, 0, None, 0], "UNKNOWN"), ([0, 0, False, 0], "UNKNOWN"),
                                ([0, 1, 0, 0], "NONZERO"), ([0, 0, 1, 0], "NONZERO"),
                                ([0, 0, 0, 1], "NONZERO")]:
             trial["samples"][metric] = values
-            assert observation(trial) == result
+            assert observation(trial, (route, checkpoint)) == result
 
 
 @pytest.mark.parametrize("audits", [None, [], ["REJECT"], ["REJECT", "REJECT"]])
 def test_mimic_needs_one_stock_rejection_and_freeze(audits):
     def consistent(records, state, sample):
         return (records == ["REJECT"] and state == "FROZEN"
-                and observation(sample) == "STATIC_ZERO")
+                and observation(sample, ("US-C", "misroute")) == "STATIC_ZERO")
 
-    sample = cell()
+    sample = cell("US-C", "misroute")
     assert consistent(audits, "FROZEN", sample) == (audits == ["REJECT"])
     assert not consistent(audits, "OPEN", sample)
     sample["samples"]["booking"][3] = 1
     assert not consistent(audits, "FROZEN", sample)
+
+
+@pytest.mark.parametrize("route,checkpoint", product(ROUTES, GRID["checkpoints"]))
+def test_audit_locator_and_mixed_missing_values(route, checkpoint):
+    address = (route, checkpoint)
+    trial = cell(*address)
+    assert observation(trial, address) == "STATIC_ZERO"
+    other_route = ROUTES[ROUTES.index(route) - 1]
+    other_point = GRID["checkpoints"][GRID["checkpoints"].index(checkpoint) - 1]
+    for invalid in ("   ", True, {"ref": None}, "audit/US-C/unknown", trial["audit"] + " ",
+                    f"audit/{other_route}/{checkpoint}", f"audit/{route}/{other_point}"):
+        assert observation(dict(trial, audit=invalid), address) == "UNKNOWN"
+    for metric in GRID["metrics"]:
+        for values in ([0, 0, None, 1], [0, 0, 1, None], [0, 1, None, 0], [None, 0, 0, 1],
+                       [0, 0, 1], [0, 1], [0, 0, False, 1]):
+            trial["samples"][metric] = values
+            assert observation(trial, address) == "NONZERO"
+            assert observation(dict(trial, audit=None, coverage=[]), address) == "NONZERO"
+        trial["samples"][metric] = [0, 0, -1, 0]
+        assert observation(trial, address) == "UNKNOWN"
+        trial["samples"][metric] = [0, 0, 0, 0]
