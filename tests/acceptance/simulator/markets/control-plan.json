@@ -1,0 +1,34 @@
+{
+  "environment": "SIMULATOR",
+  "account_id": "A",
+  "live_enabled": false,
+  "allow_options": false,
+  "strategy_run_id": "run",
+  "strategy_version": "v2",
+  "risk_version": 1,
+  "policy_hash": "866120d2ef2411ca40139bedd8f8474a1af671b869a0bc96b4b51516af2d460c",
+  "fee_cents": 0,
+  "valid_from_ms_relative": -10,
+  "expires_at_field": "oms_request.expires_at",
+  "clock_skew_ms": 0,
+  "limits": {
+    "order_shares": 500,
+    "order_cents": 1200000,
+    "total_shares": 600,
+    "exposure_cents": 1300000,
+    "concentration_bps": 7500,
+    "spread_cents": 10,
+    "daily_loss_cents": 5000,
+    "drawdown_cents": 10000,
+    "orders_per_minute": 5
+  },
+  "initial_cash_minor": {
+    "USD": 100000,
+    "HKD": 1000000
+  },
+  "outstanding": [],
+  "shares": 0,
+  "daily_loss_cents": 0,
+  "drawdown_cents": 0,
+  "recent_orders": 0
+}
