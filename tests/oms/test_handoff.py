@@ -1,0 +1,293 @@
+"""Real RISK-03, single-account OMS and SIM-03. Contracts contain inputs only."""
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from pathlib import Path
+from threading import Barrier
+from uuid import uuid4
+
+import psycopg
+import pytest
+
+from backend.data.outbox import digest
+from backend.oms.handoff import Account, evidence
+from backend.risk.dispatch import Lease
+from backend.risk.markets.checks import Request
+from backend.risk.markets.issuance import Submission
+from backend.simulator.markets.evidence import Order, STOCKS
+from backend.oms.market import Request as Intent
+from tests.oms.conftest import connect
+from tests.oms.test_stock import Disconnect
+from tests.risk_markets.conftest import Scenario, shift
+
+
+PLANS = Path(__file__).resolve().parents[2] / "contracts/simulator-handoff"
+ROLES = dict(T1="RISK", T2="EXECUTOR", CALL="EXECUTOR", H3="LOCAL_SIM")
+FULL = {"US-S": 10000, "HK-S": 400000}
+PART = {"US-S": 6000, "HK-S": 200000}
+
+
+class Lab:
+    def __init__(self, db, schema, mode):
+        self.db, self.schema, self.mode = db, schema, mode
+        self.now, self.samples, self.inputs, self.join, self.lease = {}, {}, {}, {}, {}
+        self.override = {}
+        for route in STOCKS:
+            plan = json.loads((PLANS / "stock" / f"{route}.json").read_bytes())
+            self.join[route] = json.loads((PLANS / "join" / f"{route}-{mode}.json").read_bytes())
+            self.lease[route] = Lease(**plan["lease"])
+            body = plan["oms_request"]
+            raw = body["quote"].encode()
+            req = Intent(route, body["intent_id"], body["key"], body["expires_at"], raw)
+            risk = Request(*plan["risk_digest_input"][:-1], raw)
+            snap = json.loads(raw)["snapshot"]
+            order = Order(req.intent_id, route, raw, snap["qty"], snap["lots"], snap["price_minor"])
+            self.inputs[route] = Submission(risk, req, order)
+            self.now[req.intent_id] = plan["clock"]
+            sample = self.samples[route] = Scenario(route)
+            sample.change(history=(raw,))
+            sample.mandate(expires_at=req.expires_at)
+            sample.position(cash_cents=plan["cash_minor"])
+        self.account = Account("journal-1", list(self.inputs.values()), self.now.__getitem__,
+                               fault="LOSE_ACK" if mode == "LOST" else None)
+        self.account.initialize(db)
+        self.source = self.account.source
+
+    def connect(self):
+        return connect(self.schema)
+
+    def open(self, route, db=None, worker="worker1"):
+        def read(stage, r):
+            assert r == route
+            ctx = self.samples[r].ctx
+            now = self.now[self.join[r]["intent"]]
+            session = replace(ctx.session, role=ROLES[stage], operation=stage, principal=worker)
+            return replace(ctx, session=session, now=now, **self.override.get(stage, {}))
+
+        return self.account.open(db or self.db, route, read, self.connect)
+
+    def ready(self, route):
+        o, req = self.open(route), self.inputs[route].request
+        assert [o.intake(req) for _ in range(3)] == ["CREATED", "REPLAY", "REPLAY"]
+        assert o.receive(req.intent_id) == o.receive(req.intent_id) == "ACK"
+        assert o.install_lease(self.lease[route]) == "INSTALLED"
+        return o
+
+    def view(self, route):
+        return evidence(self.db)["orders"][route]
+
+    def match(self, route):
+        p = self.join[route]
+        args = (p["intent"], p["execution_id"], p["qty_delta"], p["price_minor"])
+        raw = self.source.match(*args)
+        assert raw == self.source.match(*args)
+        assert json.loads(raw)["sequence"] == p["sequence"]
+        return raw
+
+    def restart(self, route):
+        with self.connect() as db:
+            o = self.open(route, db)
+            result = o.recover()
+            assert o.dispatch(self.lease[route]) == "NOT_READY"
+            return result
+
+    def race(self, route, *workers):
+        barrier = Barrier(len(workers))
+
+        def fire(lease):
+            with self.connect() as db:
+                o = self.open(route, db, lease.holder)
+                barrier.wait(timeout=15)
+                return o.dispatch(lease)
+
+        with ThreadPoolExecutor(len(workers)) as pool:
+            return sorted(pool.map(fire, workers))
+
+    def once(self, route):
+        p = self.join[route]
+        ref = p["intent"]
+        counts = self.source.counts()[ref]
+        assert [counts[k] for k in ("calls", "guards", "submissions", "acceptances")] == [1]*4
+        with self.connect() as db:
+            view = evidence(db)["orders"][route]
+            rows = dict(db.execute("SELECT kind, xmin::text FROM oms_fact WHERE kind LIKE %s",
+                                   (route + ":%",)).fetchall())
+            for names in [("issuance", "origin", "outbox"), ("receipt", "work"),
+                          ("attempt", "consumption")]:
+                assert len({rows[route + ":" + k] for k in names}) == 1
+        f = view["facts"]
+        a = f["attempt"]["one"]
+        issued = f["issuance"]["one"]
+        assert issued["source"]["instance"] == a["instance"] == self.source.instance_id
+        assert f["consumption"]["one"]["consumed_by"] == a["value"]["attempt_id"]
+        assert issued["original_hash"] == digest(f["origin"]["one"])
+        assert issued["approval"]["amount_minor"] == FULL[route]
+        assert issued["hold"]["reservation_id"] == f["work"]["one"]["reservation_id"]
+        assert (issued["quote_hash"], issued["request_hash"], issued["approval"]["intent_hash"],
+                issued["order_hash"]) == tuple(p[k + "_sha256"] for k in ("quote", "risk", "oms", "order"))
+        assert f["call"]["one"]["clearance"]["grant"] == f["guard"]["one"]["grant"]
+        assert f["call"]["one"]["ticket"]["attempt"] == a["value"]
+        print("ONCE", json.dumps(dict(route=route, counts=counts, transactions=rows,
+                                      attempt=a, issuance=issued, state=view["state"]), sort_keys=True))
+
+    def retained(self, route):
+        view = self.view(route)
+        assert view["state"]["reserved"] == FULL[route] and view["state"]["frozen"]
+        assert not {"mapping", "fill", "release", "confirmation"} & view["facts"].keys()
+
+
+@pytest.fixture
+def lab():
+    if os.getenv("DATA01_OPS_TEST") != "1":
+        pytest.skip("Requires isolated Ops PostgreSQL")
+    schema = "pair_" + uuid4().hex
+    with connect(schema) as db:
+        db.execute(f"CREATE SCHEMA {schema}")
+        yield lambda mode="FULL": Lab(db, schema, mode)
+
+
+@pytest.mark.parametrize("mode", ["FULL", "LOST", "CANCEL"])
+def test_pair(lab, mode):
+    t = lab(mode)
+    s = t.source
+    for route in STOCKS:
+        t.ready(route)
+    for route in STOCKS:
+        winner = "UNKNOWN" if mode == "LOST" else "ACCEPTED"
+        assert t.race(route, t.lease[route], t.lease[route]) == sorted([winner, "NOT_READY"])
+        t.once(route)
+    assert asdict(t.account.issuer.counts) == dict(authorizations=2, reservations=2, calls=2, guards=2)
+    for route in STOCKS:
+        p = t.join[route]
+        ref, x = p["intent"], p["execution_id"]
+        if mode == "CANCEL":
+            s.cancel(ref)
+        raw = t.match(route)
+        if mode == "LOST":
+            assert t.restart(route) == "UNKNOWN"
+            t.retained(route)
+            s.reconnect(ref)
+            assert s.replay(ref, (2, 1, 2)) == (raw, s.replay(ref, (1,))[0], raw)
+        proof = s.evidence(ref)
+        a = proof["accepted"]
+        assert a.position == 7 and json.loads(proof["events"][0])["sequence"] == 1
+        assert a.order_id == proof["proof"].grant.digest()
+        f = proof["fills"][x]
+        for key in ("A", "A", "B"):
+            assert t.open(route).notify(dict(event_id=key, report_id=key, fill=f)) == "QUEUED"
+        assert "fill" not in t.view(route)["facts"]
+        assert t.restart(route) == ("FILLED" if mode == "FULL" else "OPEN")
+        view = t.view(route)
+        facts, state = view["facts"], view["state"]
+        assert facts["mapping"]["one"] == asdict(a)
+        assert facts["fill"] == {x: f} and len(facts["delivery"]) == 3
+        assert facts["call"]["one"]["ticket"] == a.ticket == f["ticket"]
+        assert state["reserved"] == (0 if mode == "FULL" else PART[route])
+        key = str(state["watermark"])
+        assert facts["source"][key]["events"] == [r.decode() for r in proof["events"]]
+        assert facts["confirmation"][key]["manifest"]["ticket"] == a.ticket
+        print("H7", json.dumps(view, sort_keys=True))
+    assert s.account()["cash"] == ({"USD": 90000, "HKD": 600000} if mode == "FULL"
+                                    else {"USD": 96004, "HKD": 800500})
+    if mode == "CANCEL":
+        for route in reversed(STOCKS):
+            s.confirm_cancel(t.join[route]["intent"])
+            assert t.restart(route) == "CANCELLED"
+            assert t.view(route)["state"]["reserved"] == PART[route]
+            if route == "HK-S":
+                assert t.account.release(t.db, route) == "RETAINED"
+        for route in reversed(STOCKS):
+            assert t.account.release(t.db, route) == "RELEASED"
+            assert t.account.release(t.db, route) == "REPLAY"
+            assert t.restart(route) == "CANCELLED"
+            view = t.view(route)
+            assert view["state"]["reserved"] == 0 and len(view["facts"]["fill"]) == 1
+            assert view["facts"]["release"]["one"]["amount_minor"] == PART[route]
+            print("RELEASE", route, view["facts"]["release"])
+    snapshot = evidence(t.db)
+    snapshot["orders"].clear()
+    assert len(evidence(t.db)["orders"]) == 2
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("case", ["direct", "late", "race", "same"])
+def test_takeover(lab, route, case):
+    t = lab()
+    old = t.ready(route)
+    lease = t.lease[route]
+    current = replace(lease, holder="worker2", epoch=2)
+    new = t.open(route, worker="worker2")
+    assert new.install_lease(current) == "INSTALLED"
+    if case == "late":
+        before = t.view(route)
+        assert old.dispatch(lease) == "LEASE_INVALID"
+        view = t.view(route)
+        assert view["state"] == before["state"] and view["state"]["status"] == "READY"
+        assert view["facts"]["issuance"] == before["facts"]["issuance"]
+        assert not {"attempt", "consumption", "call", "guard", "release"} & view["facts"].keys()
+        assert t.source.counts()[t.join[route]["intent"]]["calls"] == 0
+    if case in ("race", "same"):
+        answers = t.race(route, lease if case == "race" else current, current)
+        assert answers in (["ACCEPTED", "NOT_READY"], ["ACCEPTED", "LEASE_INVALID"])
+    else:
+        assert new.dispatch(current) == "ACCEPTED"
+    t.once(route)
+    view = t.view(route)
+    assert view["facts"]["attempt"]["one"]["value"]["lease"] == asdict(current)
+    assert view["state"]["reserved"] == FULL[route] and "release" not in view["facts"]
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("case", ["lost", "late_reconnect", "no_delay", "crash", "in_time"])
+def test_claimed_deadline(lab, route, case, monkeypatch):
+    t = lab("LOST")
+    o = t.ready(route)
+    s, ref = t.source, t.join[route]["intent"]
+    start = t.now[ref]
+    observe = o.observe
+
+    def delayed(stage, *args):
+        if stage == "CALL" and case != "no_delay":
+            t.now[ref] = shift(start, 100)
+        return observe(stage, *args)
+
+    o.observe = delayed
+    if case == "crash":
+        submit = s.submit
+
+        def crash(*args):
+            with pytest.raises(TimeoutError, match="ACK_LOST"):
+                submit(*args)
+            raise SystemExit(37)
+
+        monkeypatch.setattr(s, "submit", crash)
+        with pytest.raises(SystemExit):
+            o.dispatch(t.lease[route])
+        assert t.view(route)["state"]["status"] == "ATTEMPTED"
+    else:
+        assert o.dispatch(t.lease[route]) == "UNKNOWN"
+    t.match(route)
+    for ms in (20000, 29999, 30000, 30099, 30100, 50000):
+        t.now[ref] = shift(start, ms)
+        if ms == 20000:
+            assert o.install_lease(replace(t.lease[route], epoch=2, holder="worker2")) in (
+                "UNKNOWN", "INSTALLED")
+        if (case == "late_reconnect" and ms == 30000) or (case == "in_time" and ms == 29999):
+            s.reconnect(ref)
+        result = t.restart(route)
+        counts = s.counts()[ref]
+        view = t.view(route)
+        writes = {k: len(view["facts"].get(k, {})) for k in ("mapping", "fill", "confirmation", "release")}
+        print("DEADLINE", json.dumps(dict(route=route, case=case, ms=ms, result=result,
+                                          state=view["state"], counts=counts, writes=writes)))
+        assert counts["lookups"] == (1 if ms == 20000 else 2)
+        assert [counts[k] for k in ("calls", "guards", "acceptances", "submissions", "fills")] == [1]*5
+        if case == "in_time" and ms == 29999:
+            assert result == "OPEN" and view["state"]["reserved"] == PART[route]
+            assert writes == dict(mapping=1, fill=1, confirmation=1, release=0)
+            return
+        assert result == ("UNKNOWN" if ms < 30000 else "NEEDS_REVIEW")
+        assert view["state"]["since"] == start and counts["barriers"] == 0
+        t.retained(route)

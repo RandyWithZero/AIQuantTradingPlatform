@@ -97,6 +97,9 @@ class Orders:
     takes the same account lock. No background sender or retry queue.
     """
 
+    _locked = staticmethod(locked)
+    _preflight = {"origin", "outbox", "receipt", "work", "attempt", "consumption"}
+
     def __init__(self, db, observe, source, clock, reconnect):
         self.db = db
         self.observe = observe
@@ -131,13 +134,16 @@ class Orders:
             self._instance, tx.get("origin")["approval"]["generation"], ref)
             and "mapping" not in tx.facts)
 
+    def _validate_input(self, request):
+        require(type(request) is Request, "INVALID_INTENT")
+
     @_resolve_disconnect
     def intake(self, request):
-        with locked(self.db, "T1") as tx:
+        with self._locked(self.db, "T1") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             try:
-                require(type(request) is Request, "INVALID_INTENT")
+                self._validate_input(request)
                 body = request.body()
                 if not _paired(tx):
                     return tx.hold("ORPHAN_RECEIPT", tx.state["last_time"])
@@ -164,7 +170,7 @@ class Orders:
     @_resolve_disconnect
     def receive(self, ref):
         # The context manager commits both facts before the caller sees ACK.
-        with locked(self.db, "RECEIVE") as tx:
+        with self._locked(self.db, "RECEIVE") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             if not _paired(tx):
@@ -179,7 +185,7 @@ class Orders:
 
     @_resolve_disconnect
     def install_lease(self, lease):
-        with locked(self.db, "LEASE") as tx:
+        with self._locked(self.db, "LEASE") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             now = self.clock()
@@ -200,8 +206,7 @@ class Orders:
         s, original, work = tx.state, tx.get("origin"), tx.get("work")
         require(_paired(tx) and work and not s["frozen"] and s["since"] is None
                 and s["reserved"] == original["approval"]["amount_minor"]
-                and not (set(tx.facts) - {"origin", "outbox", "receipt", "work",
-                                          "attempt", "consumption"}), "UNSAFE_HISTORY")
+                and not (set(tx.facts) - self._preflight), "UNSAFE_HISTORY")
         a = _attempt(tx)
         empty = self._terminal_empty(tx)
         require(empty, "UNPROVEN_TERMINAL")
@@ -230,11 +235,14 @@ class Orders:
         recheck(stage, _request(original), obs, original, fence, presented)
         return True
 
+    def _submit(self, ticket, guard):
+        return self.source.submit(ticket, guard)
+
     @_resolve_disconnect
     def dispatch(self, lease):
         # Acquire the account first. Keep the source locked through DB commit,
         # including the unattempted expiry/revocation release.
-        with ExitStack() as stack, locked(self.db, "T2") as tx:
+        with ExitStack() as stack, self._locked(self.db, "T2") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             if tx.state["status"] != "READY":
@@ -255,7 +263,7 @@ class Orders:
             tx.state["status"] = "ATTEMPTED"
 
         # No public resume-by-attempt API. Loss of this stack frame costs liveness.
-        with ExitStack() as stack, locked(self.db, "CALL") as tx:
+        with ExitStack() as stack, self._locked(self.db, "CALL") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             if tx.state["status"] != "ATTEMPTED":
@@ -273,7 +281,7 @@ class Orders:
                     checked = self._check(tx, "H3", a)
                     return checked
 
-                result = self.source.submit(deepcopy(ticket), guard)
+                result = self._submit(deepcopy(ticket), guard)
                 require(checked, "MISSING_H3")
                 self._check_source(tx)
                 mapped = acceptance(result, ticket)
@@ -286,7 +294,7 @@ class Orders:
     @_resolve_disconnect
     def notify(self, callback):
         """Keep verified aliases and receipt-time facts. Only H7 advances fills."""
-        with ExitStack() as stack, locked(self.db, "REPORT") as tx:
+        with ExitStack() as stack, self._locked(self.db, "REPORT") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             try:
@@ -325,7 +333,7 @@ class Orders:
         return self._recover(self.db)
 
     def _recover(self, db):
-        with ExitStack() as stack, locked(db, "RECOVER") as tx:
+        with ExitStack() as stack, self._locked(db, "RECOVER") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
             s = tx.state
@@ -340,7 +348,7 @@ class Orders:
                 _clock(tx, now)
             except _BAD:
                 return tx.hold("CLOCK_UNTRUSTED", s["last_time"])
-            if s["status"] == "ATTEMPTED":
+            if s["status"] == "ATTEMPTED" or not tx.get("mapping"):
                 tx.hold("UNKNOWN", tx.get("attempt")["value"]["claimed_at"])
             if s["since"] is not None and elapsed(s["since"], now):
                 s.update(status="NEEDS_REVIEW", frozen=True)
@@ -365,6 +373,7 @@ class Orders:
                 require(self.source.complete(ref, cut, revision) is True, "STALE_CUT")
                 self._check_source(tx)
                 verify_append(before, self.source.head(ref), ticket, cut.records)
+                self._verify_source(tx, accepted, cut, fills)
                 self._check_source(tx)
             except _BAD:
                 return tx.hold("UNKNOWN", now)
@@ -375,9 +384,15 @@ class Orders:
                     tx.add("fill", fill, key)
             tx.add("confirmation", asdict(cut), str(cut.watermark))
             s.update(status=status, since=None, watermark=cut.watermark)
-            if status == "OPEN":
-                s["reserved"] = remainder
-            else:
-                _release(tx, remainder, status, cut.watermark)
+            self._settle(tx, status, remainder, cut.watermark)
             # Reconciliation alone never grants permission to unfreeze.
             return tx.outcome(status)
+
+    def _verify_source(self, tx, accepted, cut, fills):
+        """The paired coordinator additionally verifies the SIM-03 originals."""
+
+    def _settle(self, tx, status, remainder, watermark):
+        if status == "OPEN":
+            tx.state["reserved"] = remainder
+        else:
+            _release(tx, remainder, status, watermark)
