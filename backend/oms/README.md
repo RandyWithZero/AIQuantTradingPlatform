@@ -47,3 +47,18 @@ python -m pytest -q -rs -p no:cacheprovider
 ```
 
 回退先停全部新写入和消费者，冻结未决单。导出账户控制、原事实、审计、源日志及独立历史库，保留已消费授权、预留与成交键。经独立复核另提回退 PR。不得删除历史重建可派发状态。
+
+## OMS-02 · 同一模拟账户的双市场交接
+
+沿用 [ADR 0004](../../docs/adr/0004-simulator-handoff.md) 和上文的连接、开关、时钟与恢复限制。接口示例见 `tests/oms/test_handoff.py::test_pair`。每个 FULL、LOST、CANCEL 实验使用独立空库或空 schema，组内两地共用一个账户行、审计链、签发实例与 LOCAL_SIM。原版单单实验保持独立。
+
+1. 受信驱动器在启动时固定两条完整的 RISK-03 Submission、各自时钟和实验故障。执行 `handoff.Account(generation, submissions, clock, fault=...)`，再用 `initialize(db)` 建一次库。clock 按原 ref 读取 UTC 毫秒。每个消费者用 `open(db, route, read, reconnect)`，read 按 stage、route 独立核会话与当前风控输入。恢复时复用原 Account、原 schema 和原日志。禁止拿新实例替补。上游仅支持单进程，若源进程丢失，原订单只能冻结待核。
+2. 用原 request 执行 intake、receive 和 install_lease，再 dispatch。T1 首次签发、原请求、唯一预留、outbox 与审计同提交。重投只读原件并记审计。两地均在首笔 H7 扣减前完成签发和提交，Shield 的签发簿仅支持全额预留阶段。额度只计一次。T2、CALL、H3 分别从同库重读，源锁内保留至提交。READY 过时请求由 Shield 核定，无许可。胜者栈丢失只走 recover。
+3. 重启先执行 recover。未映射的未知提交按原 claimed_at 和已有冻结的较早者计算截止，满 30000 ms 前仍可找回，达到即停查。CALL 事务回滚可能没有本地 call、guard，确认时保留独立源 H3 凭据，禁止倒填本地成功记录。H7 复核同一 ticket、六个 MARKER、位置 7、最早提示、七流、前后 head 和源原文。成交在账户级 oms_fact 中使用 (fill, execution_id) 唯一键。撤中成交先扣减成交部分，双方终态均核对后，按港、美顺序调用 `Account.release(db, route)`，每笔只写一次剩余预留释放。拒绝、回滚或缺证时保留未决。
+4. Core 可从独立空闲连接读 `handoff.evidence(db)`。返回脱离数据库的副本，含 scope、source、revision、audit、orders。每个 route 下的 state 与 facts 对应同一已提交版本。单值以 one 为键。submission、origin、issuance 记录原请求、签发与四摘要，outbox、receipt、work、consumption、attempt、risk、call、guard 为实际阶段记录。mapping、fill、confirmation 与 source 分别提供原接受、成交、按水位索引的 H7 及源凭据。source.events 按 UTF-8 编码可还原原字节。Core 应另读原实例的 evidence、account、complete_account 及 issuer.issuances，独立验证后再决定入账。该接口不触发查源、授权或入账。
+
+### 同版离线恢复
+
+`offline.create(path, context)` 在独立 SQLite 文件保存 Vega 四份原历史、持仓原件和索引。逐页调用 `append(path, route, context, raw)`，页与游标同提交。用 `restore(path, route, context)` 重验全部已提交前缀，返回原始页字节元组。重复输入只读，冲突、错版和缺页写隔离表，损坏的已提交前缀停读。不得与上一版静态 PUT 日志拼接。仅记录历史，无执行器。局部股票计数对照不能替代 QA 全程零增量观测。
+
+复测沿用上文完整导出及独立空库命令。新增专项可执行 `python -m pytest tests/oms/test_handoff.py tests/oms/test_index.py -vv -s -rs -p no:cacheprovider`。异常回退先停新写和消费，冻结未决，保全原源、签发簿、控制行、事实、预留、审计和离线日志，另提独立复核的回退 PR。禁止以旧版恢复双市场库。
