@@ -13,11 +13,12 @@ import pytest
 
 from backend.data.outbox import digest
 from backend.oms.handoff import Account, evidence
+from backend.oms.market import Request as Intent
+from backend.oms.proof import verify_cut
 from backend.risk.dispatch import Lease
 from backend.risk.markets.checks import Request
 from backend.risk.markets.issuance import Submission
 from backend.simulator.markets.evidence import Order, STOCKS
-from backend.oms.market import Request as Intent
 from tests.oms.conftest import connect
 from tests.oms.test_stock import Disconnect
 from tests.risk_markets.conftest import Scenario, shift
@@ -240,7 +241,7 @@ def test_takeover(lab, route, case):
 
 
 @pytest.mark.parametrize("route", STOCKS)
-@pytest.mark.parametrize("case", ["lost", "late_reconnect", "no_delay", "crash", "in_time"])
+@pytest.mark.parametrize("case", ["lost", "late_reconnect", "no_delay", "crash", "in_time", "crash_in_time"])
 def test_claimed_deadline(lab, route, case, monkeypatch):
     t = lab("LOST")
     o = t.ready(route)
@@ -254,7 +255,7 @@ def test_claimed_deadline(lab, route, case, monkeypatch):
         return observe(stage, *args)
 
     o.observe = delayed
-    if case == "crash":
+    if case.startswith("crash"):
         submit = s.submit
 
         def crash(*args):
@@ -274,7 +275,7 @@ def test_claimed_deadline(lab, route, case, monkeypatch):
         if ms == 20000:
             assert o.install_lease(replace(t.lease[route], epoch=2, holder="worker2")) in (
                 "UNKNOWN", "INSTALLED")
-        if (case == "late_reconnect" and ms == 30000) or (case == "in_time" and ms == 29999):
+        if (case == "late_reconnect" and ms == 30000) or (case.endswith("in_time") and ms == 29999):
             s.reconnect(ref)
         result = t.restart(route)
         counts = s.counts()[ref]
@@ -284,7 +285,7 @@ def test_claimed_deadline(lab, route, case, monkeypatch):
                                           state=view["state"], counts=counts, writes=writes)))
         assert counts["lookups"] == (1 if ms == 20000 else 2)
         assert [counts[k] for k in ("calls", "guards", "acceptances", "submissions", "fills")] == [1]*5
-        if case == "in_time" and ms == 29999:
+        if case.endswith("in_time") and ms == 29999:
             assert result == "OPEN" and view["state"]["reserved"] == PART[route]
             assert writes == dict(mapping=1, fill=1, confirmation=1, release=0)
             return
@@ -374,8 +375,6 @@ def test_wrong_source_and_missing_pages(lab, route, monkeypatch):
 
 @pytest.mark.parametrize("route", STOCKS)
 def test_early_report(lab, route):
-    from backend.oms.proof import verify_cut
-
     t = lab("LOST")
     o = t.ready(route)
     s, p = t.source, t.join[route]
@@ -426,3 +425,43 @@ def test_rollback_after_claim(lab, route):
     assert not {"attempt", "consumption", "release"} & t.view(route)["facts"].keys()
     assert t.source.counts()[t.join[route]["intent"]]["calls"] == 0
     t.retained(route)
+
+
+@pytest.mark.parametrize("first", STOCKS)
+def test_single_execution_namespace(lab, first):
+    t = lab()
+    for route in STOCKS:
+        assert t.ready(route).dispatch(t.lease[route]) == "ACCEPTED"
+    for route in sorted(STOCKS, key=lambda r: r != first):
+        p = t.join[route]
+        args = p["intent"], "X1", p["qty_delta"], p["price_minor"]
+        if route == first:
+            t.source.match(*args)
+            assert t.restart(route) == "FILLED"
+        else:
+            with pytest.raises(ValueError, match="EXECUTION_CONFLICT"):
+                t.source.match(*args)
+            assert t.restart(route) == "OPEN"
+            assert "fill" not in t.view(route)["facts"]
+    assert t.db.execute("SELECT identity FROM oms_fact WHERE kind='fill'").fetchall() == [("X1",)]
+
+
+def test_offline_pages_with_pending_stock_orders(lab, tmp_path):
+    from tests.oms.test_index import CONTEXT, offline, read_index
+
+    t = lab()
+    t.ready("US-S")
+    assert t.ready("HK-S").dispatch(t.lease["HK-S"]) == "ACCEPTED"
+
+    def snapshot():
+        return evidence(t.db), t.source.counts(), t.account.issuer.counts, t.account.issuer.audit
+
+    before = snapshot()
+    path = tmp_path / "history.db"
+    offline.create(path, CONTEXT)
+    for route in offline.ROUTES:
+        pages = read_index(route=route, context=CONTEXT).pages
+        for expected in ("APPENDED", "DUPLICATE", "DUPLICATE"):
+            for raw in pages:
+                assert offline.append(path, route, CONTEXT, raw) == expected
+            assert snapshot() == before

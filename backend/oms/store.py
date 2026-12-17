@@ -164,10 +164,16 @@ def order_view(account, route):
     prefix = route + ":"
     facts = {kind[len(prefix):]: entries.copy() for kind, entries in account.facts.items()
              if kind.startswith(prefix)}
+    # This lab has exactly one (SIMULATOR, A, LOCAL_SIM) namespace.
+    # Route selects a projection, never a component of the execution key.
+    fills = {x: fill for x, fill in account.facts.get("fill", {}).items()
+             if fill["ticket"]["route"] == route}
+    if fills:
+        facts["fill"] = fills
     return Locked(account.db, account.state["orders"][route], facts, account.revision)
 
 
 def merge_order(account, route, tx):
     for kind, key, _ in tx.pending:
-        account.add(route + ":" + kind, tx.get(kind, key), key)
+        account.add(kind if kind == "fill" else route + ":" + kind, tx.get(kind, key), key)
     account.outcome(tx.result)

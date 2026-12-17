@@ -171,13 +171,17 @@ def _verify_account(account, cut):
         fills = tx.facts.get("fill", {})
         spent = sum(f["price_minor"] * f["qty_delta"] for f in fills.values())
         shares = sum(f["qty_delta"] for f in fills.values())
-        require(tx.state["status"] == item["status"] and not item["cancel_pending"]
+        require(tx.state["status"] == item["status"] and item["status"] in ("FILLED", "CANCELLED")
+                and item["cancel_pending"] is False and tx.state["since"] is None
+                and item["ref"] == ref and item["cumulative"] == shares
+                and item["leaves"] == tx.get("origin")["qty"] - shares
+                and all(d["revision"] < manifest["revision"] for d in tx.facts.get("delivery", {}).values())
                 and item["order_id"] == tx.get("mapping")["order_id"]
                 and digest(item["manifest"]) == digest(manifest)
                 and item["head"]["prefix"] == manifest["prefix"]
                 and cut["shares"][route] == shares
                 and cut["cash"][currency] == tx.get("origin")["approval"]["cash_minor"] - spent
-                and cut["reserved"][currency] == (tx.state["reserved"] if item["status"] == "OPEN" else 0)
+                and cut["reserved"][currency] == 0
                 and not executions.keys() & fills.keys(), "ACCOUNT_MISMATCH")
         executions.update(fills)
     require(digest(executions) == digest(cut["executions"]), "EXECUTION_CONFLICT")
@@ -289,10 +293,9 @@ class _Orders(Orders):
                 "SOURCE_MISMATCH")
         self._check_source(tx)
         account = store.committed(tx.db)
-        for other in STOCKS:
-            if other != self._route:
-                prior = store.order_view(account, other).facts.get("fill", {})
-                require(not fills.keys() & prior.keys(), "EXECUTION_CONFLICT")
+        for key, fill in fills.items():
+            prior = account.get("fill", key)
+            require(prior is None or digest(prior) == digest(fill), "EXECUTION_CONFLICT")
         # Source originals survive a rolled-back CALL. Preserve their provenance.
         tx.add("source", dict(before=asdict(before), after=asdict(after), proof=asdict(proof),
                               events=[e.decode() for e in events],
