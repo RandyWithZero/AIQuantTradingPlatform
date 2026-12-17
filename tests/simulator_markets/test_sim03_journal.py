@@ -234,3 +234,134 @@ def test_two_markets(lab, case):
             assert s.complete_account(cut)
     for counts in s.counts().values():
         assert all(counts[k] == 1 for k in ("calls", "guards", "submissions", "acceptances", "fills"))
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_x1_has_one_account_owner(lab, first):
+    s, trials = lab()
+    for t in trials:
+        assert t.oms.dispatch(t.lease) == "ACCEPTED"
+    args = [(trials[0].ref, "X1", 4, 999), (trials[1].ref, "X1", 100, 1995)]
+    original = s.match(*args[first])
+    assert s.match(*args[first]) == original
+    with pytest.raises(ValueError, match="EXECUTION_CONFLICT"):
+        s.match(*args[1 - first])
+    assert s.counts()[trials[first].ref]["fills"] == 1
+    other = trials[1 - first].ref
+    assert not s.evidence(other)["fills"] and s.head(other).position == 7
+    assert s.lookup(other) and s.counts()[other]["fills"] == 0
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: None,
+    lambda p: replace(p, hashes=dict(p.hashes, risk="unbound")),
+    lambda p: replace(p, origin=dict(p.origin, qty=1)),
+    lambda p: replace(p, observation=replace(p.observation, revoked=True)),
+    lambda p: replace(p, observation=replace(p.observation, now=p.grant.expires_at)),
+    lambda p: replace(p, consumption=dict(p.consumption, consumed_by="other")),
+    lambda p: replace(p, state=dict(p.state, reserved=0)),
+    lambda p: replace(p, state=dict(p.state, lease=dict(p.state["lease"], epoch=2))),
+    lambda p: replace(p, work=dict(p.work, ref="other")),
+    lambda p: replace(p, attempt=dict(p.attempt, instance="replacement")),
+    lambda p: replace(p, attempt=dict(p.attempt, hash="other")),
+    lambda p: replace(p, grant=replace(p.grant, epoch=2)),
+    lambda p: replace(p, review=replace(p.review, grant_digest="other")),
+    lambda p: replace(p, review=replace(p.review, entitled=False)),
+    lambda p: replace(p, review=replace(p.review, healthy=False)),
+    lambda p: replace(p, review=replace(p.review, now=shift(p.review.now, 1))),
+], ids=["missing", "risk", "origin", "revoked", "expired", "consumed", "reserve", "lease",
+        "work", "instance", "attempt", "grant", "digest", "entitlement", "health", "clock"])
+def test_source_checks_after_guard(lab, change):
+    s, (t, _) = lab()
+    t.change = change
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    counts = s.counts()[t.ref]
+    assert counts["calls"] == counts["guards"] == 1
+    assert counts["submissions"] == counts["acceptances"] == 0
+    assert s.lookup(t.ref) is None and not t.facts("mapping")
+    assert t.oms.dispatch(t.lease) == "NOT_READY"
+
+
+def test_rollback_requires_new_barrier(lab):
+    s, (t, _) = lab("LOSE_ACK")
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    s.match(t.ref, "X1", 4, 999)
+    s.reconnect(t.ref)
+    t.db.execute("ALTER TABLE oms_fact ADD CONSTRAINT interrupt CHECK(kind <> 'confirmation')")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        t.oms.recover()
+    t.db.execute("ALTER TABLE oms_fact DROP CONSTRAINT interrupt")
+    old = s.head(t.ref)
+    assert old.position == 9 and not any(t.facts(k) for k in ("mapping", "fill", "confirmation"))
+    with t.connect() as db:
+        assert t.open(db).recover() == "OPEN"
+    cut = Snapshot(**t.facts("confirmation")[0])
+    verify_append(old, s.head(t.ref), s.lookup(t.ref).ticket, cut.records)
+    assert cut.records[-1]["content"] == cut.records[-2]["content"]
+    assert len(t.facts("fill")) == 1 and s.counts()[t.ref]["submissions"] == 1
+
+
+def test_seven_streams_are_current_detached_and_bound(lab):
+    s, (t, other) = lab()
+    ref = t.ref
+    assert t.oms.dispatch(t.lease) == other.oms.dispatch(other.lease) == "ACCEPTED"
+    a = s.lookup(ref)
+    before = s.head(ref)
+    cut = s.query(ref, 7)
+    verify_append(before, s.head(ref), a.ticket, cut.records)
+    verify_cut(cut, t.facts("origin")[0], asdict(a), 7, None, {})
+    assert s.complete(ref, cut, 7)
+    with pytest.raises(ValueError, match="INCOMPLETE_ACCOUNT"):
+        s.account()
+    for i in range(7):
+        bad = deepcopy(cut)
+        bad.pages.pop(i)
+        bad.manifest["hashes"] = list(map(digest, bad.pages))
+        assert not s.complete(ref, bad, 7)
+    cut.pages[5]["rows"][0][1] += 1
+    cut.manifest["hashes"] = list(map(digest, cut.pages))
+    assert not s.complete(ref, cut, 7)
+    assert not s.complete(other.ref, cut, 7)
+    old = s.query(ref, 7)
+    now = s.query(ref, 7)
+    assert not s.complete(ref, old, 7) and s.complete(ref, now, 7)
+    with pytest.raises(ValueError, match="INVALID_BARRIER"):
+        s.query(ref, 6)
+    s.cancel(ref)
+    assert not s.complete(ref, now, 7)
+    assert not s.verify(ref, dict(event_id="E", report_id="M", fill={"execution_id": "X1"}))
+    s.match(ref, "X1", 4, 999)
+    data = s.evidence(ref)
+    callback = dict(event_id="E", report_id="M", fill=data["fills"]["X1"])
+    assert s.verify(ref, callback) and not s.verify(other.ref, callback)
+    callback["fill"]["price_minor"] = 995
+    assert not s.verify(ref, callback)
+    a.ticket.clear()
+    data["records"].clear()
+    assert s.lookup(ref).ticket["ref"] == ref and s.head(ref).position == 11
+
+
+def test_reject_never_creates_acceptance(lab):
+    s, (t, _) = lab("REJECT")
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    assert json.loads(s.replay(t.ref, (1,))[0])["status"] == "SIM_REJECT"
+    assert s.lookup(t.ref) is None and s.terminal(t.ref).outcomes
+    assert t.oms.recover() == "UNKNOWN"
+    assert s.counts()[t.ref]["acceptances"] == 0
+    with pytest.raises(ValueError):
+        s.match(t.ref, "X1", 1, 999)
+
+
+def test_wrong_source_zero_reads_and_timeout(lab):
+    s, (t, _) = lab("LOSE_ACK")
+    assert t.oms.dispatch(t.lease) == "UNKNOWN"
+    other = Source(s.generation, [t.binding], t.read, lambda ref: t.now)
+    t.source = other
+    before = other.counts()
+    with t.connect() as db:
+        restarted = t.open(db)
+        t.now = shift(t.now, 29999)
+        assert restarted.recover() == "UNKNOWN"
+        t.now = shift(t.now, 1)
+        assert restarted.recover() == "NEEDS_REVIEW"
+    assert before == other.counts() and s.counts()[t.ref]["calls"] == 1
