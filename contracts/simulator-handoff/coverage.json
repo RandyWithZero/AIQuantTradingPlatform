@@ -1,0 +1,37 @@
+{
+  "checkpoints": [
+    "preview",
+    "refusal",
+    "partial",
+    "restore",
+    "trial",
+    "replay1",
+    "replay2",
+    "misroute"
+  ],
+  "metrics": [
+    "authorization",
+    "hold_count",
+    "hold_USD",
+    "hold_HKD",
+    "claimable_work",
+    "attempt",
+    "consumption",
+    "call_mark",
+    "gateway_call",
+    "accepted",
+    "execution",
+    "booking",
+    "cash_USD",
+    "cash_HKD",
+    "US_S_shares",
+    "HK_S_shares",
+    "option_position"
+  ],
+  "coverage": [
+    "threads",
+    "processes",
+    "restarts",
+    "rollbacks"
+  ]
+}

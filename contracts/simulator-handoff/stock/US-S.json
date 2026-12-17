@@ -1,0 +1,58 @@
+{
+  "route": "US-S",
+  "market": "US",
+  "calendar": "us-eq-2",
+  "currency": "USD",
+  "clock": "2026-03-09T13:30:00.000Z",
+  "plan_origin": "D2-US-S-dst",
+  "quote_file": "input/quote/Q-US-S.json",
+  "quote_sha256": "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+  "market_ref": "ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b",
+  "trace_id": "00000000-0000-4000-8000-000000000201",
+  "oms_request": {
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "route": "US-S",
+    "intent_id": "I-US-S",
+    "key": "R-US-S",
+    "expires_at": "2026-03-09T13:31:00.000Z",
+    "quote": "{\"adjustment_version\":\"raw-v1\",\"ask_minor\":1000,\"available_at\":\"2026-03-09T13:30:00.000Z\",\"bid_minor\":999,\"delayed\":false,\"license\":\"SYNTHETIC_ONLY\",\"received_at\":\"2026-03-09T13:30:00.000Z\",\"snapshot\":{\"account_id\":\"A\",\"as_of\":\"2026-03-09T13:30:00.000Z\",\"binding\":{\"calendar_id\":\"US-EQ\",\"calendar_version\":\"us-eq-2\",\"currency\":\"USD\",\"instrument_id\":\"SYNTH\",\"lot_size\":1,\"market\":\"US\",\"qty_step\":1,\"qty_unit\":\"SHARE\",\"quote_unit\":\"SHARE\",\"security_type\":\"STOCK\",\"tick_minor\":1,\"venue\":\"SIM-US-EQ\"},\"contract_id\":\"US-S\",\"environment\":\"SIMULATOR\",\"lots\":10,\"price_minor\":1000,\"qty\":10,\"schema_version\":\"2.0.0\",\"side\":\"BUY\",\"stages\":{\"Audit\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\",\"ExecutionReport\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\",\"OrderIntent\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\",\"Quote\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\",\"RiskDecision\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\",\"Signal\":\"ee261a7e9e0e416c6afcb503a8cb87163c229e3a80a0cc60ef7533bf3c5ee12b\"},\"trace_id\":\"00000000-0000-4000-8000-000000000201\"},\"snapshot_id\":\"Q-US-S\"}",
+    "order_type": "LIMIT",
+    "tif": "DAY"
+  },
+  "oms_sha256": "df67528f80488382dcc50b502cbd2ceec31399c5e3cd7e2696d53953ca79dd0f",
+  "sim02_order_digest_input": {
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "instruction": "BUY_LIMIT_DAY",
+    "ref": "I-US-S",
+    "route": "US-S",
+    "raw": "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+    "qty": 10,
+    "lots": 10,
+    "price_minor": 1000
+  },
+  "order_sha256": "40bd6b4b1448f8c580b46f711da775b1c50e2c0a7feb421686052b166349b846",
+  "risk_digest_input": [
+    "R-US-S",
+    "I-US-S",
+    "run",
+    "v2",
+    "2026-03-09T13:31:00.000Z",
+    "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575",
+    "8166d8532dc6c8a92cd12c06b30343fb5a47c70717a0ed4f6dd87cb305a0d575"
+  ],
+  "request_sha256": "4bdc822b82408a8b4bf03f728b9718020404404044a4a7bb5545045b2be3b32b",
+  "risk_version": 1,
+  "decision_ref": "D-US-S",
+  "authorization_ref": "A-US-S",
+  "reservation_ref": "R-US-S",
+  "lease": {
+    "holder": "worker1",
+    "epoch": 1,
+    "expires_at": "2026-03-09T13:32:00.000Z"
+  },
+  "cash_minor": 100000,
+  "initial_shares": 0,
+  "order_evidence": null
+}
