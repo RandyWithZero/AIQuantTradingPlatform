@@ -1,0 +1,201 @@
+"""Run the original upstream pair. No fixture grants, order IDs or risk decisions."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from hashlib import sha256
+
+import psycopg
+import pytest
+
+from backend.core.markets.booking import Booking
+from backend.core.markets.samples import encode
+from backend.simulator.markets.evidence import STOCKS
+from tests.core_markets.conftest import ACCESS
+from tests.oms.test_handoff import PLANS, lab
+from tests.oms.test_stock import Disconnect
+
+
+def start(t):
+    for route in STOCKS:
+        t.ready(route)
+    b = Booking(replace(ACCESS, verified_snapshot=True), t.account, t.connect)
+    b.initialize(t.db)
+    initial = b.observe(t.db)
+    assert initial["balances"]["reserved"] == {"USD": 10000, "HKD": 400000}
+    for route in STOCKS:
+        result = "UNKNOWN" if t.mode == "LOST" else "ACCEPTED"
+        assert t.race(route, t.lease[route], t.lease[route]) == sorted(["NOT_READY", result])
+        t.once(route)
+    assert b.observe(t.db) == initial
+    return b
+
+
+def delivery(t, route, raw, alias="original"):
+    e = t.source.evidence(t.join[route]["intent"])
+    return dict(route=route, raw=raw, acceptance=encode(asdict(e["accepted"])),
+                event_id=route+"-event-"+alias, report_id=route+"-report-"+alias)
+
+
+def matched(t, route):
+    ref = t.join[route]["intent"]
+    if t.mode == "CANCEL":
+        t.source.cancel(ref)
+    raw = t.match(route)
+    if t.mode == "LOST":
+        assert t.restart(route) == "UNKNOWN"
+        t.source.reconnect(ref)
+        assert t.source.replay(ref, (2, 1, 2)) == (raw, t.source.replay(ref, (1,))[0], raw)
+    f = t.source.evidence(ref)["fills"][t.join[route]["execution_id"]]
+    for k in ("A", "A", "B"):
+        assert t.open(route).notify(dict(event_id=route+k, report_id=route+k, fill=f)) == "QUEUED"
+    assert t.restart(route) == ("FILLED" if t.mode == "FULL" else "OPEN")
+    return delivery(t, route, raw)
+
+
+def settle(t, b, item, code):
+    n = b.receive(t.db, **item)
+    with t.connect() as db:
+        assert b.observe(db)["applied"] == n - 1
+        assert b.recover(db) == code
+        view = b.observe(db)
+        assert view["applied"] == n
+        print("T4", n, code, view["balances"], view["writes"])
+        return view
+
+
+def snapshot(t, route):
+    return dict(route=route, source="ACCOUNT", raw=encode(t.source.account()),
+                event_id="snapshot", report_id="snapshot")
+
+
+@pytest.mark.parametrize("mode", ["FULL", "LOST", "CANCEL"])
+def test_originals(lab, mode):
+    t = lab(mode)
+    b = start(t)
+    for route in STOCKS:
+        item = matched(t, route)
+        first = settle(t, b, item, "BOOKED")
+        for copy in (item, delivery(t, route, item["raw"], "alias")):
+            assert settle(t, b, copy, "DUPLICATE")["balances"] == first["balances"]
+        assert t.source.counts()[t.join[route]["intent"]]["submissions"] == 1
+    full = mode == "FULL"
+    check = b.observe(t.db)
+    assert check["balances"]["cash"] == ({"USD": 90000, "HKD": 600000} if full else
+                                          {"USD": 96004, "HKD": 800500})
+    assert check["balances"]["shares"] == ({"US-S": 10, "HK-S": 200} if full else
+                                            {"US-S": 4, "HK-S": 100})
+    held = {"USD": 6000, "HKD": 200000}
+    assert check["balances"]["reserved"] == (dict(USD=0, HKD=0) if full else held)
+    assert check["writes"]["entry"] == len(check["fills"]) == 2
+    assert check["balances"]["total_value"] is check["balances"]["fx_as_of"] is None
+    assert t.db.execute("SELECT count(*) FROM booking_entry e JOIN booking_audit a USING(n) "
+                        "WHERE e.xmin=a.xmin AND e.credit=e.debit").fetchone() == (2,)
+    if not full:
+        assert 96020 - check["balances"]["cash"]["USD"] == 16
+    if mode != "CANCEL":
+        settle(t, b, snapshot(t, "US-S"), "MATCH")
+    else:
+        for route in reversed(STOCKS):
+            raw = t.source.confirm_cancel(t.join[route]["intent"])
+            assert t.restart(route) == "CANCELLED"
+            status = settle(t, b, delivery(t, route, raw, "status"), "STATUS")
+            assert status["balances"]["reserved"] == held
+            if route == "HK-S":
+                assert t.account.release(t.db, route) == "RETAINED"
+        for route, currency in (("HK-S", "HKD"), ("US-S", "USD")):
+            assert t.account.release(t.db, route) == "RELEASED"
+            cut = snapshot(t, route)
+            view = settle(t, b, cut, "RELEASE")
+            assert view["released"][route] == held[currency]
+            held[currency] = 0
+            assert view["balances"]["reserved"] == held
+            assert settle(t, b, cut, "SNAPSHOT_REPLAY")["balances"] == view["balances"]
+        assert view["writes"]["release"] == 2
+    assert b.recover(t.db) == "IDLE"
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("fault,code", [
+    ("missing", "MISSING_ACCEPTANCE"), ("ack", "ACCEPTANCE_MISMATCH"),
+    ("wrong", "ACCEPTANCE_MISMATCH"), ("early", "MISSING_CONFIRMATION"),
+    ("raw", "ORIGINAL_MISMATCH"), ("source", "SOURCE_UNTRUSTED"),
+    ("consumption", "HISTORY_DAMAGED"), ("confirmation", "HISTORY_DAMAGED"),
+    ("stale", "STALE_CUT"), ("issuer", "ISSUANCE_MISSING"),
+    ("marker", "MARKER_MISMATCH"), ("review", "HANDOFF_MISMATCH"),
+])
+def test_closed(lab, route, fault, code, monkeypatch):
+    t = lab()
+    b = start(t)
+    ref = t.join[route]["intent"]
+    item = delivery(t, route, t.match(route)) if fault == "early" else matched(t, route)
+    if fault == "missing":
+        item["acceptance"] = None
+    elif fault == "ack":
+        item["acceptance"] = t.source.replay(ref, (1,))[0]
+    elif fault == "wrong":
+        item["acceptance"] = encode(dict(json.loads(item["acceptance"]), position=1))
+    elif fault == "raw":
+        item["raw"] += b" "
+    elif fault == "source":
+        item["source"] = "SIM-02"
+    elif fault in ("consumption", "confirmation"):
+        t.db.execute("DELETE FROM oms_fact WHERE kind=%s", (route+":"+fault,))
+    elif fault == "stale":
+        t.source.query(ref, 999)
+    elif fault == "issuer":
+        monkeypatch.delitem(t.account.issuer._issued, ref)
+    elif fault in ("marker", "review"):
+        original = t.source.evidence(ref)
+        if fault == "marker":
+            original["records"][1]["identity"] = "wrong"
+        else:
+            original["proof"].consumption["consumed_by"] = "wrong"
+        monkeypatch.setattr(t.source, "evidence", lambda key: original)
+    before = b.observe(t.db)
+    view = settle(t, b, item, code)
+    assert view["balances"] == before["balances"] and view["frozen"] == code
+    assert b.recover(t.db) == "FROZEN"
+    assert view["writes"]["entry"] == 0
+
+
+@pytest.mark.parametrize("first", STOCKS)
+def test_x1_divergent_histories(lab, first):
+    """Fault injection only. Fork the upstream at the pre-match checkpoint.
+
+    A healthy source forbids a second X1. Simulate upstream loss of that suffix,
+    keeping both original tickets and all Core evidence, including the first
+    committed X1. Each branch must actually match and commit its own H7.
+    """
+    t = lab()
+    b = start(t)
+    second, = set(STOCKS) - {first}
+    tables = ("oms_control", "oms_fact", "oms_audit")
+    for table in tables:
+        t.db.execute(f"CREATE TEMP TABLE saved_{table} AS TABLE {table}")
+    ref = t.join[first]["intent"]
+    checkpoint = t.source._journals[ref].stage()
+
+    def match(route):
+        x = json.loads((PLANS / "x1" / f"{route}.fill.json").read_bytes())
+        key = t.join[route]["intent"]
+        raw = t.source.match(key, x["execution_id"], x["qty_delta"], x["price_minor"])
+        assert json.loads(raw)["sequence"] == x["sequence"]
+        assert t.restart(route) == "OPEN"
+        return delivery(t, route, raw)
+
+    item = match(first)
+    before = settle(t, b, item, "BOOKED")
+    settle(t, b, item, "DUPLICATE")
+    settle(t, b, delivery(t, first, item["raw"], "alias"), "DUPLICATE")
+    with pytest.raises(ValueError, match="EXECUTION_CONFLICT"):
+        match(second)
+    with t.source.lock, t.db.transaction():
+        for table in tables:
+            t.db.execute(f"DELETE FROM {table}")
+            t.db.execute(f"INSERT INTO {table} TABLE saved_{table}")
+        t.source._journals[ref] = checkpoint
+    view = settle(t, b, match(second), "EXECUTION_CONFLICT")
+    assert view["frozen"] == "EXECUTION_CONFLICT" and b.recover(t.db) == "FROZEN"
+    assert view["fills"] == before["fills"] and view["balances"] == before["balances"]
+    assert view["writes"]["entry"] == 1 and list(view["fills"]) == ["X1"]

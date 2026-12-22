@@ -1,0 +1,305 @@
+"""One isolated PostgreSQL ledger for the two original simulator orders."""
+
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+
+from psycopg import InterfaceError, OperationalError
+from psycopg.types.json import Jsonb
+
+from backend.data.outbox import digest
+from backend.oms import store
+from backend.oms.market import identifier, require
+from backend.simulator.markets.evidence import STOCKS
+
+from .journal import _authorize
+from .originals import opening, reconcile, report, same
+from .samples import decode
+
+
+_OPTIONS = ("US-C", "US-P", "HK-C", "HK-P")
+_DDL = """
+CREATE TABLE booking_control (
+    singleton boolean PRIMARY KEY CHECK(singleton), orders jsonb NOT NULL,
+    received int NOT NULL, applied int NOT NULL CHECK(applied BETWEEN 0 AND received),
+    chain text NOT NULL, seal text NOT NULL, frozen text
+);
+CREATE TABLE booking_inbox (
+    n int PRIMARY KEY, route text NOT NULL, channel text NOT NULL,
+    event_id text NOT NULL, report_id text NOT NULL, proof bytea, raw bytea NOT NULL
+);
+CREATE TABLE booking_audit (n int PRIMARY KEY REFERENCES booking_inbox, receipt jsonb NOT NULL);
+CREATE TABLE booking_entry (
+    execution_id text PRIMARY KEY, n int UNIQUE NOT NULL REFERENCES booking_audit,
+    fill jsonb NOT NULL, currency text NOT NULL,
+    debit bigint NOT NULL CHECK(debit>0), credit bigint NOT NULL CHECK(credit=debit)
+);
+CREATE TABLE booking_release (
+    reservation_id text PRIMARY KEY, n int UNIQUE NOT NULL REFERENCES booking_audit,
+    amount bigint NOT NULL CHECK(amount>0)
+);
+CREATE TABLE booking_position (route text PRIMARY KEY, qty bigint NOT NULL CHECK(qty>=0));
+CREATE TABLE booking_funds (
+    currency text PRIMARY KEY, cash bigint NOT NULL, held bigint NOT NULL CHECK(held BETWEEN 0 AND cash)
+);
+CREATE TABLE booking_rejection (
+    n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, route text NOT NULL,
+    event_id text NOT NULL, report_id text NOT NULL, raw bytea NOT NULL
+);
+CREATE FUNCTION booking_count() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM nextval(TG_ARGV[0]::regclass);
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END $$;
+"""
+# Sequences survive transaction rollback. Row triggers count even a write later undone.
+_TABLES = ("entry", "release", "position", "funds", "rejection", "inbox", "audit", "control")
+_COUNTERS = ("post", "release_call") + _TABLES
+
+
+def _count(db, name):
+    db.execute("SELECT nextval(%s::regclass)", ("booking_" + name + "_count",))
+
+
+def _counts(db):
+    return {name: db.execute(f"SELECT CASE WHEN is_called THEN last_value ELSE 0 END "
+                             f"FROM booking_{name}_count").fetchone()[0] for name in _COUNTERS}
+
+
+def _balances(orders, fills, released):
+    cash, shares, held = {}, {}, {}
+    for route, order in orders.items():
+        origin = order["origin"]
+        approval = origin["approval"]
+        ccy = approval["currency"]
+        cash[ccy] = approval["cash_minor"]
+        shares[route] = 0
+        for fill in fills.values():
+            if fill["ticket"]["route"] == route:
+                shares[route] += fill["qty_delta"]
+                cash[ccy] -= fill["price_minor"] * fill["qty_delta"]
+        held[ccy] = 0 if route in released else (origin["qty"] - shares[route]) * origin["limit"]
+        require(0 <= held[ccy] <= cash[ccy], "ACCOUNT_MISMATCH")
+    return dict(cash=cash, shares=shares, reserved=held,
+                available={c: cash[c] - held[c] for c in cash}, fx_as_of=None, total_value=None)
+
+
+def _link(chain, row):
+    n, route, channel, event, key, proof, raw = row
+    return digest([chain, n, route, channel, event, key,
+                   None if proof is None else sha256(proof).hexdigest(), sha256(raw).hexdigest()])
+
+
+class _Ledger:
+    """Rebuild the economic state from the committed FIFO, validating both projections."""
+
+    def __init__(self, db):
+        self.db = db
+        row = db.execute("SELECT orders, received, applied, chain, seal, frozen "
+                         "FROM booking_control FOR UPDATE").fetchone()
+        require(row is not None, "ACCOUNT_MISSING")
+        self.orders, self.received, self.applied, self.chain, self.seal, self.frozen = row
+        self.inbox = db.execute("SELECT * FROM booking_inbox ORDER BY n").fetchall()
+        self.audit = dict(db.execute("SELECT * FROM booking_audit"))
+        self.events, self.reports, self.fills, self.released = {}, {}, {}, {}
+        self.balances = _balances(self.orders, {}, {})
+        self._verify()
+
+    def _verify(self):
+        chain = seal = digest(self.orders)
+        require(len(self.inbox) == self.received and len(self.audit) == self.applied, "HISTORY_INVALID")
+        entries, releases = {}, {}
+        for n, row in enumerate(self.inbox, 1):
+            require(row[0] == n, "HISTORY_INVALID")
+            chain = _link(chain, row)
+            if n > self.applied:
+                continue
+            a = self.audit[n]
+            require(a["chain"] == chain and a["n"] == n, "HISTORY_INVALID")
+            same(self.balances, a["before"], "HISTORY_INVALID")
+            seal = digest([seal, a])
+            route, code = row[1], a["code"]
+            if code == "BOOKED":
+                f = a["evidence"]["fill"]
+                x = f["execution_id"]
+                require(x not in entries, "HISTORY_INVALID")
+                self.fills[x] = f
+                cost = f["qty_delta"] * f["price_minor"]
+                entries[x] = (n, f, f["currency"], cost, cost)
+            if code == "RELEASE":
+                rid = self.orders[route]["origin"]["approval"]["reservation_id"]
+                require(route not in self.released, "HISTORY_INVALID")
+                self.released[route] = a["released"]
+                releases[rid] = (n, a["released"])
+            if code in ("BOOKED", "DUPLICATE", "STATUS"):
+                self.events[row[3]] = (row[4], row[6])
+                self.reports[row[4]] = row[6]
+            self.balances = _balances(self.orders, self.fills, self.released)
+            same(self.balances, a["after"], "HISTORY_INVALID")
+        require(chain == self.chain and seal == self.seal, "HISTORY_INVALID")
+        for table, expected in (("entry", entries), ("release", releases)):
+            same({k: v for k, *v in self.db.execute(f"SELECT * FROM booking_{table}")},
+                 expected, "HISTORY_INVALID")
+        b = self.balances
+        self.positions = dict(self.db.execute("SELECT * FROM booking_position"))
+        same(self.positions, dict(b["shares"], **dict.fromkeys(_OPTIONS, 0)), "POSITION_MISMATCH")
+        same({c: (v, h) for c, v, h in self.db.execute("SELECT * FROM booking_funds")},
+             {c: (v, b["reserved"][c]) for c, v in b["cash"].items()}, "CASH_MISMATCH")
+
+    def _decide(self, row, account, lab):
+        _, route, channel, event, key, proof, raw = row
+        require(route in STOCKS, "ROUTE_MISMATCH")
+        require(channel in ("LOCAL_SIM", "ACCOUNT"), "SOURCE_UNTRUSTED")
+        same(opening(account, lab), self.orders, "ISSUANCE_MISMATCH")
+        if channel == "ACCOUNT":
+            cut = reconcile(account, lab.source, self.balances, self.fills)
+            same(decode(raw), cut, "ACCOUNT_MISMATCH")
+            if route in self.released:
+                return dict(code="SNAPSHOT_REPLAY", cut=digest(cut))
+            if all(o["status"] != "CANCELLED" for o in cut["orders"].values()):
+                same(self.balances["reserved"], cut["reserved"], "RESERVATION_MISMATCH")
+                return dict(code="MATCH", cut=digest(cut))
+            require(all(o["status"] in ("FILLED", "CANCELLED") for o in cut["orders"].values()),
+                    "NOT_TERMINAL")
+            tx = store.order_view(account, route)
+            release = tx.get("release")
+            require(tx.state["status"] == "CANCELLED" and release, "RELEASE_MISSING")
+            same(tx.get("account_cut"), cut, "RELEASE_MISMATCH")
+            amount = self.balances["reserved"][tx.get("origin")["approval"]["currency"]]
+            require(amount == release["amount_minor"] > 0, "RELEASE_MISMATCH")
+            return dict(code="RELEASE", cut=digest(cut), released=amount,
+                        reservation_id=release["reservation_id"])
+        evidence = report(account, lab.source, route, proof, raw)
+        fill = evidence["fill"]
+        if fill and fill["execution_id"] in self.fills:
+            same(self.fills[fill["execution_id"]], fill, "EXECUTION_CONFLICT")
+        require(self.events.get(event, (key, raw)) == (key, raw), "EVENT_CONFLICT")
+        require(self.reports.get(key, raw) == raw, "REPORT_CONFLICT")
+        if not fill:
+            return dict(code="STATUS", evidence=evidence)
+        if fill["execution_id"] in self.fills:
+            return dict(code="DUPLICATE", evidence=evidence)
+        require(route not in self.released, "LATE_FILL")
+        return dict(code="BOOKED", evidence=evidence)
+
+    def settle(self, lab, stack):
+        if self.frozen or self.applied == self.received:
+            return "FROZEN" if self.frozen else "IDLE"
+        row = self.inbox[self.applied]
+        n, route = row[:2]
+        try:
+            account = store.committed(self.db)
+            stack.enter_context(lab.source.lock)
+            result = self._decide(row, account, lab)
+        except (ValueError, KeyError, AttributeError, TypeError, IndexError, ConnectionError,
+                TimeoutError, RecursionError) as exc:
+            self.frozen = str(exc) if type(exc) is ValueError and str(exc).isidentifier() else "PROOF_INVALID"
+            result = dict(code=self.frozen)
+        code = result["code"]
+        before = self.balances
+        if code == "BOOKED":
+            fill = result["evidence"]["fill"]
+            self.fills[fill["execution_id"]] = fill
+        if code == "RELEASE":
+            self.released[route] = result["released"]
+        after = _balances(self.orders, self.fills, self.released)
+        receipt = dict(result, n=n, route=route, before=before, after=after,
+                       chain=_link(self.audit[n-1]["chain"] if n > 1 else digest(self.orders), row))
+        db = self.db
+        db.execute("INSERT INTO booking_audit VALUES (%s,%s)", (n, Jsonb(receipt)))
+        if code in ("BOOKED", "RELEASE"):
+            c = self.orders[route]["origin"]["approval"]["currency"]
+            if code == "BOOKED":
+                _count(db, "post")
+                cost = fill["qty_delta"] * fill["price_minor"]
+                db.execute("INSERT INTO booking_entry VALUES (%s,%s,%s,%s,%s,%s)",
+                           (fill["execution_id"], n, Jsonb(fill), c, cost, cost))
+                db.execute("UPDATE booking_position SET qty=qty+%s WHERE route=%s",
+                           (fill["qty_delta"], route))
+            else:
+                _count(db, "release_call")
+                db.execute("INSERT INTO booking_release VALUES (%s,%s,%s)",
+                           (result["reservation_id"], n, result["released"]))
+            db.execute("UPDATE booking_funds SET cash=%s, held=%s WHERE currency=%s",
+                       (after["cash"][c], after["reserved"][c], c))
+        db.execute("UPDATE booking_control SET applied=%s, seal=%s, frozen=%s",
+                   (n, digest([self.seal, receipt]), self.frozen))
+        return code
+
+
+class Booking:
+    """Trusted lab supplies Access, the original Account and a same-schema reconnect."""
+
+    def __init__(self, access, lab, reconnect):
+        self.access, self.lab, self.reconnect = access, lab, reconnect
+
+    @contextmanager
+    def _transaction(self, db):
+        store._idle(db)
+        with ExitStack() as stack, db.transaction():
+            _authorize(db, self.access)
+            yield stack
+
+    def initialize(self, db):
+        with self._transaction(db):
+            orders = opening(store.committed(db), self.lab)
+            db.execute(_DDL)
+            db.execute("INSERT INTO booking_control VALUES (true,%s,0,0,%s,%s,NULL)",
+                       (Jsonb(orders), digest(orders), digest(orders)))
+            for route in (*STOCKS, *_OPTIONS):
+                db.execute("INSERT INTO booking_position VALUES (%s,0)", (route,))
+            b = _balances(orders, {}, {})
+            for c, cash in b["cash"].items():
+                db.execute("INSERT INTO booking_funds VALUES (%s,%s,%s)", (c, cash, b["reserved"][c]))
+            for name in _COUNTERS:
+                db.execute(f"CREATE SEQUENCE booking_{name}_count CACHE 1")
+            for name in _TABLES:
+                db.execute(f"""CREATE TRIGGER count_rows BEFORE INSERT OR UPDATE OR DELETE
+                    ON booking_{name} FOR EACH ROW EXECUTE FUNCTION booking_count('booking_{name}_count')""")
+
+    def _unknown(self):
+        with self.reconnect() as reader:
+            return dict(code="COMMIT_UNKNOWN", observed=self.observe(reader))
+
+    def receive(self, db, *, route, event_id, report_id, raw, acceptance=None, source="LOCAL_SIM"):
+        """Persist bytes before verification. Return a number only after successful commit."""
+        try:
+            with self._transaction(db):
+                require(all(identifier(k) for k in (route, source, event_id, report_id))
+                        and type(raw) is bytes and (acceptance is None or type(acceptance) is bytes),
+                        "INVALID_DELIVERY")
+                if source == "ACCOUNT":
+                    require(self.access.verified_snapshot is True and acceptance is None, "FORBIDDEN")
+                if (source == "OFFLINE_SAMPLE" and acceptance is None
+                        and sha256(raw).hexdigest() in self.access.offline_digests):
+                    db.execute("INSERT INTO booking_rejection(route,event_id,report_id,raw) "
+                               "VALUES (%s,%s,%s,%s)", (route, event_id, report_id, raw))
+                    return "OFFLINE_REJECTED"
+                received, chain = db.execute("SELECT received,chain FROM booking_control FOR UPDATE").fetchone()
+                row = (received+1, route, source, event_id, report_id, acceptance, raw)
+                db.execute("INSERT INTO booking_inbox VALUES (%s,%s,%s,%s,%s,%s,%s)", row)
+                db.execute("UPDATE booking_control SET received=%s, chain=%s", (row[0], _link(chain, row)))
+                return row[0]
+        except (OperationalError, InterfaceError):
+            return self._unknown()
+
+    def recover(self, db):
+        try:
+            with self._transaction(db) as stack:
+                try:
+                    book = _Ledger(db)
+                except (KeyError, TypeError, ValueError, IndexError):
+                    db.execute("UPDATE booking_control SET frozen='HISTORY_INVALID'")
+                    return "HISTORY_INVALID"
+                return book.settle(self.lab, stack)
+        except (OperationalError, InterfaceError):
+            return self._unknown()
+
+    def observe(self, db):
+        """No ACK or advancement. Read the persisted holdings and monotone DB counters."""
+        with self._transaction(db):
+            book = _Ledger(db)
+            return dict(orders=book.orders, balances=book.balances, positions=book.positions,
+                        audit=book.audit, fills=book.fills, released=book.released, frozen=book.frozen,
+                        received=book.received, applied=book.applied, writes=_counts(db),
+                        rejections=db.execute("SELECT * FROM booking_rejection ORDER BY n").fetchall())
