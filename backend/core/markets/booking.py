@@ -126,13 +126,15 @@ class _Ledger:
         chain = seal = digest(self.orders)
         require(len(self.inbox) == self.received and len(self.audit) == self.applied, "HISTORY_INVALID")
         entries, releases = {}, {}
+        frozen = None
         for n, row in enumerate(self.inbox, 1):
             require(row[0] == n, "HISTORY_INVALID")
             chain = _link(chain, row)
             if n > self.applied:
                 continue
             a = self.audit[n]
-            require(a["chain"] == chain and a["n"] == n, "HISTORY_INVALID")
+            require(frozen is None and a["chain"] == chain and a["n"] == n, "HISTORY_INVALID")
+            frozen = a["frozen"]
             same(self.balances, a["before"], "HISTORY_INVALID")
             seal = digest([seal, a])
             route, code = row[1], a["code"]
@@ -154,7 +156,7 @@ class _Ledger:
                 self.reports[row[4]] = row[6]
             self.balances = _balances(self.orders, self.fills, self.released)
             same(self.balances, a["after"], "HISTORY_INVALID")
-        require(chain == self.chain and seal == self.seal, "HISTORY_INVALID")
+        require(chain == self.chain and seal == self.seal and self.frozen == frozen, "HISTORY_INVALID")
         for table, expected in (("entry", entries), ("release", releases)):
             same({k: v for k, *v in self.db.execute(f"SELECT * FROM booking_{table}")},
                  expected, "HISTORY_INVALID")
@@ -173,6 +175,7 @@ class _Ledger:
             cut = reconcile(account, lab.source, self.balances, self.fills)
             same(decode(raw), cut, "ACCOUNT_MISMATCH")
             if route in self.released:
+                require(store.order_view(account, route).get("release"), "RELEASE_MISSING")
                 return dict(code="SNAPSHOT_REPLAY", cut=digest(cut))
             if all(o["status"] != "CANCELLED" for o in cut["orders"].values()):
                 same(self.balances["reserved"], cut["reserved"], "RESERVATION_MISMATCH")
@@ -216,14 +219,15 @@ class _Ledger:
         require(route not in self.released, "LATE_FILL")
         return dict(code="BOOKED", evidence=evidence)
 
-    def settle(self, lab, stack):
+    def settle(self, lab, source, issuer, stack):
         if self.frozen or self.applied == self.received:
             return "FROZEN" if self.frozen else "IDLE"
         row = self.inbox[self.applied]
         n, route = row[:2]
         try:
             account = store.committed(self.db)
-            stack.enter_context(lab.source.lock)
+            require(lab.source is source and lab.issuer is issuer, "SOURCE_CHANGED")
+            stack.enter_context(source.lock)
             result = self._decide(row, account, lab)
         except (ValueError, KeyError, AttributeError, TypeError, IndexError, ConnectionError,
                 TimeoutError, RecursionError) as exc:
@@ -237,7 +241,7 @@ class _Ledger:
         if code == "RELEASE":
             self.released[route] = result["released"]
         after = _balances(self.orders, self.fills, self.released)
-        receipt = dict(result, n=n, route=route, before=before, after=after,
+        receipt = dict(result, n=n, route=route, before=before, after=after, frozen=self.frozen,
                        chain=_link(self.audit[n-1]["chain"] if n > 1 else digest(self.orders), row))
         db = self.db
         db.execute("INSERT INTO booking_audit VALUES (%s,%s)", (n, Jsonb(receipt)))
@@ -269,6 +273,7 @@ class Booking:
 
     def __init__(self, access, lab, reconnect):
         self.access, self.lab, self.reconnect = access, lab, reconnect
+        self._source, self._issuer = lab.source, lab.issuer
 
     @contextmanager
     def _transaction(self, db):
@@ -279,6 +284,7 @@ class Booking:
 
     def initialize(self, db):
         with self._transaction(db):
+            require(self.lab.source is self._source and self.lab.issuer is self._issuer, "SOURCE_CHANGED")
             orders = opening(store.committed(db), self.lab)
             db.execute(_DDL)
             db.execute("INSERT INTO booking_control VALUES (true,%s,0,0,%s,%s,NULL)",
@@ -328,7 +334,7 @@ class Booking:
                 except (KeyError, TypeError, ValueError, IndexError):
                     db.execute("UPDATE booking_control SET frozen='HISTORY_INVALID'")
                     return "HISTORY_INVALID"
-                return book.settle(self.lab, stack)
+                return book.settle(self.lab, self._source, self._issuer, stack)
         except (OperationalError, InterfaceError):
             return self._unknown()
 
@@ -338,6 +344,7 @@ class Booking:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             book = _Ledger(db, readonly=True)
             return dict(scope=SCOPE, orders=book.orders, balances=book.balances, positions=book.positions,
+                        inbox=tuple(book.inbox),
                         audit=book.audit, fills=book.fills, released=book.released, frozen=book.frozen,
                         received=book.received, applied=book.applied, writes=_counts(db),
                         rejections=db.execute("SELECT * FROM booking_rejection ORDER BY n").fetchall())

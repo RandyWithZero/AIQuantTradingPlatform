@@ -59,6 +59,10 @@ def settle(t, b, item, code):
         view = b.observe(db)
         assert view["applied"] == n
         print("T4", n, code, view["balances"], view["writes"])
+        if code in ("BOOKED", "RELEASE", "EXECUTION_CONFLICT"):
+            print("RECEIPT", json.dumps(view["audit"][n], sort_keys=True))
+            print("ORIGINAL", json.dumps({k: v.decode() if type(v) is bytes else v
+                                           for k, v in item.items()}, sort_keys=True))
         return view
 
 
@@ -74,6 +78,9 @@ def test_originals(lab, mode):
     for route in STOCKS:
         item = matched(t, route)
         first = settle(t, b, item, "BOOKED")
+        if mode == "LOST":
+            ack, = t.source.replay(t.join[route]["intent"], (1,))
+            assert settle(t, b, delivery(t, route, ack, "ack"), "STATUS")["balances"] == first["balances"]
         for copy in (item, delivery(t, route, item["raw"], "alias")):
             assert settle(t, b, copy, "DUPLICATE")["balances"] == first["balances"]
         assert t.source.counts()[t.join[route]["intent"]]["submissions"] == 1
@@ -103,6 +110,7 @@ def test_originals(lab, mode):
                 assert t.account.release(t.db, route) == "RETAINED"
         for route, currency in (("HK-S", "HKD"), ("US-S", "USD")):
             assert t.account.release(t.db, route) == "RELEASED"
+            assert t.restart(route) == "CANCELLED"
             cut = snapshot(t, route)
             view = settle(t, b, cut, "RELEASE")
             assert view["released"][route] == held[currency]
@@ -297,3 +305,34 @@ def test_corrupt_prefix(lab, table):
     assert b.recover(t.db) == "HISTORY_INVALID"
     with pytest.raises((ValueError, KeyError)):
         b.observe(t.db)
+
+
+def test_cannot_clear_freeze_and_consume_pending(lab):
+    t = lab()
+    b = start(t)
+    item = matched(t, "US-S")
+    settle(t, b, dict(item, acceptance=None), "MISSING_ACCEPTANCE")
+    assert b.receive(t.db, **item) == 2
+    assert b.recover(t.db) == "FROZEN"
+    t.db.execute("UPDATE booking_control SET frozen=NULL")
+    assert b.recover(t.db) == "HISTORY_INVALID"
+    assert t.db.execute("SELECT count(*) FROM booking_entry").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("key,reason", [("event_id", "EVENT_CONFLICT"), ("report_id", "REPORT_CONFLICT")])
+def test_alias_cannot_cross_orders(lab, key, reason):
+    t = lab()
+    b = start(t)
+    first = matched(t, "US-S")
+    other = matched(t, "HK-S")
+    before = settle(t, b, first, "BOOKED")
+    after = settle(t, b, dict(other, **{key: first[key]}), reason)
+    assert after["frozen"] == reason and before["balances"] == after["balances"]
+
+
+def test_replaced_source_no_lookup(lab, monkeypatch):
+    t = lab()
+    b = start(t)
+    item = matched(t, "US-S")
+    monkeypatch.setattr(t.account, "source", object())
+    assert settle(t, b, item, "SOURCE_CHANGED")["writes"]["post"] == 0

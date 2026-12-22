@@ -45,3 +45,27 @@ ops/simulator/run.sh data python -m pytest tests/core_markets -vv -rs -p no:cach
 ```
 
 全套需完整 git archive 含期权夹具和 Core 补充依赖，同隔离配置内执行 `python -m pytest -q -rs -p no:cacheprovider --junitxml=/tmp/full.xml`。临时 PostgreSQL 验证应用进程退出与重连，未覆盖数据库重启、持久卷灾备、H7 七流来源验证、跨模块接线或四行端到端。回退先停写、冻结未决并保留原件、审计和预留，经独立复核另提回退 PR，无共享迁移。
+
+## CORE-03 · 同一账户的原单与离线历史
+
+[ADR 0004](../../../docs/adr/0004-simulator-handoff.md) 的新入口独立于上面的固定实验。仅接受隔离的 SIMULATOR/A 与原 LOCAL_SIM，双开关关闭。保留旧夹具和三种旧历史的独立对照。未增加执行器、外部账户接口或共享迁移。
+
+### 原单收件与重读
+
+参见 `tests/core_markets/test_booking.py::test_originals`。FULL、LOST、CANCEL 各用新实验。组内两地共用 Shield、Relay、源实例和一个空 PostgreSQL schema。两笔 T1 提交后，用受信 `Access`、原 `handoff.Account` 和指向同一 schema 的连接工厂构造 `Booking(access, lab, reconnect)`，一次性调用 `initialize(db)`。逐笔核 T1 原件与独立签发簿，按签发现金、限价预留和实验期初零仓初始化投影，不与上游重复计算额度。读写都传入空闲连接，拒绝外层事务。先完成两地派发再开始 H7。
+
+1. Relay 提交 H7 后，将原 SIM-02 字节、独立读取的 Acceptance 规范 JSON 字节、路由和事件、回报别名交给 `receive`。通道由受信适配器选择，载荷无权指定来源。无接受凭据也保留收件。获得整数后收件已提交，尚未入账。丢 ACK 时只在原实例重连重放，保留 2、1、2 的原序号。
+2. `recover(db)` 每次取队首一条。按 Core 账户、OMS 已提交账户、源锁的顺序复核。独立核签发、四摘要、消费、尝试、Grant、Review、原位置 7、六个标记、映射、提示边界、七流及当前屏障。源 ACK 序号 1 不可替换接受证明。CALL 回滚时只用源留存的 H3 及后续已提交 H7，不补写 CALL。每条审计可按收件号回查原文，按原 ticket、水位、成交键及 manifest 摘要定位上游。未产生 Signal。
+3. SIMULATOR/A/LOCAL_SIM 域固定，跨市场只用 execution_id 判重。两种别名均受原文约束。每个新成交按股数增量乘成交价记借证券成本、贷原币现金，只接受零费。余股按限价预留。美股 USD 分每股，1 股一手，港股 HKD 分每股，100 股一手。无汇率时点和折算总额。回执、审计、分录、现金、持仓和游标同事务，提交后才可确认。更正或冲正冻结待核，禁止覆盖原账。LOST 的 4 股按 999 分成交，较旧试算 995 分多扣 16 美分。
+4. 状态仅留痕。具有 verified_snapshot 权限的适配器在两地 H7 后用 `source="ACCOUNT"` 投递独立全账切面。先核全量成交、持仓、分币余额、状态、未决和预留。撤销终态下，源端已归零与账上待释放余量分列。按港、美顺序逐笔取得并核对 Relay 的已提交 release 和原切面，只释放对应余量一次。缺证、差异或冲突冻结，保留首账、审计和积压。健康源本身拒绝第二个 X1。双凭据反例只在专用测试中模拟上游退回撮合前的检查点，复用同一源实例、签发、尝试与同库账本，两条分支各真实撮合并提交 H7。
+5. 收件或 T4 连接异常只重读同库，返回 COMMIT_UNKNOWN 和观测，禁止据此确认或自动重发。重开消费连接先查 `observe`，核清已提交前缀后再处理未决。上游源和签发簿仅在原进程有效，丢失后停写待核。摘要保护受信实验库中的历史一致性，无法鉴别整库连同锚点一起被替换的情况。
+
+### 离线试算与观测
+
+`prefix.trial_prefix(path, route, context, previous=...)` 只读 Relay SQLite 原件前缀，可传前次返回的 pages 防止回退。独立读取固定 #13 文件及 market-v2 持仓，核文件、索引、计划和持仓摘要，按原页序号、ID、引用与时点逐行和 Vega 对照。权利金按张数乘报价及乘数，交割股数按张数乘每张交割量，行权价按每股原币分。REVERSE 反向抵销被引用的原交割，恢复张数。返回的 rows 只属离线样本，缺尾页时 complete 为假。坏页由 Relay 隔离，已提交前缀损坏即停读。调用方保留最后一次已核结果。
+
+`Booking.observe(db)` 只读重复读快照，返回签发关联、已提交回执、双币、六个合约的交易持仓、拒收和写计数。独立传输识别的 OFFLINE_SAMPLE 必须逐字节命中预先固定的 SHA-256 清单且无接受凭据，错投仅留拒收审计。同文从股票通道进入仍须拒绝并冻结。MIMIC 允许一条拒绝回执，经济量不变。
+
+`writes` 中 post 和 release_call 分列写入调用，entry、release、funds、position 及币种和合约计数由行触发器记录，inbox、control、audit、rejection 单列。序列不随事务回滚，覆盖同库线程、进程和客户端重启。核已提交数量须另读 fills、released 及持仓。序列读数不受 MVCC 快照约束，在受控输入前后取样，缺失、并发边界不明或数据库重建均按未知处理。仅覆盖 Core 新表及其常规 DML，不证明其他模块、DDL 或全链路 17 量。隔离正控仅触碰模拟股票持仓及现金。
+
+在项目指定隔离 Docker 内分空库运行 `python -m pytest tests/core_markets -vv -rs -p no:cacheprovider` 和 `python -m pytest -q -rs -p no:cacheprovider`。异常先停写与消费、冻结未决，保全两端原件、授权、消费、尝试、游标、预留、单调计数及审计，另提非作者复核的回退 PR。不得清库、转交旧夹具或按旧版本继续消费。
