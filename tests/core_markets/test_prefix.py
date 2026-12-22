@@ -15,8 +15,7 @@ from backend.core.markets.samples import encode
 from backend.oms import offline
 from backend.oms.handoff import evidence
 from backend.options.lifecycle.index import read_index
-from tests.core_markets.test_booking import matched, settle, start
-from tests.oms.test_handoff import lab
+from tests.core_markets.test_booking import lab, matched, settle, start
 from tests.oms.test_index import CONTEXT
 
 

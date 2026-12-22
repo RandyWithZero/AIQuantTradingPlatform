@@ -1,8 +1,10 @@
 """Run the original upstream pair. No fixture grants, order IDs or risk decisions."""
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from uuid import uuid4
 
 import pytest
 
@@ -10,8 +12,24 @@ from backend.core.markets.booking import Booking
 from backend.core.markets.samples import encode
 from backend.simulator.markets.evidence import STOCKS
 from tests.core_markets.conftest import ACCESS
-from tests.oms.test_handoff import PLANS, lab
+from tests.oms.conftest import connect
+from tests.oms.test_handoff import PLANS, Lab
 from tests.oms.test_stock import Disconnect
+
+
+@pytest.fixture
+def lab():
+    """Return space to the shared disposable tmpfs after each isolated experiment."""
+    if os.getenv("DATA01_OPS_TEST") != "1":
+        pytest.skip("Requires isolated Ops PostgreSQL")
+    schema = "booking_" + uuid4().hex
+    with connect(schema) as db:
+        assert db.info.host == "/run/data01"
+        db.execute(f"CREATE SCHEMA {schema}")
+        try:
+            yield lambda mode="FULL": Lab(db, schema, mode)
+        finally:
+            db.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 def start(t):
