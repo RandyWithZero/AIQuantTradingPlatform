@@ -3,9 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from hashlib import sha256
 
-import psycopg
 import pytest
 
 from backend.core.markets.booking import Booking
@@ -199,3 +197,103 @@ def test_x1_divergent_histories(lab, first):
     assert view["frozen"] == "EXECUTION_CONFLICT" and b.recover(t.db) == "FROZEN"
     assert view["fills"] == before["fills"] and view["balances"] == before["balances"]
     assert view["writes"]["entry"] == 1 and list(view["fills"]) == ["X1"]
+
+
+@pytest.mark.parametrize("phase", ["inbox", "entry", "cursor", "receipt_lost", "commit_lost"])
+def test_restart(lab, phase):
+    t = lab()
+    b = start(t)
+    item = matched(t, "US-S")
+    row = b.receive(Disconnect(t.db, 1) if phase == "receipt_lost" else t.db, **item)
+    if phase == "receipt_lost":
+        assert row["code"] == "COMMIT_UNKNOWN" and row["observed"]["received"] == 1
+    else:
+        assert row == 1
+    if phase in ("entry", "cursor"):
+        text = "INSERT INTO booking_entry" if phase == "entry" else "UPDATE booking_control SET applied"
+
+        class Stop(Disconnect):
+            def execute(self, sql, *args):
+                result = self.db.execute(sql, *args)
+                if sql.startswith(text):
+                    raise RuntimeError("interrupt")
+                return result
+
+        with pytest.raises(RuntimeError, match="interrupt"):
+            b.recover(Stop(t.db, 5))
+        view = b.observe(t.db)
+        assert view["writes"]["entry"] == 1 and not view["audit"] and not view["fills"]
+        assert view["balances"]["cash"]["USD"] == 100000
+    if phase == "commit_lost":
+        res = b.recover(Disconnect(t.db, 1))
+        assert res["code"] == "COMMIT_UNKNOWN" and res["observed"]["applied"] == 1
+    with t.connect() as db:
+        restarted = Booking(b.access, t.account, t.connect)
+        assert restarted.recover(db) == ("IDLE" if phase == "commit_lost" else "BOOKED")
+        assert restarted.recover(db) == "IDLE"
+        assert restarted.observe(db)["balances"]["cash"]["USD"] == 90000
+        assert db.execute("SELECT count(DISTINCT xmin::text) FROM ("
+                          "SELECT xmin FROM booking_control UNION ALL SELECT xmin FROM booking_audit "
+                          "UNION ALL SELECT xmin FROM booking_entry UNION ALL SELECT xmin FROM "
+                          "booking_position WHERE route='US-S' UNION ALL SELECT xmin FROM "
+                          "booking_funds WHERE currency='USD') AS tx").fetchone() == (1,)
+
+
+def test_parallel_recovery(lab):
+    t = lab()
+    b = start(t)
+    item = matched(t, "HK-S")
+    assert [b.receive(t.db, **item) for _ in range(2)] == [1, 2]
+
+    def recover(_):
+        with t.connect() as reader:
+            return b.recover(reader)
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(recover, range(2))) == ["BOOKED", "DUPLICATE"]
+    assert b.observe(t.db)["writes"]["post"] == 1
+
+
+@pytest.mark.parametrize("fault", ["cash", "shares", "reserved", "executions", "orders", "premature"])
+def test_release_cut_required(lab, fault):
+    t = lab("CANCEL")
+    b = start(t)
+    for route in STOCKS:
+        settle(t, b, matched(t, route), "BOOKED")
+        t.source.confirm_cancel(t.join[route]["intent"])
+        assert t.restart(route) == "CANCELLED"
+    item = snapshot(t, "HK-S")
+    if fault != "premature":
+        assert t.account.release(t.db, "HK-S") == "RELEASED"
+        item["raw"] = encode(dict(json.loads(item["raw"]), **{fault: {}}))
+    v = settle(t, b, item, "RELEASE_MISSING" if fault == "premature" else "ACCOUNT_MISMATCH")
+    assert v["balances"]["reserved"] == {"HKD": 200000, "USD": 6000}
+    assert not v["released"]
+
+
+@pytest.mark.parametrize("change", [dict(scope=("SIMULATOR", "B")), dict(live_enabled=True),
+                                    dict(allow_options=True), dict(permitted=False)])
+def test_unauthorized(lab, change):
+    t = lab()
+    b = start(t)
+    before = b.observe(t.db)
+    denied = Booking(replace(b.access, **change), t.account, t.connect)
+    for operation in (denied.observe, denied.recover):
+        with pytest.raises(ValueError, match="FORBIDDEN"):
+            operation(t.db)
+    with pytest.raises(ValueError, match="FORBIDDEN"):
+        denied.receive(t.db, route="US-S", event_id="e", report_id="r", raw=b"")
+    with t.db.transaction(), pytest.raises(RuntimeError, match="OUTER_TRANSACTION"):
+        b.recover(t.db)
+    assert before == b.observe(t.db)
+
+
+@pytest.mark.parametrize("table", ["inbox", "entry", "audit", "funds", "position"])
+def test_corrupt_prefix(lab, table):
+    t = lab()
+    b = start(t)
+    settle(t, b, matched(t, "US-S"), "BOOKED")
+    t.db.execute(f"TRUNCATE booking_{table} CASCADE")
+    assert b.recover(t.db) == "HISTORY_INVALID"
+    with pytest.raises((ValueError, KeyError)):
+        b.observe(t.db)

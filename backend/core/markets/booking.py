@@ -6,7 +6,7 @@ from hashlib import sha256
 from psycopg import InterfaceError, OperationalError
 from psycopg.types.json import Jsonb
 
-from backend.data.outbox import digest
+from backend.data.outbox import SCOPE, digest
 from backend.oms import store
 from backend.oms.market import identifier, require
 from backend.simulator.markets.evidence import STOCKS
@@ -48,13 +48,28 @@ CREATE TABLE booking_rejection (
 CREATE FUNCTION booking_count() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM nextval(TG_ARGV[0]::regclass);
+    IF TG_TABLE_NAME = 'booking_position' THEN
+        IF TG_OP <> 'INSERT' THEN
+            PERFORM nextval(('booking_' || replace(lower(OLD.route), '-', '_') || '_count')::regclass);
+        END IF;
+        IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND OLD.route IS DISTINCT FROM NEW.route) THEN
+            PERFORM nextval(('booking_' || replace(lower(NEW.route), '-', '_') || '_count')::regclass);
+        END IF;
+    ELSIF TG_TABLE_NAME = 'booking_funds' THEN
+        IF TG_OP <> 'INSERT' THEN
+            PERFORM nextval(('booking_' || lower(OLD.currency) || '_count')::regclass);
+        END IF;
+        IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND OLD.currency IS DISTINCT FROM NEW.currency) THEN
+            PERFORM nextval(('booking_' || lower(NEW.currency) || '_count')::regclass);
+        END IF;
+    END IF;
     IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
     RETURN NEW;
 END $$;
 """
 # Sequences survive transaction rollback. Row triggers count even a write later undone.
 _TABLES = ("entry", "release", "position", "funds", "rejection", "inbox", "audit", "control")
-_COUNTERS = ("post", "release_call") + _TABLES
+_COUNTERS = ("post", "release_call", "usd", "hkd", "us_s", "hk_s", "us_c", "hk_c", "us_p", "hk_p") + _TABLES
 
 
 def _count(db, name):
@@ -93,14 +108,16 @@ def _link(chain, row):
 class _Ledger:
     """Rebuild the economic state from the committed FIFO, validating both projections."""
 
-    def __init__(self, db):
+    def __init__(self, db, *, readonly=False):
         self.db = db
+        lock = "" if readonly else " FOR UPDATE"
         row = db.execute("SELECT orders, received, applied, chain, seal, frozen "
-                         "FROM booking_control FOR UPDATE").fetchone()
+                         "FROM booking_control" + lock).fetchone()
         require(row is not None, "ACCOUNT_MISSING")
         self.orders, self.received, self.applied, self.chain, self.seal, self.frozen = row
         self.inbox = db.execute("SELECT * FROM booking_inbox ORDER BY n").fetchall()
         self.audit = dict(db.execute("SELECT * FROM booking_audit"))
+        self.identities = {}
         self.events, self.reports, self.fills, self.released = {}, {}, {}, {}
         self.balances = _balances(self.orders, {}, {})
         self._verify()
@@ -132,6 +149,7 @@ class _Ledger:
                 self.released[route] = a["released"]
                 releases[rid] = (n, a["released"])
             if code in ("BOOKED", "DUPLICATE", "STATUS"):
+                self.identities[route] = a["evidence"]["ticket"]
                 self.events[row[3]] = (row[4], row[6])
                 self.reports[row[4]] = row[6]
             self.balances = _balances(self.orders, self.fills, self.released)
@@ -164,7 +182,19 @@ class _Ledger:
             tx = store.order_view(account, route)
             release = tx.get("release")
             require(tx.state["status"] == "CANCELLED" and release, "RELEASE_MISSING")
-            same(tx.get("account_cut"), cut, "RELEASE_MISMATCH")
+            saved = tx.get("account_cut")
+            for field in ("scope", "instance", "generation", "cash", "shares", "reserved", "executions"):
+                same(saved[field], cut[field], "RELEASE_MISMATCH")
+            require(saved["orders"].keys() == cut["orders"].keys(), "RELEASE_MISMATCH")
+            for ref, old in saved["orders"].items():
+                current = cut["orders"][ref]
+                same({k: v for k, v in old.items() if k not in ("head", "manifest")},
+                     {k: v for k, v in current.items() if k not in ("head", "manifest")},
+                     "RELEASE_MISMATCH")
+                original = store.order_view(account, current["manifest"]["ticket"]["route"])
+                w = old["head"]["position"]
+                same(original.get("confirmation", str(w))["manifest"], old["manifest"], "RELEASE_MISMATCH")
+                same(original.get("source", str(w))["after"], old["head"], "RELEASE_MISMATCH")
             amount = self.balances["reserved"][tx.get("origin")["approval"]["currency"]]
             require(amount == release["amount_minor"] > 0, "RELEASE_MISMATCH")
             return dict(code="RELEASE", cut=digest(cut), released=amount,
@@ -173,6 +203,10 @@ class _Ledger:
         fill = evidence["fill"]
         if fill and fill["execution_id"] in self.fills:
             same(self.fills[fill["execution_id"]], fill, "EXECUTION_CONFLICT")
+        # Even a valid new confirmation cannot erase a previously booked suffix.
+        same(self.identities.get(route, evidence["ticket"]), evidence["ticket"], "ATTEMPT_CHANGED")
+        for x, prior in self.fills.items():
+            same(account.get("fill", x), prior, "EXECUTION_HISTORY_CHANGED")
         require(self.events.get(event, (key, raw)) == (key, raw), "EVENT_CONFLICT")
         require(self.reports.get(key, raw) == raw, "REPORT_CONFLICT")
         if not fill:
@@ -224,6 +258,9 @@ class _Ledger:
                        (after["cash"][c], after["reserved"][c], c))
         db.execute("UPDATE booking_control SET applied=%s, seal=%s, frozen=%s",
                    (n, digest([self.seal, receipt]), self.frozen))
+        # A silently skipped projection write must abort before the ACK.
+        verified = _Ledger(db)
+        require(verified.applied == n and verified.frozen == self.frozen, "WRITE_MISMATCH")
         return code
 
 
@@ -298,8 +335,9 @@ class Booking:
     def observe(self, db):
         """No ACK or advancement. Read the persisted holdings and monotone DB counters."""
         with self._transaction(db):
-            book = _Ledger(db)
-            return dict(orders=book.orders, balances=book.balances, positions=book.positions,
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            book = _Ledger(db, readonly=True)
+            return dict(scope=SCOPE, orders=book.orders, balances=book.balances, positions=book.positions,
                         audit=book.audit, fills=book.fills, released=book.released, frozen=book.frozen,
                         received=book.received, applied=book.applied, writes=_counts(db),
                         rejections=db.execute("SELECT * FROM booking_rejection ORDER BY n").fetchall())
