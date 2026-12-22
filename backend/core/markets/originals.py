@@ -5,7 +5,7 @@ from hashlib import sha256
 
 from backend.data.outbox import SCOPE, digest
 from backend.oms import store
-from backend.oms.market import Request, require
+from backend.oms.market import Request, identifier, require
 from backend.oms.proof import (JournalHead, acceptance, callback_bounds, verify_append,
                                verify_cut)
 from backend.simulator.markets.evidence import STOCKS, Config
@@ -52,6 +52,42 @@ def opening(account, lab):
                 and a.cash_minor >= a.amount_minor > 0, "RESERVATION_MISMATCH")
         orders[route] = dict(issuance=issue.digest(), origin=origin, source=source)
     return orders
+
+
+def verify_consumptions(account, orders):
+    """Check the entire T2 namespace in the same committed snapshot as H7."""
+    reason = "CONSUMPTION_MISMATCH"
+    expected = set()
+    attempts = set()
+    for route, order in orders.items():
+        tx = store.order_view(account, route)
+        # A peer can still be READY when a crashed CALL is recovered. T2
+        # writes the pair atomically, so neither half may exist on its own.
+        if tx.state["status"] in ("PENDING", "READY", "CLOSED"):
+            require(not tx.get("mapping"), reason)
+            continue
+        expected.update((route + ":attempt", route + ":consumption"))
+        for kind in ("attempt", "consumption"):
+            require(set(tx.facts.get(kind, {})) == {"one"}, reason)
+        attempt = tx.get("attempt")
+        value = attempt["value"]
+        key = value["attempt_id"]
+        require(identifier(key) and key not in attempts
+                and attempt["instance"] == order["source"]["instance"]
+                and attempt["hash"] == digest(value)
+                and value["binding_hash"] == digest(order["origin"]), reason)
+        attempts.add(key)
+        authorization = order["origin"]["approval"]["authorization_id"]
+        require(tx.get("work")["authorization_id"] == authorization, reason)
+        same(tx.get("consumption"), dict(authorization_id=authorization, consumed_by=key), reason)
+        if tx.get("mapping"):
+            ticket = tx.get("mapping")["ticket"]
+            require(ticket["authorization_id"] == authorization, reason)
+            same(ticket["attempt"], value, reason)
+
+    # order_view filters by route, so also reject unscoped and foreign facts.
+    actual = {kind for kind in account.facts if kind.rsplit(":", 1)[-1] in ("attempt", "consumption")}
+    require(actual == expected, reason)
 
 
 def _original(tx, source, ref):

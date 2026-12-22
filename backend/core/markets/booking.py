@@ -12,7 +12,7 @@ from backend.oms.market import identifier, require
 from backend.simulator.markets.evidence import STOCKS
 
 from .journal import _authorize
-from .originals import opening, reconcile, report, same
+from .originals import opening, reconcile, report, same, verify_consumptions
 from .samples import decode
 
 
@@ -105,6 +105,17 @@ def _link(chain, row):
                    None if proof is None else sha256(proof).hexdigest(), sha256(raw).hexdigest()])
 
 
+def _check_delivery(raw, cut, currency):
+    """Distinguish a local cash discrepancy from malformed or mixed evidence."""
+    delivered = decode(raw)
+    cash = delivered.get("cash")
+    require(type(cash) is dict and type(cash.get(currency)) is int, "ACCOUNT_MISMATCH")
+    # Check every other value and key before assigning the specific v49 code.
+    expected = dict(cut, cash={**cut["cash"], currency: cash[currency]})
+    same(delivered, expected, "ACCOUNT_MISMATCH")
+    require(cash[currency] == cut["cash"][currency], "CASH_MISMATCH")
+
+
 class _Ledger:
     """Rebuild the economic state from the committed FIFO, validating both projections."""
 
@@ -171,9 +182,15 @@ class _Ledger:
         require(route in STOCKS, "ROUTE_MISMATCH")
         require(channel in ("LOCAL_SIM", "ACCOUNT"), "SOURCE_UNTRUSTED")
         same(opening(account, lab), self.orders, "ISSUANCE_MISMATCH")
+        verify_consumptions(account, self.orders)
         if channel == "ACCOUNT":
             cut = reconcile(account, lab.source, self.balances, self.fills)
-            same(decode(raw), cut, "ACCOUNT_MISMATCH")
+            _check_delivery(raw, cut, self.orders[route]["origin"]["approval"]["currency"])
+            # The OMS may have released both already. Only a verified Core
+            # receipt and its committed release row establish the local prefix.
+            if all(o["status"] == "CANCELLED" for o in cut["orders"].values()):
+                if route == "US-S" or "US-S" in self.released:
+                    require("HK-S" in self.released, "RELEASE_ORDER")
             if route in self.released:
                 require(store.order_view(account, route).get("release"), "RELEASE_MISSING")
                 return dict(code="SNAPSHOT_REPLAY", cut=digest(cut))
