@@ -16,7 +16,7 @@ export function checkNavigation(markup, project) {
     for (const locale of ['zh-CN','en']) {
       for (const target of ['account','market','sources']) {
         for (const mode of ['session','snapshot','gap','revoke','history','background','timer',
-          'session-valid','snapshot-valid']) {
+          'valid','session-valid','snapshot-valid','session-equal','snapshot-equal']) {
           check(locale,target,mode)
         }
       }
@@ -52,11 +52,12 @@ export function checkNavigation(markup, project) {
     if (mode.startsWith('session')) f.session.expires = f.clock.now + 500
     const finish = page.begin()
     finish(f.attest(observation('H2')))
-    const cutoff = Math.min(f.session.expires,f.clock.now+1000) - f.session.clearBound
+    const deadline = Math.min(f.session.expires,f.clock.now+1000)
+    const cutoff = deadline - f.session.clearBound
     assert.equal(due,cutoff)
     snapshot('H2',locale,view)
-    const valid = mode.endsWith('-valid')
-    const delayed = ['session','snapshot','gap'].includes(mode)
+    const valid = mode === 'valid' || mode.endsWith('-valid')
+    const delayed = ['session','snapshot','gap'].includes(mode) || mode.endsWith('-equal')
     let label = 'Stale · Read interrupted'
     if (mode === 'revoke') {
       page.clear('revoke')
@@ -66,7 +67,8 @@ export function checkNavigation(markup, project) {
       doc.visibilityState = 'hidden'
       doc.dispatchEvent(new Event('visibilitychange'))
     } else if (mode === 'gap') f.session.allowed = false
-    else {
+    else if (mode.endsWith('-equal')) f.clock.now = deadline
+    else if (mode !== 'valid') {
       f.clock.now = cutoff - (valid ? 1 : 0)
       if (mode === 'timer') alarm()
     }
@@ -93,15 +95,17 @@ export function checkNavigation(markup, project) {
     locateSection(target,() => { events.push('check'); guard() },() => observe('select'))
     assert.deepEqual(events,['check',...(delayed ? ['clear'] : []),'lookup','select','focus','scroll'])
     assert.deepEqual([reads,arms,requests,due,cancellations],[1,1,0,cutoff,valid ? 0 : 1])
-    console.log(JSON.stringify({locale,target,mode,events,valid,readsAdded:0,armsAdded:0,requests}))
+    const result = {locale,target,mode,events:[...events],valid,now:f.clock.now,cutoff,deadline,
+      readsAdded:reads-1,armsAdded:arms-1,requests}
     // Navigation cannot postpone the original independent alarm or revive
     // an invalidated grant when the delayed callback eventually arrives.
     events.length = 0
-    f.clock.now = cutoff
+    f.clock.now = Math.max(cutoff,f.clock.now)
     f.session.allowed = true
     alarm()
     assert.deepEqual(events,valid ? ['clear'] : [])
     cleared(mode,locale,valid ? 'Stale · Read interrupted' : label,view)
     assert.equal(cancellations,1)
+    console.log(JSON.stringify(result))
   }
 }
