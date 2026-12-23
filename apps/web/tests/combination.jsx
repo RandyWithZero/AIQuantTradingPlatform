@@ -111,23 +111,24 @@ function run(markup,project,requests) {
   sample(markup,project)
   const interrupted='Stale · Read interrupted'
   function open(clock,locale,make=accountPage,f=recoveryFixture(clock)) {
-    let guardPage, view, commits = 0, deadline, schedules = 0, binding
+    const history = []
+    let guardPage, view, deadline, schedules = 0, binding
     const page = make((state,guard,origin)=>{
       guardPage=guard
       const output = markup(state,locale,guard)
       binding=f.binding(state,origin)
       view = {...project(output),locale,rows:marketRows(output)}
       view.values = view.books.length
-      commits++
+      history.push({view,binding})
     },{...f.authority,schedule(delay){
       deadline = clock.now+delay
       schedules++
       return ()=>{}
     }})
     return {
-      f,page,get view(){return view},
+      f,page,history,get view(){return view},
       visit:(target,check)=>visit(target,guardPage,check),
-      stats:()=>[commits,f.calls.starts,f.watermark(),deadline,schedules,requests(),binding],
+      stats:()=>[history.length,f.calls.starts,f.watermark(),deadline,schedules,requests(),binding],
       get binding(){return binding},
       toggle(){
         locale = locale==='en'?'zh-CN':'en'
@@ -156,15 +157,22 @@ function run(markup,project,requests) {
     const key = ['S',locale==='en'?'E':'Z',reason,first].join('-')
     const clock = {now:10}
     const a = recoveryFixture(clock), b = recoveryFixture(clock)
+    const epoch = ['local7','oldEpoch','wrongSignal','throws'].includes(scope) ? 7 : 1
+    if (epoch !== 1) for (const f of [a,b]) f.session.epoch = epoch
     const owners = {A:a.authority.localCoverage(),B:b.authority.localCoverage()}
     assert.notEqual(owners.A.signal,owners.B.signal)
     const local = new WeakMap()
+    const judgments = []
     const missing = scope==='unproven'
-    const pair = accountPair(missing ? undefined : {...owners,
-      localOnly:({signal,epoch})=>local.get(signal)===epoch})
+    const noticeOnly = scope==='noticeOnly'
+    const pair = accountPair(missing ? undefined : {...owners,localOnly:(lost,event)=>{
+      judgments.push([lost.signal===owners[first].signal,lost.epoch,event])
+      if (scope==='throws') throw Error('scope unavailable')
+      return local.get(lost.signal)===lost.epoch && (event==='abort' || event===reason)
+    }})
     const pages = {A:open(clock,locale,pair.A,a),B:open(clock,other,pair.B,b)}
     const early = pages[first], late = pages[second]
-    const keep = scope==='local'
+    const keep = scope==='local' || scope==='local7'
     const explicit = reason==='revoke'?'Read denied':interrupted
     const empty = {A:'empty',B:'empty'}
     const expected = keep ? {...empty,[second]:'H2'} : empty
@@ -176,27 +184,36 @@ function run(markup,project,requests) {
         const {values,alerts,locale} = p.view
         const signalLost = owners[name].signal.aborted
         console.log(JSON.stringify({key,runId:key+'/'+scope,step,now:clock.now,name,locale,status:p.view.status,
-          signalLost,allowed:p.f.session.allowed,commits:commits(p),values,warning:alerts.length,
+          epoch,judgments,signalLost,allowed:p.f.session.allowed,commits:commits(p),values,warning:alerts.length,
           binding:p.binding,verified:p.f.watermark(),starts,checks,deletes,requests:requests(),physical:'BLOCKED'}))
         p.expect(visible,p===early?earlyLabel:lateLabel)
-        assert.deepEqual(p.binding,visible?{epoch:1,k:41,ticket:1,request:1}:null)
+        assert.deepEqual(p.binding,visible?{epoch,k:41,ticket:1,request:1}:null)
         assert.equal(p.f.watermark(),missing?40:41)
         assert.deepEqual([starts,checks,deletes],missing?[0,0,[]]:[1,1,[true]])
         assert.equal(requests(),0)
       }
       checkRows([pages.A.view,pages.B.view],shown)
     }
+    function single(p,action,step,shown,earlyLabel,lateLabel) {
+      const peer = p===early ? late : early
+      const start = commits(p), previous = peer.stats(), previousView = peer.view
+      action()
+      // The following screen oracle must inspect the sole new commit.
+      assert.equal(commits(p),start+1,step)
+      assert.equal(p.history[start].view,p.view,step)
+      assert.equal(p.history[start].binding,p.binding,step)
+      assert.deepEqual(peer.stats(),previous,step)
+      assert.equal(peer.view,previousView,step)
+      samplePair(step,shown,earlyLabel,lateLabel)
+    }
     function switches() {
       for (const p of [early,late]) {
         const original = p.view.locale
         for (const next of [original==='en'?'zh-CN':'en',original]) {
-          const peer = p===early ? late : early
-          const previous = peer.stats()
-          p.toggle()
+          const step = ['switch',p===early?first:second,next].join('/')
+          if (missing) single(p,p.toggle,step,empty,'No snapshot','No snapshot')
+          else single(p,p.toggle,step,expected,explicit)
           assert.equal(p.view.locale,next)
-          assert.deepEqual(peer.stats(),previous)
-          if (missing) samplePair('switch',empty,'No snapshot','No snapshot')
-          else samplePair('switch',expected,explicit)
         }
       }
     }
@@ -215,31 +232,47 @@ function run(markup,project,requests) {
     const peerTicket = late.binding
     clock.now++
     // Only the local control has positive scope evidence for this exact event.
-    if (keep) local.set(owners[first].signal,owners[first].epoch)
-    early.f.session.allowed = false
+    if (keep) local.set(owners[first].signal,epoch)
+    if (scope==='oldEpoch') local.set(owners[first].signal,1)
+    if (scope==='wrongSignal') local.set(owners[second].signal,epoch)
     // No peer input, polling, navigation or repaint before either observation.
     function pending(step,label,extra) {
       samplePair(step,expected,label)
-      assert.equal(owners[first].signal.aborted,true)
+      assert.equal(owners[first].signal.aborted,!noticeOnly)
+      assert.equal(early.f.session.allowed,noticeOnly)
       assert.equal(owners[second].signal.aborted,false)
       assert.equal(late.f.session.allowed,true)
       assert.equal(commits(early),before[0]+1+extra)
       assert.equal(commits(late),before[1]+Number(!keep))
       if (keep) assert.equal(late.binding,peerTicket)
     }
-    pending('before explicit clear',interrupted,0)
+    if (noticeOnly) {
+      // The only input at t11 is the early page's real public clear method.
+      samplePair('before explicit clear',{A:'H2',B:'H2'})
+    } else {
+      early.f.session.allowed = false
+      pending('before explicit clear',interrupted,0)
+      assert.deepEqual(judgments,[[true,epoch,'abort']])
+    }
     early.page.clear(reason)
-    pending('after early clear',explicit,1)
+    pending('after early clear',explicit,noticeOnly?0:1)
+    if (noticeOnly) assert.deepEqual(judgments,[])
+    if (keep) assert.deepEqual(judgments,[[true,epoch,'abort'],[true,epoch,reason]])
     switches()
     assert.equal(owners[second].signal.aborted,false)
-    if (keep) return
+    if (keep) {
+      assert.equal(late.binding,peerTicket)
+      return
+    }
+    const steady = [early.stats(),late.stats()]
     assert.equal(late.page.begin(),undefined)
-    late.f.abortOnly()
-    assert.equal(owners[second].signal.aborted,true)
+    if (!noticeOnly) late.f.abortOnly()
+    assert.equal(owners[second].signal.aborted,!noticeOnly)
+    assert.deepEqual([early.stats(),late.stats()],steady)
     clock.now++
     samplePair('before late clear',empty,explicit)
-    late.page.clear(reason)
-    samplePair('after late clear',empty,explicit,explicit)
+    single(late,()=>late.page.clear(reason),'after late clear',empty,explicit,explicit)
+    if (noticeOnly) for (const owner of Object.values(owners)) assert.equal(owner.signal.aborted,false)
   }
   for (const locale of ['zh-CN','en']) {
     const other = locale==='en'?'zh-CN':'en'
@@ -307,7 +340,8 @@ function run(markup,project,requests) {
     for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
       const second = first==='A'?'B':'A'
       // Preserve the independent-reader S failure below as a separate control.
-      for (const scope of ['global','local','unproven']) pairedLoss(locale,other,reason,first,second,scope)
+      for (const scope of ['global','local','unproven','noticeOnly','local7','oldEpoch','wrongSignal','throws'])
+        pairedLoss(locale,other,reason,first,second,scope)
       for (const [mode,reverse] of [['D',false],['D',true],['S',false],['local',false]]) {
         const clock = {now:10}
         const pages = {A:open(clock,locale),B:open(clock,other)}

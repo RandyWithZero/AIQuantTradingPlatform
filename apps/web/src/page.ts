@@ -31,7 +31,7 @@ type Commit = (state: Display, beforeNavigate: () => void, origin?: Observation)
 type PairProof = {
   A: Coverage
   B: Coverage
-  localOnly: (lost: Coverage) => boolean
+  localOnly: (lost: Coverage, event: 'abort' | 'offline' | 'revoke') => boolean
 }
 export function accountPair(proof?: PairProof) {
   const hidden = (commit: Commit) => accountPage(commit)
@@ -45,12 +45,15 @@ export function accountPair(proof?: PairProof) {
   const stop = new AbortController()
   const attached = new Set<AbortSignal>()
   function bind({signal,epoch}: Coverage) {
-    signal.addEventListener('abort', () => {
+    function lose(event: 'abort' | 'offline' | 'revoke') {
+      if (stop.signal.aborted) return
       try {
-        if (proof?.localOnly({signal,epoch}) === true) return
+        // A local exception needs the actual abort and evidence for this event.
+        if (signal.aborted && proof?.localOnly({signal,epoch},event) === true) return
       } catch { /* Unknown scope closes the pair. */ }
       stop.abort()
-    }, {once:true})
+    }
+    signal.addEventListener('abort', () => lose('abort'), {once:true})
     return (commit: Commit, authority: Authority) => {
       if (stop.signal.aborted || signal.aborted) return hidden(commit)
       function pinned() {
@@ -64,7 +67,7 @@ export function accountPair(proof?: PairProof) {
         return hidden(commit)
       }
       return createPage(commit, {...authority, localCoverage: () =>
-        attached.size === 2 ? pinned() : undefined}, stop.signal)
+        attached.size === 2 ? pinned() : undefined}, {stop:stop.signal, lose})
     }
   }
   return {A:bind(proof.A), B:bind(proof.B)}
@@ -76,7 +79,10 @@ export function accountPage(commit: Commit, authority?: Authority) {
   return createPage(commit, authority)
 }
 
-function createPage(commit: Commit, authority?: Authority, stopDisplay?: AbortSignal) {
+function createPage(commit: Commit, authority?: Authority, pair?: {
+  stop: AbortSignal
+  lose: (reason: 'offline' | 'revoke') => void
+}) {
   let active = true
   let epoch = -1
   let invalidThrough = -1
@@ -264,15 +270,25 @@ function createPage(commit: Commit, authority?: Authority, stopDisplay?: AbortSi
     else reader.disconnect()
     paint()
   }
-  stopDisplay?.addEventListener('abort', () => clear('offline'), {once:true})
+  const stopHere = () => clear('offline')
+  pair?.stop.addEventListener('abort', stopHere, {once:true})
+  function notify(reason: Parameters<typeof clear>[0], notice?: Coverage) {
+    if (pair && (reason === 'offline' || reason === 'revoke')) {
+      // The caller commits its own label exactly once. The latch withdraws
+      // the peer synchronously even if neither underlying signal has aborted.
+      pair.stop.removeEventListener('abort', stopHere)
+      pair.lose(reason)
+    }
+    clear(reason, notice)
+  }
   paint()
 
   return {
-    clear,
+    clear: pair ? notify : clear,
     repaint: paint,
     get cancellationFailure() { return cancellationFailure },
     begin() {
-      if (!active || !authority || stopDisplay?.aborted || cancelling || cancellationFailure) return
+      if (!active || !authority || pair?.stop.aborted || cancelling || cancellationFailure) return
       candidate = undefined
       const token = pending = Symbol()
       const accept = reader.begin()
