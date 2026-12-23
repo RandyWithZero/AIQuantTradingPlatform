@@ -399,3 +399,83 @@ for (const notice of ['current','unknown','malformed','peer','expired']) test('R
   p.page.clear('revoke', {current:current.proof,unknown:undefined,malformed:{signal:other.proof.signal},peer:other.proof,expired:old.proof}[notice])
   p.expect(42,null)
 })
+
+for (const id of ['A','B']) {
+  for (const mode of ['continuous','abort','refuse','foreign-between']) {
+    test('P02 '+id+' first rejection then '+mode,()=>{
+      const p=open(id,{now:10},'P02/rejected/'+mode)
+      const {f}=p
+      const signal=f.authority.coverage().signal
+      const finish=p.begin()
+      const bad=f.attest(observation('H2'),{previous:39})
+      finish(bad,'reject previous 39',rejected(40))
+      assert.deepEqual([f.calls.starts,f.calls.checks,f.calls.deletes],[1,1,[true]])
+      assert.equal(f.has(bad),false)
+      assert.equal(signal.aborted,false)
+      assert.equal(p.scheduled.length,0)
+      p.expect(40,null)
+
+      if (mode==='continuous') {
+        f.clock.now=11
+        assert.equal(f.authority.coverage().signal,signal)
+        p.read(40,'no interruption: same epoch and new ticket')
+        return
+      }
+      if (mode==='foreign-between') {
+        const peer=recoveryFixture(f.clock)
+        peer.session.epoch=9
+        p.authority.coverage=peer.authority.coverage
+        p.begin()(f.attest(observation('H2')),'foreign 9 between rejection and loss',rejected(40))
+        p.authority.coverage=f.authority.coverage
+      }
+      f.abortOnly(mode==='refuse')
+      assert.equal(signal.aborted,true)
+      assert.deepEqual([f.session.epoch,f.session.allowed],[1,true])
+      f.clock.now=11
+      const next=f.authority.coverage()
+      if (mode==='refuse') assert.equal(next,undefined)
+      else {
+        assert.equal(next.epoch,1)
+        assert.notEqual(next.signal,signal)
+        assert.equal(next.signal.aborted,false)
+      }
+      const deliver=p.begin()
+      const blocked=f.attest(observation('H2'),{previous:40,watermark:41})
+      deliver(blocked,'interrupted epoch 1',held(40))
+      assert.equal(f.has(blocked),true)
+      assert.equal(p.scheduled.length,0)
+      assert.ok(p.commits.every(c=>!c.state.snapshot && c.binding===null))
+      f.clock.now=12
+      f.session.epoch=2
+      p.expect(40,null)
+      const fresh=p.read(40,'new epoch 2 only')
+      assert.notEqual(fresh.body,blocked)
+      assert.equal(f.has(blocked),true)
+      assert.equal(p.commits.at(-1).binding.epoch,2)
+      assert.equal(p.commits.at(-1).state.snapshot.hold,'NEEDS_REVIEW')
+    })
+  }
+
+  test('P02 '+id+' interruption after first rejection of a later epoch',()=>{
+    const p=open(id,{now:10},'P02/later')
+    const {f}=p
+    p.read(40)
+    f.clock.now++
+    f.session.epoch=2
+    p.expect(41,null)
+    const reject=p.begin()
+    reject(f.attest(observation('H2'),{previous:40}),'bad predecessor after withdrawal',rejected(41))
+    const blankFrom=p.commits.length
+    f.abortOnly()
+    f.clock.now++
+    const retry=p.begin()
+    const blocked=f.attest(observation('H2'))
+    retry(blocked,'interrupted epoch 2',held(41))
+    assert.ok(p.commits.slice(blankFrom).every(c=>!c.state.snapshot && c.binding===null))
+    f.session.epoch=3
+    f.clock.now++
+    p.read(41,'epoch 3 only')
+    assert.equal(f.has(blocked),true)
+    assert.equal(p.commits.at(-1).binding.epoch,3)
+  })
+}

@@ -43,26 +43,40 @@ export function accountPage(commit: Commit, authority?: Authority) {
   // A pending abort must prevent a same-epoch retry, but an unverified
   // high number must never become the lower bound for local authorization.
   const interrupted = new Set<number>()
+  // A rejected ticket ends a read, not observation of the signal. Keep
+  // observations across missing or misrouted retries until a verified handoff.
+  const watching = new Map<AbortSignal, number>()
   function withdraw() {
-    if (candidate) interrupted.add(candidate.epoch)
+    for (const n of watching.values()) interrupted.add(n)
+    retireObservers()
     if (local) closed.set(local.signal, local.epoch)
     invalidThrough = Math.max(invalidThrough, epoch)
   }
-  function lost() {
-    if (local?.signal.aborted || candidate?.signal.aborted) clear('offline')
+  function lost(event: Event) {
+    const signal = event.currentTarget
+    if (!(signal instanceof AbortSignal) || !signal.aborted) return
+    const n = watching.get(signal)
+    if (n === undefined) return
+    watching.delete(signal)
+    interrupted.add(n)
+    // A rejected foreign signal must not cancel a different pending epoch.
+    if (local?.signal === signal || candidate?.signal === signal || candidate?.epoch === n)
+      clear('offline')
   }
-  function untrackCandidate() {
-    if (candidate && candidate.signal !== local?.signal)
-      candidate.signal.removeEventListener('abort', lost)
-    candidate = undefined
+  function retireObservers(keep?: AbortSignal) {
+    for (const signal of watching.keys()) {
+      if (signal === keep) continue
+      signal.removeEventListener('abort', lost)
+      watching.delete(signal)
+    }
   }
   function track(proof: Coverage) {
-    untrackCandidate()
     candidate = {signal:proof.signal, epoch:proof.epoch}
-    candidate.signal.addEventListener('abort', lost, {once:true})
+    watching.set(proof.signal, proof.epoch)
+    proof.signal.addEventListener('abort', lost, {once:true})
   }
   function promote(proof: Coverage) {
-    if (local && local.signal !== proof.signal) local.signal.removeEventListener('abort', lost)
+    retireObservers(proof.signal)
     local = proof
     epoch = proof.epoch
     candidate = undefined
@@ -197,8 +211,8 @@ export function accountPage(commit: Commit, authority?: Authority) {
     }
     if (reason === 'suspend') active = false
     if (reason === 'restore') active = true
-    // Suspension drops the completion but an in-flight loss still seals its epoch.
-    if (reason === 'offline' || reason === 'revoke') untrackCandidate()
+    // Suspension drops the completion but retains continuity observations.
+    candidate = undefined
     pending = undefined
     if (reason === 'revoke') reader.revoke()
     else reader.disconnect()
@@ -212,7 +226,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
     get cancellationFailure() { return cancellationFailure },
     begin() {
       if (!active || !authority || cancelling || cancellationFailure) return
-      untrackCandidate()
+      candidate = undefined
       const token = pending = Symbol()
       const accept = reader.begin()
       paint()
@@ -220,7 +234,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
         if (pending !== token) return
         pending = undefined
         accept(response)
-        untrackCandidate()
+        candidate = undefined
         paint()
       }
     },
