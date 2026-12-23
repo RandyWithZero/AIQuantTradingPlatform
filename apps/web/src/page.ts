@@ -25,9 +25,58 @@ const scheduleExpiry: Schedule = (delay, expire) => {
 
 type Commit = (state: Display, beforeNavigate: () => void, origin?: Observation) => void
 
+// One synchronous display domain, one generation. Only a trusted source can
+// bind both local streams and attest a loss limited to the exact losing stream.
+// Separate browser tabs have no such guarantee. Omit the proof in that case.
+type PairProof = {
+  A: Coverage
+  B: Coverage
+  localOnly: (lost: Coverage) => boolean
+}
+export function accountPair(proof?: PairProof) {
+  const hidden = (commit: Commit) => accountPage(commit)
+  const valid = (p?: Coverage) => p && Number.isSafeInteger(p.epoch) && p.epoch >= 0
+    && p.signal instanceof AbortSignal && !p.signal.aborted
+  if (!proof || !valid(proof.A) || !valid(proof.B) || proof.A.signal === proof.B.signal
+      || typeof proof.localOnly !== 'function') return {A:hidden, B:hidden}
+
+  // This latch can only remove displays. It never changes either authority,
+  // supplies a read grant, or forwards a peer's explicit notice.
+  const stop = new AbortController()
+  const attached = new Set<AbortSignal>()
+  function bind({signal,epoch}: Coverage) {
+    signal.addEventListener('abort', () => {
+      try {
+        if (proof?.localOnly({signal,epoch}) === true) return
+      } catch { /* Unknown scope closes the pair. */ }
+      stop.abort()
+    }, {once:true})
+    return (commit: Commit, authority: Authority) => {
+      if (stop.signal.aborted || signal.aborted) return hidden(commit)
+      function pinned() {
+        const owner = authority.localCoverage?.()
+        if (owner?.signal === signal && owner.epoch === epoch) return owner
+      }
+      try {
+        if (!attached.has(signal) && pinned()) attached.add(signal)
+        else return hidden(commit)
+      } catch {
+        return hidden(commit)
+      }
+      return createPage(commit, {...authority, localCoverage: () =>
+        attached.size === 2 ? pinned() : undefined}, stop.signal)
+    }
+  }
+  return {A:bind(proof.A), B:bind(proof.B)}
+}
+
 // No authority is wired into the offline page. Only the isolated tests supply
 // a verifier. A blank first render is mandatory even when a prior K is known.
 export function accountPage(commit: Commit, authority?: Authority) {
+  return createPage(commit, authority)
+}
+
+function createPage(commit: Commit, authority?: Authority, stopDisplay?: AbortSignal) {
   let active = true
   let epoch = -1
   let invalidThrough = -1
@@ -215,6 +264,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
     else reader.disconnect()
     paint()
   }
+  stopDisplay?.addEventListener('abort', () => clear('offline'), {once:true})
   paint()
 
   return {
@@ -222,7 +272,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
     repaint: paint,
     get cancellationFailure() { return cancellationFailure },
     begin() {
-      if (!active || !authority || cancelling || cancellationFailure) return
+      if (!active || !authority || stopDisplay?.aborted || cancelling || cancellationFailure) return
       candidate = undefined
       const token = pending = Symbol()
       const accept = reader.begin()
