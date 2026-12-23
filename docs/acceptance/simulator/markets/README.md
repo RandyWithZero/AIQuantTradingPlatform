@@ -49,3 +49,16 @@ python -m pytest -q -rs -p no:cacheprovider --tb=short --junitxml=/tmp/result.xm
 每版单列 194 项输入索引，含组合步骤和双向 X1。送审用完整 HEAD、审查人、镜像、命令、退出码和日志摘要，合入后另核合并提交、远端 main、文件及同一批向量。准确版本和结论留在对应交付记录，代码内不自签。未运行的版本记 NOT RUN。
 
 若发现版本漂移、重投重复入账或缺证放行，停止新增和消费，保留原始事件、审计、未决预留及尝试。测试增量可经独立评审另提回退 PR，无共享迁移。Paper、实盘、生产与真实行权均未运行。
+
+### 旧 OMS 与 Core 的全程观测
+
+`test_offline.py` 的 58 个用例另开两套旧表，含每市场 27 个输入 ID 及四个 UNITS 对照。每例在初读前向实际使用的两套表安装行触发器，每张表有独立的非事务序列。写入后即使撤销或回滚仍会推进，清表也计数。查同一条 Z0 的 `before.legacy`、`after.legacy` 和 `legacy_allowed`。以下限额均须精确相等，缺表、缺计数或额外写入即失败。
+
+|表|正常预览、试算及恢复|可信错投|MIMIC|
+|---|---:|---:|---:|
+|oms_fact、oms_control、oms_audit 各表|0|0|0|
+|offline_rejection|0|1|0|
+|core_delivery、core_receipt 各表|0|0|1|
+|core_account|0|0|2|
+
+可信错投只留拒收记录。MIMIC 一次入队、一次冻结推进，保留原件和唯一拒绝收据，冻结重读不能写入。查 `LEGACY_CONTROL` 的独立正控，OMS 从另一连接回滚尝试、控制行及审计，Core 回滚拒收与冻结后再合法冻结。两例均要求识别额外写入，不计入 194 个输入。

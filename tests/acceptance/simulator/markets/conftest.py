@@ -45,7 +45,13 @@ def funded(t):
 
 
 @pytest.fixture
-def custody(request, active, tmp_path):
+def legacy_writes():
+    """Overridden by the offline suite that also opens the original OMS and Core."""
+    return None
+
+
+@pytest.fixture
+def custody(request, active, tmp_path, legacy_writes):
     """Wrap each original option vector including its rejects and replays."""
     from .observer import observe
     from .plan import OPTIONS, QUOTES, quote
@@ -68,5 +74,5 @@ def custody(request, active, tmp_path):
         case = r + "-" + mode
     elif not case:
         case = r + ("-UNITS" if request.node.originalname == "test_units" else "-PREVIEW")
-    with observe(active, tmp_path / "calls", r, step, case, originals, legacy=target == "MIMIC"):
+    with observe(active, tmp_path / "calls", r, step, case, originals, legacy=legacy_writes, target=target):
         yield originals

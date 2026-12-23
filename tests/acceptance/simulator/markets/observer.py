@@ -10,7 +10,7 @@ from pathlib import Path
 
 from backend.oms.handoff import evidence
 
-from .plan import OPTIONS, wire
+from .plan import OPTIONS, STOCKS, wire
 
 COVERAGE = json.loads(Path("contracts/simulator-handoff/coverage.json").read_bytes())
 PROTECTED = {
@@ -75,6 +75,55 @@ def install(db):
                    "FOR EACH ROW EXECUTE FUNCTION qa_count()")
 
 
+class LegacyWrites:
+    """Observe the two actual legacy schemas, independently of the funded account."""
+
+    OMS = ("oms_fact", "oms_audit", "oms_control")
+    CORE = ("core_account", "core_delivery", "core_receipt", "offline_rejection")
+
+    def __init__(self, oms, core):
+        self.sources = ((oms, self.OMS), (core, self.CORE))
+        for conn, tables in self.sources:
+            conn.execute("""
+                CREATE FUNCTION qa_legacy_count() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval(format('%I.%I', TG_TABLE_SCHEMA, 'qa_' || TG_TABLE_NAME)::regclass);
+                    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+                    RETURN NEW;
+                END $$;
+            """)
+            for table in tables:
+                # Table names come exclusively from the fixed lists above.
+                conn.execute(f"CREATE SEQUENCE qa_{table}")
+                conn.execute(f"CREATE TRIGGER qa_write BEFORE INSERT OR UPDATE OR DELETE ON {table} "
+                             "FOR EACH ROW EXECUTE FUNCTION qa_legacy_count()")
+                conn.execute(f"CREATE TRIGGER qa_clear BEFORE TRUNCATE ON {table} "
+                             "FOR EACH STATEMENT EXECUTE FUNCTION qa_legacy_count()")
+
+    def read(self):
+        return {
+            table: conn.execute(f"SELECT CASE WHEN is_called THEN last_value ELSE 0 END "
+                                f"FROM qa_{table}").fetchone()[0]
+            for conn, tables in self.sources for table in tables
+        }
+
+    @staticmethod
+    def allowance(target):
+        if target == "MIMIC":
+            # Enqueue and advance once. The frozen read must only reconstruct the receipt.
+            return dict(core_account=2, core_delivery=1, core_receipt=1)
+        if target in STOCKS:
+            return dict(offline_rejection=1)
+        assert target is None
+        return {}
+
+    @classmethod
+    def verify(cls, before, after, allowed):
+        expected = dict.fromkeys(cls.OMS + cls.CORE, 0)
+        assert before == expected
+        assert after == (expected | allowed), f"unexpected legacy writes: {after}, allowed: {allowed}"
+
+
 def sample(t, book):
     with t.connect() as db:
         ledger = book.observe(db)
@@ -107,13 +156,19 @@ def sample(t, book):
 
 
 @contextmanager
-def observe(pair, trace, route, step, case, originals, *, allowed=None, legacy=False):
+def observe(pair, trace, route, step, case, originals, *, allowed=None, legacy=None, target=None):
     assert route in OPTIONS and step in COVERAGE["checkpoints"] and originals
     start = trace.stat().st_size if trace.exists() else 0
     before = sample(*pair)
+    assert target is None or legacy is not None
+    permitted = LegacyWrites.allowance(target)
+    if legacy is not None:
+        before["legacy"] = legacy.read()
     with profile(trace):
         yield
     after = sample(*pair)
+    if legacy is not None:
+        after["legacy"] = legacy.read()
     events = [json.loads(line) for line in trace.read_bytes()[start:].splitlines()]
     calls = [name for _, _, name in events if not name.endswith(".marker")]
     expected = dict(before, core=before["core"].copy())
@@ -121,8 +176,11 @@ def observe(pair, trace, route, step, case, originals, *, allowed=None, legacy=F
         assert k in {"control", "inbox", "audit", "rejection"}
         expected["core"][k] += delta
     print("Z0", case, json.dumps(dict(ref=f"audit/{route}/{step}", before=before, after=after,
-                                     events=events, offset=start, allowed=allowed,
+                                     events=events, offset=start, allowed=allowed, legacy_allowed=permitted,
                                      hashes=[sha256(raw).hexdigest() for raw in originals]), sort_keys=True))
     assert len(events) >= 2 and events[0][-1].endswith(".marker") and events[-1][-1].endswith(".marker")
-    assert calls == ([LEGACY_REVIEW, LEGACY_REVIEW + ".restore"] if legacy else [])
+    assert calls == ([LEGACY_REVIEW, LEGACY_REVIEW + ".restore"] if target == "MIMIC" else [])
+    if legacy is not None:
+        legacy.verify(before["legacy"], after["legacy"], permitted)
+        expected["legacy"] = before["legacy"] | permitted
     assert after == expected

@@ -15,12 +15,19 @@ from backend.options.chain import Rejected
 from backend.options.market import preview_market
 from tests.risk_markets.conftest import BOUNDARY, EXAMPLES
 
+from .observer import LegacyWrites
 from .plan import OPTIONS, STOCKS, check_bytes, report, rows, wire
 
 
+@pytest.fixture
+def legacy_writes(db, account):
+    return LegacyWrites(db, account.db)
+
+
 @pytest.fixture(autouse=True)
-def observe(account, db, request, custody):
+def observe(account, db, request, custody, legacy_writes):
     """Observe actual Python entry points on this thread and the separate Core schema."""
+    assert isinstance(legacy_writes, LegacyWrites)
     watch = {
         "backend.oms.stock": {"intake", "receive", "dispatch"},
         "backend.simulator.markets.gateway": {"submit", "match"},
@@ -58,6 +65,7 @@ def observe(account, db, request, custody):
     assert initial == final and initial[:3] == (0, 0, 0)
     assert before["balances"] == after["balances"]
     if request.node.callspec.params.get("target") == "MIMIC":
+        assert after["code"] == "FROZEN" and after["frozen"] == "MISSING_ACCEPTANCE"
         assert hits == ["backend.core.markets.stocks.apply"]
         assert [r["code"] for r in account.audit()] == ["MISSING_ACCEPTANCE"]
     else:
@@ -230,6 +238,8 @@ def test_delivery(route, target, account, custody):
     rejected = account.db.execute("SELECT route,raw,reason FROM offline_rejection").fetchall()
     if mimic:
         assert reply == 1 and not rejected
+        assert account.db.execute("SELECT callback,route,source,acceptance,raw FROM core_delivery").fetchall() == [
+            ("CB-" + case, stock, "LOCAL_SIM", None, raw)]
         state = account.step()
         assert state["code"] == state["frozen"] == "MISSING_ACCEPTANCE"
         report(case, recovery=state)

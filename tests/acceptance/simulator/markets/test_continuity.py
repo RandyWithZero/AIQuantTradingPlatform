@@ -17,7 +17,7 @@ from tests.oms.conftest import connect
 from tests.risk_markets.conftest import BOUNDARY, shift
 
 from .conftest import funded
-from .observer import marker, observe, profile, sample
+from .observer import LegacyWrites, marker, observe, profile, sample
 from .plan import OPTIONS, STOCKS, quote, rows, wire
 from .test_offline import core_events, position, vega
 
@@ -163,6 +163,47 @@ def test_custody_clock(route, tmp_path, active):
                     result = str(exc)
                 print("CLOCK", route, at, result)
                 assert result == expected
+
+
+def test_legacy_oms_rollback(db, account):
+    counters = LegacyWrites(db, account.db)
+    before = counters.read()
+    schema, = db.execute("SELECT current_schema()").fetchone()
+    with connect(schema) as other, other.transaction(force_rollback=True):
+        other.execute("""INSERT INTO oms_fact VALUES ('attempt','control','{"attempt_id":"control"}')""")
+        other.execute("UPDATE oms_control SET revision=revision+1")
+        other.execute("INSERT INTO oms_audit VALUES (1,'control','rollback','a','b','{}')")
+    assert db.execute("SELECT revision, (SELECT count(*) FROM oms_fact), "
+                      "(SELECT count(*) FROM oms_audit) FROM oms_control").fetchone() == (0, 0, 0)
+    after = counters.read()
+    print("LEGACY_CONTROL OMS", json.dumps([before, after]))
+    assert after == dict(before, oms_fact=1, oms_control=1, oms_audit=1)
+    with pytest.raises(AssertionError, match="unexpected legacy writes"):
+        counters.verify(before, after, {})
+
+
+def test_legacy_core_rollback(db, account):
+    counters = LegacyWrites(db, account.db)
+    before = counters.read()
+    item = dict(callback="CB-control", route="HK-S", raw=next(core_events("HK-P")), acceptance=None)
+    with account.db.transaction(force_rollback=True):
+        assert account.send(item, source="OFFLINE_SAMPLE") == "OFFLINE_REJECTED"
+        assert account.send(item, source="LOCAL_SIM") == 1
+        assert account.step()["code"] == "MISSING_ACCEPTANCE"
+    assert account.step()["code"] == "IDLE" and not account.audit()
+    assert account.db.execute("SELECT received, applied, hold, (SELECT count(*) FROM core_delivery), "
+                              "(SELECT count(*) FROM offline_rejection) FROM core_account").fetchone() == (
+        0, 0, None, 0, 0)
+    rolled_back = counters.read()
+    assert rolled_back == dict(before, offline_rejection=1, core_account=2, core_delivery=1, core_receipt=1)
+    # A real permitted freeze cannot hide earlier rolled-back writes to those same tables.
+    assert account.send(item, source="LOCAL_SIM") == 1
+    assert account.step()["code"] == "MISSING_ACCEPTANCE"
+    after = counters.read()
+    print("LEGACY_CONTROL CORE", json.dumps([before, rolled_back, after]))
+    assert after == dict(rolled_back, core_account=4, core_delivery=2, core_receipt=2)
+    with pytest.raises(AssertionError, match="unexpected legacy writes"):
+        counters.verify(before, after, counters.allowance("MIMIC"))
 
 
 def test_sentinel(lab, tmp_path):
