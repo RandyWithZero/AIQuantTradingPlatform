@@ -15,12 +15,19 @@ from backend.options.chain import Rejected
 from backend.options.market import preview_market
 from tests.risk_markets.conftest import BOUNDARY, EXAMPLES
 
+from .observer import LegacyWrites
 from .plan import OPTIONS, STOCKS, check_bytes, report, rows, wire
 
 
+@pytest.fixture
+def legacy_writes(db, account):
+    return LegacyWrites(db, account.db)
+
+
 @pytest.fixture(autouse=True)
-def observe(account, db, request):
+def observe(account, db, request, custody, legacy_writes):
     """Observe actual Python entry points on this thread and the separate Core schema."""
+    assert isinstance(legacy_writes, LegacyWrites)
     watch = {
         "backend.oms.stock": {"intake", "receive", "dispatch"},
         "backend.simulator.markets.gateway": {"submit", "match"},
@@ -30,6 +37,8 @@ def observe(account, db, request):
     hits = []
 
     def trace(frame, event, arg):
+        if previous is not None:
+            previous(frame, event, arg)
         if event == "call":
             module = frame.f_globals.get("__name__")
             name = frame.f_code.co_name
@@ -56,6 +65,7 @@ def observe(account, db, request):
     assert initial == final and initial[:3] == (0, 0, 0)
     assert before["balances"] == after["balances"]
     if request.node.callspec.params.get("target") == "MIMIC":
+        assert after["code"] == "FROZEN" and after["frozen"] == "MISSING_ACCEPTANCE"
         assert hits == ["backend.core.markets.stocks.apply"]
         assert [r["code"] for r in account.audit()] == ["MISSING_ACCEPTANCE"]
     else:
@@ -82,7 +92,8 @@ def core_events(route):
 
 
 @pytest.mark.parametrize("route", OPTIONS)
-def test_units(route):
+def test_units(route, custody):
+    custody.append(position(route))
     [plan] = rows("preview", route)
     p = preview_market(position(route).decode(), route=route, context=BOUNDARY)
     terms = p.terms
@@ -98,13 +109,14 @@ def test_units(route):
 
 @pytest.mark.parametrize("route", OPTIONS)
 @pytest.mark.parametrize("mode", ["V", "V-GAP", "V-TARGET", "V-LATE", "V-CONFLICT", "V-TRUNC"])
-def test_lifecycle(route, mode):
+def test_lifecycle(route, mode, custody):
     case = route + "-" + mode
     raw = vega(route)
     doc = json.loads(raw)
     events = doc["events"]
 
     def read(data):
+        custody.append(data)
         return lifecycle.replay(position(route).decode(), data.decode(), route=route, context=BOUNDARY)
 
     if mode == "V":
@@ -143,7 +155,7 @@ def test_lifecycle(route, mode):
 
 @pytest.mark.parametrize("route", OPTIONS)
 @pytest.mark.parametrize("mode", ["C", "C-CONFLICT", "C-SHORT"])
-def test_trial(route, mode):
+def test_trial(route, mode, custody):
     raw = tuple(core_events(route))
     expected = rows("core", route)
     if mode == "C-SHORT":
@@ -155,6 +167,7 @@ def test_trial(route, mode):
     else:
         raw += raw[:1]
     for _ in range(3):
+        custody.extend(raw)
         result = trial(route, position(route), raw, context=BOUNDARY)
         assert result.originals == raw
         assert result.reason == ("EVENT_CONFLICT" if mode == "C-CONFLICT" else None)
@@ -168,7 +181,7 @@ def test_trial(route, mode):
 
 @pytest.mark.parametrize("route", ["US-P", "HK-P"])
 @pytest.mark.parametrize("mode", ["O", "O-DAMAGE", "O-MIX"])
-def test_static_log(route, mode, tmp_path):
+def test_static_log(route, mode, tmp_path, custody):
     case = route + "-" + mode
     inputs = {str(i): check_bytes("oms", f"{route}/{i}.json", raw)
               for i, raw in enumerate(history.samples(route), 1)}
@@ -181,6 +194,7 @@ def test_static_log(route, mode, tmp_path):
             if i:
                 path = tmp_path / "other.db"
                 history.create(path, route)
+            custody.append(raw)
             assert history.replay(path, route, raw) == "UNBOUND_EVENT"
             assert history.restore(path, route) == ()
             with closing(sqlite3.connect(path)) as db:
@@ -188,6 +202,7 @@ def test_static_log(route, mode, tmp_path):
         report(case, rejected=2, cursor=0)
     elif mode == "O-DAMAGE":
         for key in ("1", "2"):
+            custody.append(inputs[key])
             history.replay(path, route, inputs[key])
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("UPDATE history SET cursor=1")
@@ -200,6 +215,7 @@ def test_static_log(route, mode, tmp_path):
             if key in ("restart", "restore"):
                 result = f"restore 1..{len(history.restore(path, route))}"
             else:
+                custody.append(inputs[key])
                 result = history.replay(path, route, inputs[key])
             prefix = history.restore(path, route)
             with closing(sqlite3.connect(path)) as db:
@@ -211,8 +227,9 @@ def test_static_log(route, mode, tmp_path):
 
 @pytest.mark.parametrize("route", OPTIONS)
 @pytest.mark.parametrize("target", [*STOCKS, "MIMIC"])
-def test_delivery(route, target, account):
+def test_delivery(route, target, account, custody):
     raw = next(core_events(route))
+    custody.append(raw)
     mimic = target == "MIMIC"
     stock = route[:2] + "-S" if mimic else target
     case = route + ("-MIMIC" if mimic else "-TO-" + target)
@@ -221,6 +238,8 @@ def test_delivery(route, target, account):
     rejected = account.db.execute("SELECT route,raw,reason FROM offline_rejection").fetchall()
     if mimic:
         assert reply == 1 and not rejected
+        assert account.db.execute("SELECT callback,route,source,acceptance,raw FROM core_delivery").fetchall() == [
+            ("CB-" + case, stock, "LOCAL_SIM", None, raw)]
         state = account.step()
         assert state["code"] == state["frozen"] == "MISSING_ACCEPTANCE"
         report(case, recovery=state)
