@@ -1,3 +1,4 @@
+import type {Message} from './locale.ts'
 // Local validator for the closed Ledger.account() projection. No generated API yet.
 export const ledgerLabels = {
   ACCEPTED: 'Accepted',
@@ -5,7 +6,7 @@ export const ledgerLabels = {
   PARTIAL: 'Partially filled',
   CANCEL_PENDING: 'Cancellation pending',
   FILLED: 'Filled',
-}
+} as const
 const reasons = [
   'RECONCILE_REQUIRED', 'ALIAS_CONFLICT', 'EXECUTION_CONFLICT',
   'LIMIT_EXCEEDED', 'CORRECTION_CONFLICT', 'NEEDS_REVIEW', 'UNKNOWN_EXECUTION',
@@ -76,7 +77,7 @@ export type Observation = {
   cache: string | null
   body: unknown
 }
-export type Display = {label: string, snapshot?: undefined} | {label: string, snapshot: Snapshot}
+export type Display = {label: Message, snapshot?: undefined} | {label: Message, snapshot: Snapshot}
 
 function display(obs: Observation): Display {
   if (!record(obs)) return {label: 'Invalid snapshot'}
@@ -108,7 +109,7 @@ export function readCycle(startCheck?: () => CheckRead) {
   let stillValid: (() => boolean) | undefined
   let state: Display = {label: 'No snapshot'}
 
-  function invalidate(label: string) {
+  function invalidate(label: Message) {
     pending = undefined
     stillValid = undefined
     invalidated = true
