@@ -153,8 +153,9 @@ function run(markup,project,requests) {
       },
     }
   }
-  function pairedLoss(locale,other,reason,first,second,scope) {
+  function pairedLoss(locale,other,reason,first,second,scope,followUp) {
     const key = ['S',locale==='en'?'E':'Z',reason,first].join('-')
+    const runId = [key,scope,followUp].filter(Boolean).join('/')
     const clock = {now:10}
     const a = recoveryFixture(clock), b = recoveryFixture(clock)
     const epoch = ['local7','oldEpoch','wrongSignal','throws'].includes(scope) ? 7 : 1
@@ -162,13 +163,19 @@ function run(markup,project,requests) {
     const owners = {A:a.authority.localCoverage(),B:b.authority.localCoverage()}
     assert.notEqual(owners.A.signal,owners.B.signal)
     const local = new WeakMap()
+    const localId = Symbol('local loss')
+    const registryHits = []
     const judgments = []
     const missing = scope==='unproven'
     const noticeOnly = scope==='noticeOnly'
     const pair = accountPair(missing ? undefined : {...owners,localOnly:(lost,event)=>{
       judgments.push([lost.signal===owners[first].signal,lost.epoch,event])
       if (scope==='throws') throw Error('scope unavailable')
-      return local.get(lost.signal)===lost.epoch && (event==='abort' || event===reason)
+      // Deliberately keep returning the stale evidence on a same-kind event.
+      if (local.get(lost.signal)===lost.epoch && (event==='abort' || event===reason)) {
+        registryHits.push(event)
+        return localId
+      }
     }})
     const pages = {A:open(clock,locale,pair.A,a),B:open(clock,other,pair.B,b)}
     const early = pages[first], late = pages[second]
@@ -183,7 +190,7 @@ function run(markup,project,requests) {
         const {starts,checks,deletes} = p.f.calls
         const {values,alerts,locale} = p.view
         const signalLost = owners[name].signal.aborted
-        console.log(JSON.stringify({key,runId:key+'/'+scope,step,now:clock.now,name,locale,status:p.view.status,
+        console.log(JSON.stringify({key,runId,step,now:clock.now,name,locale,status:p.view.status,registryHits,
           epoch,judgments,signalLost,allowed:p.f.session.allowed,commits:commits(p),values,warning:alerts.length,
           binding:p.binding,verified:p.f.watermark(),starts,checks,deletes,requests:requests(),physical:'BLOCKED'}))
         p.expect(visible,p===early?earlyLabel:lateLabel)
@@ -254,10 +261,35 @@ function run(markup,project,requests) {
       pending('before explicit clear',interrupted,0)
       assert.deepEqual(judgments,[[true,epoch,'abort']])
     }
-    early.page.clear(reason)
-    pending('after early clear',explicit,noticeOnly?0:1)
-    if (noticeOnly) assert.deepEqual(judgments,[])
-    if (keep) assert.deepEqual(judgments,[[true,epoch,'abort'],[true,epoch,reason]])
+    if (followUp!=='beforePair') {
+      early.page.clear(reason,undefined,keep?localId:undefined)
+      pending('after early clear',explicit,noticeOnly?0:1)
+      if (noticeOnly) assert.deepEqual(judgments,[])
+      if (keep) assert.deepEqual(judgments,[[true,epoch,'abort'],[true,epoch,reason]])
+    }
+    if (followUp) {
+      // Same owner, epoch and kind. No switch, peer notice or fixture cleanup.
+      clock.now++
+      const start = [commits(early),commits(late)]
+      assert.equal(local.get(owners[first].signal),epoch)
+      assert.equal(late.binding,peerTicket)
+      if (followUp==='missing') early.page.clear(reason)
+      else early.page.clear(reason,undefined,followUp==='replay'?localId:Symbol('new loss'))
+      samplePair('new loss returned',empty,explicit)
+      for (const [i,p] of [early,late].entries()) {
+        assert.equal(commits(p),start[i]+1)
+        assert.equal(p.history[start[i]].view,p.view)
+        assert.equal(p.history[start[i]].binding,null)
+      }
+      assert.equal(owners[first].signal.aborted,true)
+      assert.equal(owners[second].signal.aborted,false)
+      assert.equal(early.f.session.epoch,epoch)
+      assert.equal(late.f.session.allowed,true)
+      assert.equal(local.get(owners[first].signal),epoch)
+      assert.deepEqual(judgments.at(-1),[true,epoch,reason])
+      assert.deepEqual(registryHits,followUp==='beforePair'?['abort',reason]:['abort',reason,reason])
+      return
+    }
     switches()
     assert.equal(owners[second].signal.aborted,false)
     if (keep) {
@@ -342,6 +374,8 @@ function run(markup,project,requests) {
       // Preserve the independent-reader S failure below as a separate control.
       for (const scope of ['global','local','unproven','noticeOnly','local7','oldEpoch','wrongSignal','throws'])
         pairedLoss(locale,other,reason,first,second,scope)
+      for (const followUp of ['missing','different','replay','beforePair'])
+        pairedLoss(locale,other,reason,first,second,'local7',followUp)
       for (const [mode,reverse] of [['D',false],['D',true],['S',false],['local',false]]) {
         const clock = {now:10}
         const pages = {A:open(clock,locale),B:open(clock,other)}

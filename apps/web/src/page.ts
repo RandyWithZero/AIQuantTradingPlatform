@@ -31,7 +31,8 @@ type Commit = (state: Display, beforeNavigate: () => void, origin?: Observation)
 type PairProof = {
   A: Coverage
   B: Coverage
-  localOnly: (lost: Coverage, event: 'abort' | 'offline' | 'revoke') => boolean
+  // The trusted source identifies one loss across its abort and matching notice.
+  localOnly: (lost: Coverage, event: 'abort' | 'offline' | 'revoke') => symbol | undefined
 }
 export function accountPair(proof?: PairProof) {
   const hidden = (commit: Commit) => accountPage(commit)
@@ -45,11 +46,21 @@ export function accountPair(proof?: PairProof) {
   const stop = new AbortController()
   const attached = new Set<AbortSignal>()
   function bind({signal,epoch}: Coverage) {
-    function lose(event: 'abort' | 'offline' | 'revoke') {
+    let pendingNotice: symbol | undefined
+    function lose(event: 'abort' | 'offline' | 'revoke', noticeId?: symbol) {
       if (stop.signal.aborted) return
+      // Consume before calling out. A standing registration cannot renew it.
+      const expected = pendingNotice
+      pendingNotice = undefined
       try {
-        // A local exception needs the actual abort and evidence for this event.
-        if (signal.aborted && proof?.localOnly({signal,epoch},event) === true) return
+        const id = signal.aborted ? proof?.localOnly({signal,epoch},event) : undefined
+        if (typeof id === 'symbol') {
+          if (event === 'abort') {
+            pendingNotice = id
+            return
+          }
+          if (id === expected && noticeId === expected) return
+        }
       } catch { /* Unknown scope closes the pair. */ }
       stop.abort()
     }
@@ -81,7 +92,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
 
 function createPage(commit: Commit, authority?: Authority, pair?: {
   stop: AbortSignal
-  lose: (reason: 'offline' | 'revoke') => void
+  lose: (reason: 'offline' | 'revoke', noticeId?: symbol) => void
 }) {
   let active = true
   let epoch = -1
@@ -272,12 +283,12 @@ function createPage(commit: Commit, authority?: Authority, pair?: {
   }
   const stopHere = () => clear('offline')
   pair?.stop.addEventListener('abort', stopHere, {once:true})
-  function notify(reason: Parameters<typeof clear>[0], notice?: Coverage) {
+  function notify(reason: Parameters<typeof clear>[0], notice?: Coverage, noticeId?: symbol) {
     if (pair && (reason === 'offline' || reason === 'revoke')) {
       // The caller commits its own label exactly once. The latch withdraws
       // the peer synchronously even if neither underlying signal has aborted.
       pair.stop.removeEventListener('abort', stopHere)
-      pair.lose(reason)
+      pair.lose(reason,noticeId)
     }
     clear(reason, notice)
   }
