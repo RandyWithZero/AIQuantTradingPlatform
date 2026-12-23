@@ -13,15 +13,15 @@ const expected = {
   P1:partial, P2:partial, H2:partial,
 }
 
-export async function checkAccountCases({page, open, send, checkMarkets, shot}) {
-  const book = page.getByRole('region',{name:'Account values'})
+export async function checkAccountCases({page, open, send, checkMarkets, shot, locale, t, switchBack, layout}) {
+  const book = page.getByRole('region',{name:t('Account values')})
   const status = page.getByRole('status')
   async function hidden(id, label) {
-    assert.equal(await page.locator('[aria-label="Account values"], [role="alert"]').count(), 0, id)
-    assert.equal(await status.textContent(), label, id)
+    assert.equal(await page.locator('.book, [aria-label="Account values"], [aria-label="账户数据"], [role="alert"]').count(), 0, id)
+    assert.equal(await status.textContent(), t(label), id)
     // Also catch stale text moved outside the region or merely hidden with CSS.
     assert.doesNotMatch(await page.locator('body').textContent(),
-      /SYNTH\b|\d+\.\d{2}\b|\d+ shares|NEEDS_REVIEW|Partially filled|Hold reason|Booking batches|FORBIDDEN/, id)
+      /SYNTH\b|\d+\.\d{2}\b|\d+ shares|NEEDS_REVIEW|Partially filled|Hold reason|Booking batches|FORBIDDEN|部分成交|暂挂原因|入账批次|\d+ 股/, id)
     if (label === 'Read denied') assert.doesNotMatch(await page.locator('body').textContent(), /HOLD/, id)
   }
 
@@ -31,18 +31,22 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
   }
 
   async function checkSnapshot(id) {
-    assert.equal(await status.textContent(), 'Verified synthetic snapshot')
+    assert.equal(await status.textContent(), t('Verified synthetic snapshot'))
     assert.ok(await book.isVisible(), id)
     const actual = await book.locator('dl > div').evaluateAll(rows =>
       Object.fromEntries(rows.map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent])))
     const [usd,hkd,available,reserved,qty,batches,phase] = expected[id]
-    assert.deepEqual(actual, {
+    assert.deepEqual(actual, locale === 'en' ? {
       'USD cash':usd, 'HKD cash':hkd, 'USD available':available, 'USD reserved':reserved,
       Instrument:'SYNTH', Quantity:qty, 'Booking batches':batches, 'Ledger status':phase,
+    } : {
+      'USD 现金余额':usd, 'HKD 现金余额':id === 'Z3' ? '未提供' : hkd,
+      'USD 可用资金':available, 'USD 预留资金':reserved,
+      产品标识:'SYNTH', 数量:qty.replace(' shares',' 股'), 入账批次:batches, 账本状态:t(phase),
     }, id)
-    assert.match(await book.innerText(), /FX time unknown · No combined valuation/)
+    assert.match(await book.innerText(), locale === 'zh-CN' ? /汇率时点未知 · 无合并估值/ : /FX time unknown · No combined valuation/)
     assert.equal(await book.getByRole('alert').count(), id === 'H2' ? 1 : 0)
-    if (id === 'H2') assert.equal(await book.getByRole('alert').textContent(), 'Hold reason · NEEDS_REVIEW')
+    if (id === 'H2') assert.equal(await book.getByRole('alert').textContent(), locale === 'en' ? 'Hold reason · NEEDS_REVIEW' : '暂挂原因 · NEEDS_REVIEW')
     await checkMarkets(page, id)
     console.log(JSON.stringify({id, code:200, actual, context:'synthetic proof'}))
   }
@@ -50,10 +54,18 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
   await open('synthetic')
   await send(observation('P1'))
   await hidden('unbound P1','Stale · New snapshot unverified')
-  for (const id of ['Z1','Z2','Z3','P1','H2']) await show(id)
+  for (const id of ['Z1','Z2','Z3','P1','H2']) {
+    await show(id)
+    await switchBack()
+    await checkSnapshot(id)
+    await shot(id)
+  }
+  await layout('account-review',() => checkSnapshot('H2'))
   await shot('account-review')
   await open('auditor')
   await show('P2')
+  await switchBack()
+  await layout('auditor',() => checkSnapshot('P2'))
 
   const completed = new Set()
   for (const id of failures) {
@@ -71,10 +83,13 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
       // Keep a request-bound P1 completion for the late-callback check.
       assert.equal(await send(observation('P1'),'defer'), 1, key)
       await hidden(key+' pending','Awaiting snapshot')
+      if (id === 'H1') await shot('pending')
       // Also verify the direct transition out of a populated, warned page.
       await show('H2')
       await send(input)
       await hidden(key,label)
+      await switchBack()
+      await hidden(key+' switched',label)
       await checkMarkets(page, key)
       for (let n=0; n<2; n++) {
         assert.equal(await send(null,'late'), 0, key+' old callback repainted')
@@ -83,10 +98,12 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
       if (id === 'H1' || id === 'H3') await shot('account-cleared-'+key)
       await send(observation('P1'))
       await hidden(key+' replay','Stale · New snapshot unverified')
+      await page.reload()
+      await hidden(key+' reload','No snapshot')
       completed.add(key)
       console.log(JSON.stringify({key, cleared:true, lateCommits:0, replayHidden:true}))
     }
   }
   assert.equal(completed.size,18)
-  await checkLifecycle({page, open, send, hidden, show, checkSnapshot})
+  await checkLifecycle({page, open, send, hidden, show, checkSnapshot, t, switchBack, shot})
 }

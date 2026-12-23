@@ -4,9 +4,11 @@ import assert from 'node:assert/strict'
 import {renderToStaticMarkup} from 'react-dom/server'
 import {Status} from '../src/Status.tsx'
 import {accountPage, bindPage} from '../src/page.ts'
-import {partial} from './account-cases.mjs'
+import {recoveryFixture} from './recovery-fixture.mjs'
+import {partial, successes, failures, observation} from './account-cases.mjs'
 
-const markup = state => renderToStaticMarkup(<Status state={state}/>)
+const markup = (state, locale) => renderToStaticMarkup(
+  <Status state={state} language={{preference:{locale},select:() => {}}}/>)
 const hidden = /Account values|960\.00|12\.34|900\.00|60\.00|4 shares|Partially filled/
 let checks = 0
 
@@ -20,7 +22,7 @@ function scenario() {
   function open(id, enabled = true) {
     const win = new EventTarget()
     const doc = Object.assign(new EventTarget(), {visibilityState:'visible'})
-    let ticket, html, count = 0
+    let ticket, html, chinese, count = 0
     const issued = new WeakMap()
     function verify() {
       const read = ticket = {...source}
@@ -38,7 +40,7 @@ function scenario() {
       }
     }
     const authority = {startCheck:verify, now:() => source.now}
-    const page = accountPage(state => { html = markup(state); count++ }, enabled ? authority : undefined)
+    const page = accountPage(state => { html = markup(state, 'en'); chinese = markup(state, 'zh-CN'); count++ }, enabled ? authority : undefined)
     bindPage(page, win, doc)
     function expect(step, visible = false, verdict = 'MATCH') {
       if (visible) {
@@ -47,9 +49,15 @@ function scenario() {
         assert.match(html, /Verified synthetic snapshot/)
       } else assert.doesNotMatch(html, hidden)
       assert.equal((html.match(/<article/g) || []).length, 4)
+      if (visible) {
+        assert.match(chinese, /aria-label="账户数据"/)
+        assert.match(chinese, /4 股/)
+        assert.match(chinese, /合成快照已核验/)
+      } else assert.doesNotMatch(chinese, /账户数据|960\.00|12\.34|900\.00|60\.00|4 股|部分成交/)
+      assert.equal((chinese.match(/<article/g) || []).length, 4)
       checks++
       console.log(JSON.stringify({id,step,render:count,expected:visible,values:hidden.test(html),
-        generation:source.generation,k:source.k,now:source.now,observation:'markup',verdict}))
+        generation:source.generation,k:source.k,now:source.now,observation:'markup',languages:['en','zh-CN'],verdict}))
     }
     // Only an explicit simulated confirmation can provide a bound delivery.
     // A successful confirmation survives lost delivery and cannot be borrowed.
@@ -198,3 +206,65 @@ for (const cause of ['missing coverage','no bound','no grant','at deadline']) {
   p.expect('no synthetic delivery: '+cause)
 }
 console.log('S07 markup checks',checks,'physical frames NOT RUN')
+
+// Inspect the actual component in both languages even where the isolated
+// browser cannot render a script. This is markup evidence only.
+function checkCopy(state, locale) {
+  const html = markup(state, locale)
+  const copy = html.replace(/<button.*?<\/button>/g,'')
+    .replace(/aria-label="([^"]+)"/g,'>$1<').replace(/<[^>]*>/g,' ')
+  assert.doesNotMatch(copy,/\{\w+\}|undefined|null/)
+  if (locale === 'en') assert.doesNotMatch(copy,/\p{Script=Han}/u)
+  else assert.doesNotMatch(copy.replace(
+    /QuantLab|SIMULATOR \/ A|LOCAL_SIM|USD|HKD|SYNTH|HOLD|NEEDS_REVIEW|v1\.0\.0/g,''),/[a-zA-Z]/)
+  return html
+}
+
+for (const locale of ['zh-CN','en']) {
+  const en = locale === 'en'
+  for (const id of successes) {
+    const f = recoveryFixture()
+    if (id === 'P2') f.session.role = 'AUDITOR'
+    const finish = f.reader.begin()
+    finish(f.attest(observation(id)))
+    const html = checkCopy(f.reader.current(),locale)
+    const fields = [...html.matchAll(/<dd>([^<]*)<\/dd>/g)].map(match => match[1])
+    const body = observation(id).body
+    assert.deepEqual(fields.slice(0,7),[
+      body.cash.USD,body.cash.HKD ?? (en ? 'Not provided' : '未提供'),
+      body.available_usd,body.reserved_usd,'SYNTH',body.position.qty+(en ? ' shares' : ' 股'),
+      String(body.batch_count),
+    ])
+    assert.equal(html.includes('role="alert"'),id === 'H2')
+    assert.equal(html.includes('NEEDS_REVIEW'),id === 'H2')
+    assert.ok(html.includes(en ? 'FX time unknown · No combined valuation' : '汇率时点未知 · 无合并估值'))
+    if (id === 'H2') assert.ok(html.includes(en ? 'Partially filled' : '部分成交'))
+    console.log('markup',locale,id,'populated')
+  }
+  for (const id of failures) {
+    for (const cache of [null,'no-store']) {
+      const f = recoveryFixture()
+      let html
+      const page = accountPage(state => { html = checkCopy(state,locale) }, f.authority)
+      const show = () => {
+        f.clock.now++
+        const finish = page.begin()
+        finish(f.attest(observation('H2')))
+        assert.match(html,/NEEDS_REVIEW/)
+      }
+      show()
+      const late = page.begin()
+      const pending = f.attest(observation('P1'))
+      show()
+      page.begin()({...observation(id),cache})
+      const expected = id === 'H1' ? (en ? 'HOLD · Read failed' : 'HOLD · 读取失败') : (en ? 'Read denied' : '拒绝读取')
+      for (let i=0; i<3; i++) {
+        assert.ok(html.includes(expected))
+        assert.doesNotMatch(html,/class="book"|role="alert"|NEEDS_REVIEW|SYNTH|\d+\.\d{2}\b|部分成交|Partially filled/)
+        if (id !== 'H1') assert.doesNotMatch(html,/HOLD/)
+        if (i < 2) late(pending)
+      }
+      console.log('markup',locale,id,cache,'cleared')
+    }
+  }
+}

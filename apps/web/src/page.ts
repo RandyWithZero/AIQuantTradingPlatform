@@ -80,6 +80,7 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
 
   return {
     clear,
+    repaint: paint,
     begin() {
       if (!active || !authority) return
       const token = pending = Symbol()

@@ -1,0 +1,66 @@
+pages	component	state	shot	en-key	zh-CN
+both	header	default	sample	QuantLab · Offline account sample	QuantLab · 离线账户样例
+both	header	default	sample	Language	语言
+both	header	storage-disabled	storage	Language preference cannot be saved	无法保存语言偏好
+both	header	default	sample	Read only	只读
+both	header	default	sample	Account snapshot	账户快照
+both	header	default	sample	LOCAL_SIM · Synthetic sample	LOCAL_SIM · 合成样例
+both	status	initial	sample	No snapshot	暂无快照
+harness	status	pending	pending	Awaiting snapshot	等待快照
+synthetic/auditor	status	attested	account-review	Verified synthetic snapshot	合成快照已核验
+harness	status	standalone	hold	Snapshot age unknown	快照时效未知
+harness/synthetic	status	denied	denied	Read denied	拒绝读取
+harness	status	scope	scope	Invalid source or scope	来源或范围无效
+harness/synthetic	status	H1	account-cleared-H1-original	HOLD · Read failed	HOLD · 读取失败
+harness	status	500	500	Read failed	读取失败
+harness	status	malformed	version	Invalid snapshot	快照无效
+both	status	interrupted	stale	Stale · Read interrupted	已失效 · 读取中断
+synthetic	status	invalidated	gap	Stale · Read no longer verified	已失效 · 读取证明已失效
+synthetic	status	invalidated	unverified	Stale · New snapshot unverified	已失效 · 新快照未经核验
+harness/synthetic/auditor	book	populated	account-review	Account values	账户数据
+harness/synthetic/auditor	book	populated	account-review	{currency} cash	{currency} 现金余额
+synthetic	cash	Z3	Z3	Not provided	未提供
+harness/synthetic/auditor	book	populated	account-review	USD available	USD 可用资金
+harness/synthetic/auditor	book	populated	account-review	USD reserved	USD 预留资金
+harness/synthetic/auditor	book	populated	account-review	Instrument	产品标识
+harness/synthetic/auditor	book	populated	account-review	Quantity	数量
+harness/synthetic/auditor	book	populated	account-review	{quantity} shares	{quantity} 股
+harness/synthetic/auditor	book	populated	account-review	Booking batches	入账批次
+harness/synthetic/auditor	book	populated	account-review	Ledger status	账本状态
+harness	ledger	Accepted	Accepted	Accepted	已受理
+harness	ledger	Acknowledged	Acknowledged	Acknowledged	已确认
+harness	ledger	Partially	Partially	Partially filled	部分成交
+harness	ledger	Cancellation	Cancellation	Cancellation pending	撤单待确认
+harness	ledger	Filled	Filled	Filled	全部成交
+synthetic	warning	H2	account-review	Hold reason · {reason}	暂挂原因 · {reason}
+synthetic	warning	Z1	Z1	None reported	未报告
+harness/synthetic/auditor	book	null-valuation	account-review	FX time unknown · No combined valuation · SYNTH has no market assignment	汇率时点未知 · 无合并估值 · SYNTH 未归属任何市场
+both	markets	no-feed	sample	Market evidence	市场证据
+both	markets	no-feed	sample	Market	市场
+both	markets	no-feed	sample	Quote age	行情时效
+both	markets	no-feed	sample	Integration test	集成测试
+both	markets	no-feed	sample	Feature	功能
+both	markets	no-feed	sample	US stocks	美股
+both	markets	no-feed	sample	HK stocks	港股
+both	markets	no-feed	sample	US options	美国期权
+both	markets	no-feed	sample	HK options	香港期权
+both	markets	no-feed	sample	shares	股
+both	markets	no-feed	sample	contracts	张
+both	markets	no-feed	sample	Missing	无行情
+both	markets	no-feed	sample	Not run	未运行
+both	markets	no-feed	sample	Not connected	未接入
+both	markets	no-feed	sample	Disabled	已禁用
+both	signals	unavailable	sample	Unconnected sources	未接入的数据源
+both	signals	unavailable	sample	Broker link	券商连接
+both	signals	unavailable	sample	Risk usage	风险额度使用情况
+both	signals	unavailable	sample	Kill switch	紧急停机开关
+both	signals	unavailable	sample	Last reconciliation	最近对账
+both	signals	unavailable	sample	Order timeline	订单时间线
+both	signals	unavailable	sample	Authorization expiry	授权到期时间
+both	signals	unavailable	sample	Unknown	未知
+both	footer	disabled	sample	Offline sample · v1.0.0 · Live trading and options disabled	离线样例 · v1.0.0 · 实盘交易及期权已禁用
+harness	timing	S15/S16	timing	Synthetic timing	合成时序
+harness	timing	S15/S16	timing	Future timestamp	未来时点
+harness	timing	S15/S16	timing	Expired	已过期
+harness	timing	S15/S16	timing	Within window	有效期内
+harness	timing	S15/S16	timing	Before expiry	未到期
