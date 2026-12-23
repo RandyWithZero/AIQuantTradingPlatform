@@ -194,9 +194,9 @@ export function accountPage(commit: Commit, authority?: Authority) {
     try {
       if (!local || !Number.isSafeInteger(notice.epoch) || !notice.signal.aborted || closed.get(notice.signal) !== notice.epoch
         || notice.epoch >= epoch || epoch <= invalidThrough || !active || !armed) return false
-      const current = authority?.coverage?.()
-      return current?.epoch === epoch && current.signal === local.signal
-        && !current.signal.aborted && !!reader.current().snapshot
+      // Revalidate the displayed grant, local binding and original deadline.
+      // An offer for a future read has no bearing on this notice.
+      return local.epoch === epoch && matches(watching,local) && !!reader.current().snapshot
     } catch {
       return false
     }

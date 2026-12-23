@@ -322,8 +322,11 @@ for (const id of ['A','B']) test('N03 '+id+' peer receipt survives borrowing',()
   finish(valid,'owner',[1,1,true,true,false,41,41])
 })
 
+const noticeCases = ['I','II-verified','II-unknown',
+  'II-offer-peer','II-offer-missing','II-offer-throws',
+  'II-owner-peer','II-owner-missing','II-owner-throws','II-invalid-grant','II-cutoff']
 for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
-  for (const recover of ['A','B']) for (const order of ['I','II-verified','II-unknown']) {
+  for (const recover of ['A','B']) for (const order of noticeCases) {
     test(['R02',reason,first,recover,order].join(' '),()=>{
       const clock = {now:10}
       const scenario=['R02',reason,first,recover,order].join('/')
@@ -339,6 +342,17 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
         p.expect(41,null)
         Object.assign(p.f.session,{epoch:2,allowed:true})
         p.expect(41,null)
+      }
+      if (order==='II-cutoff') late.f.session.expires=18 // clearBound=1, alarm not delivered
+      if (order==='II-invalid-grant') {
+        const start=late.authority.startCheck
+        late.authority.startCheck=proof=>{
+          const check=start(proof)
+          return response=>{
+            const grant=check(response)
+            return grant && {...grant,valid:()=>(proof.epoch!==2 || clock.now<17) && grant.valid()}
+          }
+        }
       }
       const one=pages[recover], two=pages[recover==='A'?'B':'A']
       clock.now=13
@@ -364,19 +378,54 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
       }
       if (order==='I') return
       clock.now=17
-      if (order==='II-verified') {
-        const previous=saved.find(([p])=>p===late)[1].proof
-        const prior = [late.commits.length,late.scheduled.length,late.f.calls.starts]
-        late.page.clear(reason,previous)
-        assert.deepEqual([late.commits.length,late.scheduled.length,late.f.calls.starts],prior)
-        assert.equal(late.scheduled.at(-1).cancelled,false)
-        late.expect(42,42)
-        early.expect(42,42)
+      const previous=saved.find(([p])=>p===late)[1].proof
+      assert.equal(previous.epoch,1)
+      assert.equal(previous.signal.aborted,true)
+      const keep=order==='II-verified' || order.startsWith('II-offer-')
+      const a=late.authority
+      const original={...a}
+      let offerCalls=0
+      if (order==='II-offer-peer') a.coverage=()=>{offerCalls++;return early.authority.coverage()}
+      if (order==='II-offer-missing') delete a.coverage
+      if (order==='II-offer-throws') a.coverage=()=>{offerCalls++;throw Error('bad offer')}
+      if (order==='II-owner-peer') a.localCoverage=early.authority.localCoverage
+      if (order==='II-owner-missing') delete a.localCoverage
+      if (order==='II-owner-throws') a.localCoverage=()=>{throw Error('unavailable owner')}
+      const before=saved.map(([p])=>{
+        p.expect(42,42)
+        const alarm=p.scheduled.at(-1), last=p.commits.at(-1)
+        assert.equal(last.binding.epoch,2)
+        assert.equal(last.state.snapshot.hold,'NEEDS_REVIEW')
+        assert.equal(alarm.due,p===late && order==='II-cutoff'?17:(p===one?13:14)+999)
+        assert.equal(alarm.cancelled,false)
+        const counts=()=>[p.f.calls.starts,p.f.calls.checks,p.f.calls.deletes.length,
+          p.commits.length,p.scheduled.length]
+        return {p,last,alarm,due:alarm.due,counts,prior:counts()}
+      })
+      late.page.clear(reason,order==='II-unknown'?undefined:previous)
+      assert.equal(offerCalls,0)
+      for (const {p,last,alarm,due,counts,prior} of before) {
+        const cleared=p===late && !keep
+        const delta=counts().map((n,i)=>n-prior[i])
+        console.log('R02 notice',{scenario,id:p.id,time:clock.now,delta,due,
+          cancelled:alarm.cancelled,binding:p.commits.at(-1).binding})
+        assert.deepEqual(delta,[0,0,0,Number(cleared),0])
+        assert.equal(p.scheduled.at(-1),alarm)
+        assert.equal(alarm.due,due)
+        assert.equal(alarm.cancelled,cleared)
+        if (cleared) assert.equal(p.commits.at(-1).binding,null)
+        else assert.equal(p.commits.at(-1),last)
+        p.expect(42,cleared?null:42)
+      }
+      if (keep) {
+        const alarm=late.scheduled.at(-1)
+        clock.now=alarm.due
+        alarm.fire()
+        late.expect(42,null)
         return
       }
-      // Separate instance with identical timing, but no proof of origin.
-      late.page.clear(reason)
-      late.expect(42,null)
+      Object.assign(a,original)
+      if (order==='II-cutoff') late.f.session.expires=60010
       clock.now=18
       late.begin()(late.f.attest(observation('H2')),'sealed 2',held(42))
       clock.now=19
