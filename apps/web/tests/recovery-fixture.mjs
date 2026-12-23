@@ -12,11 +12,10 @@ function authorized(session, now) {
     && integer(now) && integer(session.expires) && now < session.expires
 }
 
-export function recoveryFixture() {
-  const clock = {now: Date.parse('2026-01-05T14:30:00Z')}
+export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')}) {
   const session = {
     subject:'synthetic-viewer', epoch:1, scope:'SIMULATOR/A', role:'VIEWER',
-    permission:'account:read', allowed:true, expires:clock.now+60000,
+    permission:'account:read', allowed:true, expires:clock.now+60000, clearBound:1,
   }
   // A known point on a single full-snapshot stream, never derived from batches.
   let last = {watermark:40, asOf:clock.now-1}
@@ -46,9 +45,11 @@ export function recoveryFixture() {
           || !integer(receipt.asOf) || receipt.asOf <= last.asOf || receipt.asOf < started
           || !integer(receipt.expires)) return
       const valid = () => current() && receipt.asOf <= clock.now && clock.now < receipt.expires
-      if (!valid()) return
+      const deadline = Math.min(principal.expires, session.expires, receipt.expires)
+      const {clearBound} = session
+      if (!valid() || !integer(clearBound) || clock.now+clearBound >= deadline) return
       last = {watermark:receipt.watermark, asOf:receipt.asOf}
-      return valid
+      return {valid, deadline, clearBound}
     }
   }
 
@@ -63,5 +64,9 @@ export function recoveryFixture() {
     }))
     return response
   }
-  return {reader:readCycle(startCheck), startCheck, session, clock, attest}
+  const reader = readCycle(() => {
+    const check = startCheck()
+    return response => check(response)?.valid
+  })
+  return {reader, authority:{startCheck, now:() => clock.now}, session, clock, attest}
 }

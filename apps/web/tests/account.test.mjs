@@ -9,7 +9,7 @@ function screen(role = 'VIEWER') {
   const f = recoveryFixture()
   f.session.role = role
   const frames = []
-  const page = accountPage(state => frames.push(state), f.startCheck)
+  const page = accountPage(state => frames.push(state), f.authority)
   return {
     begin: page.begin,
     current: () => frames.at(-1),
@@ -92,3 +92,61 @@ for (const id of failures) {
     }
   })
 }
+
+for (const limit of ['session','snapshot']) {
+  test('S07 · '+limit+' cutoff clears H2 without another read', () => {
+    const f = recoveryFixture()
+    const deadlines = []
+    const frames = []
+    f.session.clearBound = 25
+    f.authority.schedule = (delay, fire) => {
+      const task = {delay, fire, cancelled:false}
+      deadlines.push(task)
+      return () => { task.cancelled = true }
+    }
+    const page = accountPage(state => frames.push(state), f.authority)
+    const show = () => {
+      f.clock.now++
+      if (limit === 'session') f.session.expires = f.clock.now+100
+      const finish = page.begin()
+      finish(f.attest(observation('H2'), {expires:f.clock.now+(limit === 'snapshot' ? 100 : 200)}))
+      assert.equal(frames.at(-1).snapshot.hold,'NEEDS_REVIEW')
+    }
+    show()
+    show()
+    const [old, current] = deadlines
+    assert.equal(old.cancelled,true)
+    assert.equal(current.delay,75)
+    const count = frames.length
+    old.fire()
+    assert.equal(frames.length,count)
+    f.clock.now += current.delay
+    current.fire()
+    assert.equal(frames.length,count+1)
+    assert.equal(frames.at(-1).snapshot,undefined)
+    current.fire()
+    assert.equal(frames.length,count+1)
+    page.begin()(observation('H2'))
+    assert.equal(frames.at(-1).snapshot,undefined)
+  })
+}
+
+test('S07 · no trusted bound, exhausted margin or failed alarm never publishes', () => {
+  for (const bound of [undefined, null, -1, 0.5, NaN, 1000, 1001, 10]) {
+    const f = recoveryFixture()
+    const frames = []
+    let attempts = 0
+    f.authority.schedule = () => { attempts++; throw new Error('alarm unavailable') }
+    // A proof returned by a verifier must also pass the page boundary.
+    const start = f.authority.startCheck
+    f.authority.startCheck = () => {
+      const check = start()
+      return response => ({...check(response), clearBound:bound})
+    }
+    const page = accountPage(state => frames.push(state), f.authority)
+    const finish = page.begin()
+    finish(f.attest(observation('H2')))
+    assert.equal(attempts,bound === 10 ? 1 : 0)
+    assert.ok(frames.every(frame => frame.snapshot === undefined))
+  }
+})

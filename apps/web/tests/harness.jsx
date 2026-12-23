@@ -1,31 +1,53 @@
 // Test bundle only. A new page creates a new scenario, never a recovery.
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
-import { accountPage } from '../src/page.ts'
+import { accountPage, bindPage } from '../src/page.ts'
 import { Status } from '../src/Status.tsx'
 import { createReader, quoteAge, expiry } from '../src/status.ts'
 import { recoveryFixture } from './recovery-fixture.mjs'
 
 const root = createRoot(document.getElementById('app'))
-const fixture = ['#synthetic','#auditor'].includes(location.hash) ? recoveryFixture() : undefined
+const fixture = ['#synthetic','#auditor'].includes(location.hash)
+  ? recoveryFixture({get now() { return Date.now() }}) : undefined
+// Synthetic allowance only. A browser does not promise a bounded paint.
+if (fixture) fixture.session.clearBound = 100
 if (fixture && location.hash === '#auditor') fixture.session.role = 'AUDITOR'
+let commits = 0
 const page = fixture && accountPage(state => {
   flushSync(() => root.render(<Status state={state}/>))
-}, fixture.startCheck)
+  commits++
+}, fixture.authority)
+if (page) bindPage(page, window, document)
 const reader = createReader()
 let late
 window.observe = async ({event, input, timing, clock}) => {
   // Exercise the same page transitions as the sample with an isolated test verifier.
   if (page) {
+    const before = commits
     if (event === 'offline' || event === 'revoke') page.clear(event)
-    else if (event === 'start') late = page.begin()
-    else if (event === 'late') late(input)
-    else {
-      fixture.clock.now++
-      const finish = page.begin()
-      finish(event === 'attested' ? fixture.attest(input) : input)
+    else if (event === 'gap') fixture.session.allowed = false
+    else if (event === 'renew') {
+      fixture.session.epoch++
+      fixture.session.allowed = true
+      fixture.session.expires = Date.now()+60000
     }
-    return
+    else if (event === 'no-bound') fixture.session.clearBound = undefined
+    else if (event === 'defer') {
+      const finish = page.begin()
+      const response = fixture.attest(input, {expires:Date.now()+30000})
+      late = () => finish(response)
+    }
+    else if (event === 'late') late()
+    else {
+      const now = Date.now()
+      if (event === 'short-auth') fixture.session.expires = now+1500
+      const finish = page.begin()
+      const expires = now + (event === 'short-snapshot' ? 1500 : 30000)
+      const prove = ['attested','short-auth','short-snapshot'].includes(event)
+      finish(prove ? fixture.attest(input, {expires}) : input)
+      if (event === 'short-snapshot' || event === 'short-auth') return Math.min(expires,fixture.session.expires)
+    }
+    return commits-before
   }
   if (event === 'offline') reader.disconnect()
   else if (event === 'revoke') reader.revoke()

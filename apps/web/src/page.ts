@@ -1,14 +1,74 @@
 import {readCycle, type Display, type Observation} from './status.ts'
 
+type Schedule = (delay: number, expire: () => void) => () => void
+type Authority = {
+  now: () => number
+  schedule?: Schedule
+  startCheck: () => (response: Observation) => {
+    valid: () => boolean
+    deadline: number   // Earliest permission, freshness or snapshot cutoff, UTC ms.
+    clearBound: number // Independently established upper bound, never from the body.
+  } | undefined
+}
+
+const scheduleExpiry: Schedule = (delay, expire) => {
+  const timer = setTimeout(expire, delay)
+  return () => clearTimeout(timer)
+}
+
 // No authority is wired into the offline page. Only the isolated tests supply
 // a verifier. A blank first render is mandatory even when a prior K is known.
-export function accountPage(commit: (state: Display) => void,
-                            verify?: Parameters<typeof readCycle>[0]) {
-  const reader = readCycle(verify ?? (() => () => undefined))
+export function accountPage(commit: (state: Display) => void, authority?: Authority) {
   let active = true
   let pending: symbol | undefined
-  const paint = () => commit(reader.current())
-  function clear(reason: 'offline' | 'revoke' | 'suspend' | 'restore') {
+  let armed: symbol | undefined
+  let cancel: (() => void) | undefined
+
+  function disarm() {
+    armed = undefined
+    cancel?.()
+    cancel = undefined
+  }
+
+  const reader = readCycle(() => {
+    const check = authority?.startCheck()
+    return response => {
+      const grant = check?.(response)
+      if (!authority || !grant || !grant.valid()) return
+      const {deadline, clearBound} = grant
+      const now = authority.now()
+      if (![now, deadline, clearBound].every(Number.isSafeInteger)
+        || now < 0 || clearBound < 0 || clearBound >= deadline) return
+      const clearAt = deadline - clearBound
+      const delay = clearAt - now
+      if (delay <= 0 || delay > 0x7fffffff) return
+
+      // Arm before publishing. A queued callback from an older read must
+      // never clear a newer snapshot, even if cancellation came too late.
+      const key = armed = Symbol()
+      const schedule = authority.schedule ?? scheduleExpiry
+      try {
+        cancel = schedule(delay, () => {
+          if (armed === key) clear('expiry')
+        })
+      } catch {
+        disarm()
+        return
+      }
+      return () => {
+        const time = authority.now()
+        return armed === key && Number.isSafeInteger(time)
+          && now <= time && time < clearAt && grant.valid()
+      }
+    }
+  })
+
+  function paint() {
+    const state = reader.current()
+    if (!state.snapshot) disarm()
+    commit(state)
+  }
+  function clear(reason: 'offline' | 'revoke' | 'suspend' | 'restore' | 'expiry') {
     if (reason === 'suspend') active = false
     if (reason === 'restore') active = true
     pending = undefined
@@ -21,7 +81,7 @@ export function accountPage(commit: (state: Display) => void,
   return {
     clear,
     begin() {
-      if (!active || !verify) return
+      if (!active || !authority) return
       const token = pending = Symbol()
       const accept = reader.begin()
       paint()

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {observation, failures} from './account-cases.mjs'
+import {checkLifecycle} from './lifecycle-browser.mjs'
 
 // Independent screen expectations from the fixed synthetic ledger examples.
 // Cash, available, reserved, quantity and batch count are different fields.
@@ -16,12 +17,12 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
   const book = page.getByRole('region',{name:'Account values'})
   const status = page.getByRole('status')
   async function hidden(id, label) {
-    assert.equal(await book.count(), 0, id)
-    assert.equal(await page.getByRole('alert').count(), 0, id)
+    assert.equal(await page.locator('[aria-label="Account values"], [role="alert"]').count(), 0, id)
     assert.equal(await status.textContent(), label, id)
     // Also catch stale text moved outside the region or merely hidden with CSS.
     assert.doesNotMatch(await page.locator('body').textContent(),
       /SYNTH\b|\d+\.\d{2}\b|\d+ shares|NEEDS_REVIEW|Partially filled|Hold reason|Booking batches|FORBIDDEN/, id)
+    if (label === 'Read denied') assert.doesNotMatch(await page.locator('body').textContent(), /HOLD/, id)
   }
 
   async function show(id) {
@@ -50,17 +51,38 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
   await open('auditor')
   await show('P2')
 
+  const completed = new Set()
   for (const id of failures) {
-    await open('synthetic')
-    await show('H2')
     const error = observation(id)
     const label = id === 'H1' ? 'HOLD · Read failed' : 'Read denied'
-    await send(error)
-    await hidden(id,label)
-    await checkMarkets(page, id)
-    if (id === 'H1' || id === 'H3') await shot('account-cleared-'+id)
-    await send(observation('P1'))
-    await hidden(id+' replay','Stale · New snapshot unverified')
-    console.log(JSON.stringify({id, code:error.code, cache:error.cache, label, cleared:true}))
+    assert.equal(error.code, id === 'H1' ? 503 : 403)
+    assert.equal(error.cache, null)
+    assert.deepEqual(error.body, {detail:id === 'H1' ? 'HOLD' : 'FORBIDDEN'})
+    for (const variant of ['original','pr26']) {
+      const key = id+'-'+variant
+      const input = variant === 'original' ? error : {...error, cache:'no-store'}
+      console.log(JSON.stringify({key, code:input.code, cache:input.cache, expected:label}))
+      await open('synthetic')
+      await show('H2')
+      // Keep a request-bound P1 completion for the late-callback check.
+      assert.equal(await send(observation('P1'),'defer'), 1, key)
+      await hidden(key+' pending','Awaiting snapshot')
+      // Also verify the direct transition out of a populated, warned page.
+      await show('H2')
+      await send(input)
+      await hidden(key,label)
+      await checkMarkets(page, key)
+      for (let n=0; n<2; n++) {
+        assert.equal(await send(null,'late'), 0, key+' old callback repainted')
+        await hidden(key+' late '+n,label)
+      }
+      if (id === 'H1' || id === 'H3') await shot('account-cleared-'+key)
+      await send(observation('P1'))
+      await hidden(key+' replay','Stale · New snapshot unverified')
+      completed.add(key)
+      console.log(JSON.stringify({key, cleared:true, lateCommits:0, replayHidden:true}))
+    }
   }
+  assert.equal(completed.size,18)
+  await checkLifecycle({page, open, send, hidden, show})
 }

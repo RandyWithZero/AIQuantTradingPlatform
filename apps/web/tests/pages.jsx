@@ -28,14 +28,17 @@ function scenario() {
         const proof = issued.get(response)
         issued.delete(response)
         if (!proof || proof.read !== read || proof.bytes !== JSON.stringify(response)) return
-        return () => source.ready && source.allowed && source.epoch === read.epoch
+        const valid = () => source.ready && source.allowed && source.epoch === read.epoch
           && source.generation === read.generation && source.now >= proof.at
           && Number.isSafeInteger(source.clearBound) && source.clearBound >= 0
           && source.now + source.clearBound < Math.min(read.authEnd, source.authEnd,
             proof.expiry, proof.at + read.maxAge)
+        return {valid, clearBound:source.clearBound,
+          deadline:Math.min(read.authEnd, source.authEnd, proof.expiry, proof.at + read.maxAge)}
       }
     }
-    const page = accountPage(state => { html = markup(state); count++ }, enabled ? verify : undefined)
+    const authority = {startCheck:verify, now:() => source.now}
+    const page = accountPage(state => { html = markup(state); count++ }, enabled ? authority : undefined)
     bindPage(page, win, doc)
     function expect(step, visible = false, verdict = 'MATCH') {
       if (visible) {
