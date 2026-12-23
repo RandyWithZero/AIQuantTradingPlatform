@@ -1,0 +1,319 @@
+{
+  "Z1": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "0.00",
+        "batch_count": 0,
+        "cash": {
+          "HKD": "0.00",
+          "USD": "100.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": null,
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "0",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "100.00",
+        "schema_version": "1.0.0",
+        "status": "ACCEPTED",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "Z2": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "0.00",
+        "batch_count": 2,
+        "cash": {
+          "HKD": "0.00",
+          "USD": "0.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": null,
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "10",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "0.00",
+        "schema_version": "1.0.0",
+        "status": "FILLED",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "Z3": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "0.00",
+        "batch_count": 0,
+        "cash": {
+          "USD": "100.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": null,
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "0",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "100.00",
+        "schema_version": "1.0.0",
+        "status": "ACCEPTED",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "P1": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "900.00",
+        "batch_count": 1,
+        "cash": {
+          "HKD": "12.34",
+          "USD": "960.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": null,
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "4",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "60.00",
+        "schema_version": "1.0.0",
+        "status": "PARTIAL",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "P2": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "auditor"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "900.00",
+        "batch_count": 1,
+        "cash": {
+          "HKD": "12.34",
+          "USD": "960.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": null,
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "4",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "60.00",
+        "schema_version": "1.0.0",
+        "status": "PARTIAL",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "F1": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "missing"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F2": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "noRead"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F3": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/B",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F4": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/UNBOUND/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F5": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "otherScope"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F6": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A?account_id=B",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "F7": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "unresolved"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  },
+  "H1": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "detail": "HOLD"
+      },
+      "cache_control": null,
+      "status": 503
+    }
+  },
+  "H2": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "viewer"
+    },
+    "response": {
+      "body": {
+        "account_id": "A",
+        "available_usd": "900.00",
+        "batch_count": 1,
+        "cash": {
+          "HKD": "12.34",
+          "USD": "960.00"
+        },
+        "environment": "SIMULATOR",
+        "fx_as_of": null,
+        "hold": "NEEDS_REVIEW",
+        "position": {
+          "instrument_id": "SYNTH",
+          "qty": "4",
+          "qty_unit": "SHARE"
+        },
+        "reserved_usd": "60.00",
+        "schema_version": "1.0.0",
+        "status": "PARTIAL",
+        "total_value": null
+      },
+      "cache_control": "no-store",
+      "status": 200
+    }
+  },
+  "H3": {
+    "request": {
+      "method": "GET",
+      "path": "/v1/SIMULATOR/accounts/A",
+      "session_case": "noRead"
+    },
+    "response": {
+      "body": {
+        "detail": "FORBIDDEN"
+      },
+      "cache_control": null,
+      "status": 403
+    }
+  }
+}

@@ -1,0 +1,61 @@
+:root { color:#142c3b; background:#f2f5f6; font:16px "Liberation Sans",sans-serif; }
+* { box-sizing:border-box; }
+body, h1,h2,h3,dl,dd,p { margin:0; }
+main,.bar { margin:auto; width:min(94%,1020px); }
+header { background:#112c3b; color:#fff; }
+.bar, strong,.intro { display:flex; align-items:center; gap:10px; }
+.bar { padding:16px 0; }
+strong { font-size:21px; letter-spacing:-.7px; margin-right:auto; }
+svg { color:#71dbcd; }
+.bar b, .bar span, .intro span, .columns, footer, small { font: 13px "Liberation Mono",monospace; }
+.bar b { color:#97f2da; letter-spacing:.05em; }
+.bar span { border-left:1px solid #56818c; padding-left:12px; }
+.intro { margin:30px 0 12px; justify-content:space-between; flex-wrap:wrap; }
+.intro span,footer,small,.note,.hold { color:#526877; }
+h1 { font-size:32px; letter-spacing:-1px; }
+h2 { font-size:21px; margin-bottom:14px; letter-spacing:-.4px; }
+h3 { font-size:16px; }
+section { background:white; border:1px solid #d7e0e4; padding:21px 24px; margin-top:20px; border-radius:8px; }
+.notice,.error { font-weight:bold; padding:11px 15px; border-left:4px solid; font-size:15px; }
+.notice,.disabled { color:#854805; }
+.notice { background:#fff1ce; border-color:#d18c29; }
+.error { background:#ffebe4; color:#8e2511; }
+.book { margin-top:12px; }
+dl,.columns,article { display:grid; grid-template-columns:1.2fr 1fr 1fr 1fr; gap:16px; }
+dt,.columns { color:#516676; font-size:14px; }
+dd { margin-top:6px; font-weight:600; overflow-wrap:anywhere; }
+.cash dd { font: bold 26px 'Liberation Mono',monospace; letter-spacing:-1.3px; }
+.book .error { overflow-wrap:anywhere; }
+.position,.book p { margin-top:16px; }
+.position,.hold { border-top:1px solid #dfe6e8; padding-top:15px; }
+.hold,.note { font-size:14px; line-height:1.45; }
+.book .note { margin-top:4px; }
+.columns { font-size:12px; text-transform:uppercase; letter-spacing:.04em; padding:9px 0; }
+article { align-items:center; border-top:1px solid #dfe6e8; padding:13px 0; }
+article:last-child { padding-bottom:0; }
+small { display:block; margin-top:3px; font-size:12px; }
+article span { font-size:15px; display:flex; align-items:center; }
+article span:last-child { font-weight:600; }
+article span:last-child::before { content:""; margin-right:8px; width:8px; height:8px; border:1px solid; border-radius:50%; }
+article .disabled::before { background:linear-gradient(135deg, transparent 41%, currentColor 42% 58%, transparent 59%); }
+em { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.signals { grid-template-columns:repeat(3,1fr); }
+.signals dd { font-weight:400; }
+footer { margin:18px 0 30px; font-size:12px; }
+@media(max-width:740px){
+  .bar,main { width:92%; }
+  .bar { flex-wrap:wrap; gap:7px; }
+  .bar b,.bar span { font-size:11px; }
+  .bar span { padding-left:6px; }
+  strong { font-size:18px; gap:4px; }
+  section { padding:16px; }
+  dl,.signals { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .cash dd { font-size:21px; }
+  h1 { font-size:27px; }
+  .columns { display:none; }
+  article { display:block; }
+  small { display:inline-block; margin-left:8px; }
+  article span { margin-top:9px; }
+  article span:last-child::before { display:none; }
+  em { position:static; clip-path:none; width:auto; height:auto; font:normal 14px "Liberation Sans",sans-serif; color:#516676; margin-right:auto; }
+}
