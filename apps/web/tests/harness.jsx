@@ -20,6 +20,7 @@ const page = fixture && accountPage(state => {
 if (page) bindPage(page, window, document)
 const reader = createReader()
 let late
+let callbackCalls = 0
 window.observe = async ({event, input, timing, clock}) => {
   // Exercise the same page transitions as the sample with an isolated test verifier.
   if (page) {
@@ -33,11 +34,28 @@ window.observe = async ({event, input, timing, clock}) => {
     }
     else if (event === 'no-bound') fixture.session.clearBound = undefined
     else if (event === 'defer') {
-      const finish = page.begin()
+      // Count calls at the captured completion, independent of dispatch attempts.
+      const finish = new Proxy(page.begin(), {
+        apply(target, receiver, args) {
+          const result = Reflect.apply(target, receiver, args)
+          callbackCalls++
+          return result
+        },
+      })
       const response = fixture.attest(input, {expires:Date.now()+30000})
       late = () => finish(response)
     }
-    else if (event === 'late') late()
+    else if (event === 'late' || event === 'deliver-pending') {
+      const prior = callbackCalls
+      late()
+      if (event === 'deliver-pending') {
+        return {
+          calls:callbackCalls-prior, total:callbackCalls, commits:commits-before,
+          values:!!document.querySelector('[aria-label="Account values"]'),
+          alert:!!document.querySelector('[role="alert"]'),
+        }
+      }
+    }
     else {
       const now = Date.now()
       if (event === 'short-auth') fixture.session.expires = now+1500

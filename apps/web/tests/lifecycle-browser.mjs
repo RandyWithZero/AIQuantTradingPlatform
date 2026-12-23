@@ -57,49 +57,75 @@ async function transition(page, scenario) {
   return trace
 }
 
-// Leave the original P1 delivery pending through suspension and restoration.
-// A second read would invalidate its token independently of the lifecycle.
-async function checkPendingRead({page, open, send, hidden}, scenario) {
-  const key = 'P1-pending-'+scenario
+// Each first delivery needs its own P1. Restoration and a prior delivery can
+// both invalidate a pending read independently of suspension.
+async function checkPendingReads({page, open, send, hidden, checkSnapshot}) {
   const stale = 'Stale · Read interrupted'
-  await open('synthetic')
-  assert.equal(await send(observation('P1'),'defer'),1,key+' begin')
-  await hidden(key+' pending','Awaiting snapshot')
+  async function begin(key) {
+    await open('synthetic')
+    assert.equal(await send(observation('P1'),'defer'),1,key+' begin')
+    await hidden(key+' pending','Awaiting snapshot')
+    assert.equal(await page.evaluate(() => document.visibilityState),'visible',key+' foreground')
+  }
 
-  const suspended = await page.evaluate(scenario => {
-    const status = () => document.querySelector('[role="status"]').textContent
-    if (status() !== 'Awaiting snapshot') throw new Error('P1 no longer pending')
-    if (document.visibilityState !== 'visible') throw new Error('Expected a foreground page')
-    if (scenario === 'background') {
-      Object.defineProperty(document,'visibilityState',{configurable:true, value:'hidden'})
+  async function deliver(key, total, visible) {
+    const step = key+' callback '+total
+    const observed = await send(null,'deliver-pending')
+    console.log(JSON.stringify({key,...observed,physicalFrames:'UNKNOWN'}))
+    assert.deepEqual(observed,{
+      calls:1, total, commits:visible ? 1 : 0, values:visible, alert:false,
+    },step)
+    if (visible) {
+      await checkSnapshot('P1')
+      assert.equal(await page.locator('[role="alert"]').count(),0,step)
+    } else {
+      await hidden(step,stale)
+    }
+  }
+
+  const control = 'P1-pending-foreground'
+  await begin(control)
+  await deliver(control,1,true)
+
+  for (const scenario of ['background','history']) {
+    for (const phase of ['suspended','restored']) {
+      const key = 'P1-pending-'+scenario+(phase === 'suspended' ? '-suspended' : '')
+      await begin(key)
+      await page.evaluate(scenario => {
+        if (document.querySelector('[role="status"]').textContent !== 'Awaiting snapshot')
+          throw new Error('P1 no longer pending')
+        if (scenario === 'background') {
+          Object.defineProperty(document,'visibilityState',{configurable:true, value:'hidden'})
+          document.dispatchEvent(new Event('visibilitychange'))
+        } else {
+          window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))
+        }
+      },scenario)
       try {
-        document.dispatchEvent(new Event('visibilitychange'))
-        return status()
+        await hidden(key+' suspended',stale)
+        if (phase === 'suspended') await deliver(key,1,false)
       } finally {
-        delete document.visibilityState
-        document.dispatchEvent(new Event('visibilitychange'))
+        await page.evaluate(scenario => {
+          if (scenario === 'background') {
+            delete document.visibilityState
+            document.dispatchEvent(new Event('visibilitychange'))
+          } else {
+            window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
+          }
+        },scenario)
+      }
+      assert.equal(await page.evaluate(() => document.visibilityState),'visible',key+' restored')
+      await hidden(key+' restored',stale)
+      if (phase === 'restored') {
+        await deliver(key,1,false)
+        await deliver(key,2,false)
       }
     }
-    window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))
-    const label = status()
-    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
-    return label
-  },scenario)
-  assert.equal(suspended,stale,key+' suspended')
-  assert.equal(await page.evaluate(() => document.visibilityState),'visible',key+' restored')
-  await hidden(key+' restored',stale)
-  for (const delivery of [1,2]) {
-    const step = key+' callback '+delivery
-    const commits = await send(null,'late')
-    assert.equal(commits,0,step)
-    await hidden(step,stale)
-    console.log(JSON.stringify({key,delivery,commits,values:false,alert:false,physicalFrames:'UNKNOWN'}))
   }
 }
 
-export async function checkLifecycle({page, open, send, hidden, show}) {
-  await checkPendingRead({page,open,send,hidden},'background')
-  await checkPendingRead({page,open,send,hidden},'history')
+export async function checkLifecycle({page, open, send, hidden, show, checkSnapshot}) {
+  await checkPendingReads({page,open,send,hidden,checkSnapshot})
 
   await open('synthetic')
   await send(null,'no-bound')

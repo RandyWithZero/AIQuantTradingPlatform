@@ -27,6 +27,10 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
 
   async function show(id) {
     await send(observation(id),'attested')
+    await checkSnapshot(id)
+  }
+
+  async function checkSnapshot(id) {
     assert.equal(await status.textContent(), 'Verified synthetic snapshot')
     assert.ok(await book.isVisible(), id)
     const actual = await book.locator('dl > div').evaluateAll(rows =>
@@ -84,5 +88,5 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot}) 
     }
   }
   assert.equal(completed.size,18)
-  await checkLifecycle({page, open, send, hidden, show})
+  await checkLifecycle({page, open, send, hidden, show, checkSnapshot})
 }
