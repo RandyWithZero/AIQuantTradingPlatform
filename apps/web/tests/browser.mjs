@@ -5,8 +5,8 @@ import {resolve} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {chromium} from 'playwright-core'
 import {messages} from './messages.mjs'
-import {keyboard, checkLanguage, layout, preferenceCases, roundTrip} from './language-browser.mjs'
-import {partial} from './account-cases.mjs'
+import {keyboard, checkLanguage, layout, preferenceCases, roundTrip, twoPages} from './language-browser.mjs'
+import {partial, observation} from './account-cases.mjs'
 import {checkAccountCases} from './account-browser.mjs'
 
 const vite = process.argv[2] === 'status-vite'
@@ -312,6 +312,7 @@ async function suite(locale) {
   await shot('synthetic-recovery')
   console.log('PASS S07 independent fixture, current read and contiguous W41 -> W42')
   await page.close()
+  await twoPages(context,file(harness)+'#synthetic',monitor,locale,observation('H2'))
   if (locale === 'zh-CN') {
     const clean = await browser.newContext()
     try {

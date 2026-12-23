@@ -14,6 +14,7 @@ export async function checkLanguage(page, locale) {
     assert.equal(await button.getAttribute('type'),'button')
     assert.equal(await button.getAttribute('lang'),lang)
   }
+  assert.equal(await page.locator('a,button:not(.languages > button),[role=button],form,input,select,textarea,[contenteditable]').count(),0)
   assert.equal(await page.locator('a,button,[role=button],form,input,select,textarea,[contenteditable]').count(),2)
 }
 
@@ -105,4 +106,59 @@ export async function preferenceCases(context, url, monitor, shot) {
   }
   await disabled.close()
   console.log('PASS language default, keyboard, reload, reopen, invalid and disabled storage')
+}
+
+// Separate documents with independent synthetic grants. Preserve the late
+// notification interval, including any retained B DOM before its repaint.
+export async function twoPages(context, url, monitor, locale, input) {
+  const tabs = []
+  const observe = (tab,event) => tab.evaluate(event => window.observe({event}),event)
+  const sample = async (tab,id,step) => {
+    const trace = await tab.evaluate(() => new Promise((resolve,reject) => {
+      const timeout = setTimeout(() => reject(Error('BLOCKED: no animation callback')),5000)
+      requestAnimationFrame(() => {
+        clearTimeout(timeout)
+        resolve({
+          utc:Date.now(), values:!!document.querySelector('.book'),
+          review:!!document.querySelector('[role=alert]'),
+        })
+      })
+    }))
+    console.log(JSON.stringify({id,step,locale,...trace,physicalFrames:'UNKNOWN',
+      risk:step === 'before notice' && trace.values ? 'FAIL if visible at gap' : undefined}))
+    return trace
+  }
+  async function empty(tab,id,step) {
+    const trace = await sample(tab,id,step)
+    assert.equal(trace.values,false)
+    assert.equal(trace.review,false)
+  }
+  for (const id of ['A','B']) {
+    const tab = await context.newPage()
+    tabs.push(tab)
+    monitor(tab)
+    await tab.goto(url,{waitUntil:'load'})
+    await keyboard(tab,locale)
+    await empty(tab,id,'new page')
+    await tab.evaluate(input => window.observe({event:'attested',input}),input)
+    const trace = await sample(tab,id,'verified H2')
+    assert.ok(trace.values && trace.review)
+  }
+  const [a,b] = tabs
+  await observe(b,'gap')
+  await observe(a,'offline')
+  await sample(b,'B','before notice')
+  await empty(a,'A','offline')
+  await observe(b,'offline')
+  await empty(b,'B','after notice')
+  for (const [index,tab] of tabs.entries()) {
+    const id = index === 0 ? 'A' : 'B'
+    await keyboard(tab,locale === 'en' ? 'zh-CN' : 'en')
+    await empty(tab,id,'switched')
+    await keyboard(tab,locale)
+    await tab.reload()
+    await checkLanguage(tab,locale)
+    await empty(tab,id,'reload')
+    await tab.close()
+  }
 }

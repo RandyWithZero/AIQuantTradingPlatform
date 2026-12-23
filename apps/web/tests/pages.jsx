@@ -268,3 +268,62 @@ for (const locale of ['zh-CN','en']) {
     }
   }
 }
+
+// Five independent P1 cases, seven deliveries per language. Keep language
+// repaints outside the callback commit delta, as in the browser harness.
+for (const initial of ['zh-CN','en']) {
+  let attempts = 0
+  for (const [kind,phase] of [
+    ['foreground','active'], ['background','suspended'], ['history','suspended'],
+    ['background','restored'], ['history','restored'],
+  ]) {
+    let locale = initial, html, commits = 0
+    const f = recoveryFixture()
+    const win = new EventTarget()
+    const doc = Object.assign(new EventTarget(), {visibilityState:'visible'})
+    const page = accountPage(state => {
+      commits++
+      html = checkCopy(state,locale)
+    }, f.authority)
+    bindPage(page,win,doc)
+    const finish = page.begin()
+    const receipt = f.attest(observation('P1'))
+    function toggle() {
+      locale = locale === 'en' ? 'zh-CN' : 'en'
+      page.repaint()
+      assert.doesNotMatch(html,/class="book"|role="alert"|960\.00/)
+    }
+    function deliver() {
+      const before = commits
+      finish(receipt)
+      attempts++
+      assert.equal(commits-before,kind === 'foreground' ? 1 : 0)
+      if (kind === 'foreground') assert.match(html,/960\.00/)
+      else assert.doesNotMatch(html,/class="book"|role="alert"|960\.00/)
+      console.log('markup P1',initial,kind,phase,attempts,'commits',commits-before)
+    }
+    toggle()
+    if (kind === 'foreground') {
+      deliver()
+      continue
+    }
+    if (kind === 'history') win.dispatchEvent(new Event('pagehide'))
+    else {
+      doc.visibilityState = 'hidden'
+      doc.dispatchEvent(new Event('visibilitychange'))
+    }
+    toggle()
+    if (phase === 'suspended') deliver()
+    if (kind === 'history') win.dispatchEvent(Object.assign(new Event('pageshow'),{persisted:true}))
+    else {
+      doc.visibilityState = 'visible'
+      doc.dispatchEvent(new Event('visibilitychange'))
+    }
+    toggle()
+    if (phase === 'restored') {
+      deliver()
+      deliver()
+    }
+  }
+  assert.equal(attempts,7)
+}
