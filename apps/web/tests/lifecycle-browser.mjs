@@ -57,7 +57,50 @@ async function transition(page, scenario) {
   return trace
 }
 
+// Leave the original P1 delivery pending through suspension and restoration.
+// A second read would invalidate its token independently of the lifecycle.
+async function checkPendingRead({page, open, send, hidden}, scenario) {
+  const key = 'P1-pending-'+scenario
+  const stale = 'Stale · Read interrupted'
+  await open('synthetic')
+  assert.equal(await send(observation('P1'),'defer'),1,key+' begin')
+  await hidden(key+' pending','Awaiting snapshot')
+
+  const suspended = await page.evaluate(scenario => {
+    const status = () => document.querySelector('[role="status"]').textContent
+    if (status() !== 'Awaiting snapshot') throw new Error('P1 no longer pending')
+    if (document.visibilityState !== 'visible') throw new Error('Expected a foreground page')
+    if (scenario === 'background') {
+      Object.defineProperty(document,'visibilityState',{configurable:true, value:'hidden'})
+      try {
+        document.dispatchEvent(new Event('visibilitychange'))
+        return status()
+      } finally {
+        delete document.visibilityState
+        document.dispatchEvent(new Event('visibilitychange'))
+      }
+    }
+    window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true}))
+    const label = status()
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}))
+    return label
+  },scenario)
+  assert.equal(suspended,stale,key+' suspended')
+  assert.equal(await page.evaluate(() => document.visibilityState),'visible',key+' restored')
+  await hidden(key+' restored',stale)
+  for (const delivery of [1,2]) {
+    const step = key+' callback '+delivery
+    const commits = await send(null,'late')
+    assert.equal(commits,0,step)
+    await hidden(step,stale)
+    console.log(JSON.stringify({key,delivery,commits,values:false,alert:false,physicalFrames:'UNKNOWN'}))
+  }
+}
+
 export async function checkLifecycle({page, open, send, hidden, show}) {
+  await checkPendingRead({page,open,send,hidden},'background')
+  await checkPendingRead({page,open,send,hidden},'history')
+
   await open('synthetic')
   await send(null,'no-bound')
   await send(observation('H2'),'attested')
