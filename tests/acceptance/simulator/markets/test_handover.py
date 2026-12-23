@@ -187,3 +187,37 @@ def test_handover(lab, mode):
         counts = t.source.counts()[t.join[r]["intent"]]
         log(t, r, "FINAL", counts=counts, balances=v["balances"], writes=v["writes"])
         assert all(counts[k] == 1 for k in ("calls", "guards", "submissions", "acceptances", "fills"))
+
+
+@pytest.mark.parametrize("route", STOCKS)
+@pytest.mark.parametrize("stage", ["T1", "CALL"])
+@pytest.mark.parametrize("fault", ["OFFTICK", "bad-qty", "currency", "REVOKE"])
+def test_handover_denial(lab, route, stage, fault):
+    t = lab()
+    key = route + "-" + fault
+    if fault == "REVOKE":
+        t.override[stage] = dict(revoked=True)
+        reason = "AUTH_EXPIRED"
+    else:
+        t.override[stage] = dict(history=(quote(key),))
+        [vector] = [v for v in rows("quotes", route) if v["id"] == key]
+        reason = vector["expected"]
+    if stage == "T1":
+        o = t.open(route)
+        outcome = o.intake(t.inputs[route].request)
+    else:
+        o = t.ready(route)
+        outcome = o.dispatch(t.lease[route])
+    view = t.view(route)
+    counts = t.source.counts()[t.join[route]["intent"]]
+    audit = asdict(t.account.issuer.audit[-1])
+    print("DENY", key, stage, json.dumps(dict(outcome=outcome, audit=audit, counts=counts, state=view["state"])))
+    assert audit["primary"] == reason and outcome == (reason if stage == "T1" else "UNKNOWN")
+    assert not any(counts[k] for k in ("calls", "submissions", "acceptances", "fills"))
+    assert not {"mapping", "confirmation", "fill", "release"} & view["facts"].keys()
+    if stage == "CALL":
+        assert view["state"]["frozen"] and view["state"]["reserved"] == (10000 if route == "US-S" else 400000)
+        assert o.dispatch(t.lease[route]) == "NOT_READY"
+    else:
+        assert not {"issuance", "work", "attempt", "consumption"} & view["facts"].keys()
+        assert not t.account.issuer.reservations

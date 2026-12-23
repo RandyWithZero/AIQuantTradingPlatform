@@ -163,11 +163,11 @@ def test_sentinel(lab, tmp_path):
     """Positive controls on a separate account. An unchanged endpoint alone is insufficient."""
     t, book = funded(lab("LOST"))
     trace = tmp_path / "trace"
-    before = sample(t, book)
     with profile(trace), ThreadPoolExecutor(1) as pool:
         assert pool.submit(t.open("US-S").dispatch, t.lease["US-S"]).result() == "NOT_READY"
     events = [json.loads(line) for line in trace.read_text().splitlines()]
     assert any(tid != events[0][1] and name.endswith(".dispatch") for _, tid, name in events)
+    before = sample(t, book)  # NOT_READY also commits an OMS audit and revision.
     with t.db.transaction(force_rollback=True):
         t.db.execute("UPDATE booking_position SET qty=qty+1 WHERE route='US-C'")
         t.db.execute("UPDATE booking_position SET qty=qty-1 WHERE route='US-C'")
