@@ -463,9 +463,9 @@ for (const id of ['A','B']) {
     f.clock.now++
     f.session.epoch=2
     p.expect(41,null)
+    const blankFrom=p.commits.length
     const reject=p.begin()
     reject(f.attest(observation('H2'),{previous:40}),'bad predecessor after withdrawal',rejected(41))
-    const blankFrom=p.commits.length
     f.abortOnly()
     f.clock.now++
     const retry=p.begin()
@@ -477,5 +477,107 @@ for (const id of ['A','B']) {
     p.read(41,'epoch 3 only')
     assert.equal(f.has(blocked),true)
     assert.equal(p.commits.at(-1).binding.epoch,3)
+  })
+}
+
+for (const id of ['A','B']) {
+  for (const first of ['local','mislabeled']) for (const abort of [true,false]) {
+    test('P02 '+id+' same signal first='+first+' abort='+abort,()=>{
+      const p=open(id,{now:10},'P02/signal/'+first+'/'+abort)
+      const {f}=p
+      const s=f.authority.coverage().signal
+      const local=f.authority.coverage
+      for (const kind of [first,first==='local'?'mislabeled':'local']) {
+        p.authority.coverage=kind==='local' ? local : ()=>({epoch:9,signal:s})
+        const reject=p.begin()
+        // Each rejection has just one faulty field.
+        const ticket=f.attest(observation('H2'),kind==='local'?{previous:39}:{})
+        reject(ticket,kind,rejected(40))
+        assert.equal(f.has(ticket),false)
+        assert.deepEqual(f.authority.localCoverage(),{epoch:1,signal:s})
+        assert.equal(f.authority.localCoverage().signal,s)
+        f.clock.now++
+      }
+      p.authority.coverage=local
+      if (abort) {
+        f.abortOnly()
+        assert.equal(s.aborted,true)
+        const next=local()
+        assert.equal(next.epoch,1)
+        assert.notEqual(next.signal,s)
+        const retry=p.begin()
+        const ticket=f.attest(observation('H2'))
+        retry(ticket,'same local epoch sealed',held(40))
+        assert.equal(f.has(ticket),true)
+        f.session.epoch=2
+        f.clock.now++
+      } else {
+        assert.equal(local().signal,s)
+        assert.equal(s.aborted,false)
+      }
+      assert.ok(p.commits.every(c=>!c.state.snapshot && c.binding===null))
+      assert.equal(p.scheduled.length,0)
+      p.read(40,'trusted local read')
+      assert.equal(p.commits.at(-1).binding.epoch,abort?2:1)
+    })
+  }
+
+  for (const order of ['peer-first','via-local-1','page-first','explicit-withdrawal']) {
+    test('P02 '+id+' peer 9 then local 9 '+order,()=>{
+      const p=open(id,{now:10},'P02/peer/'+order)
+      const {f}=p
+      const other=open(id==='A'?'B':'A',f.clock,'P02/independent/'+order)
+      other.f.session.epoch=9
+      const peer=other.read(40)
+      const own=f.authority.coverage()
+      assert.notEqual(own.signal,peer.proof.signal)
+      p.authority.coverage=other.f.authority.coverage
+      p.begin()(f.attest(observation('H2')),'reject peer 9',rejected(40))
+      p.authority.coverage=f.authority.coverage
+      if (order==='explicit-withdrawal') p.page.clear('offline')
+      if (order!=='page-first') {
+        other.f.abortOnly()
+        other.expect(41,null)
+        p.expect(40,null)
+      }
+      assert.equal(own.signal.aborted,false)
+      assert.ok(p.commits.every(c=>!c.state.snapshot && c.binding===null))
+      if (order==='via-local-1') {
+        f.clock.now++
+        p.read(40,'local 1 unaffected')
+      }
+      f.session.epoch=9
+      f.clock.now++
+      const k=order==='via-local-1'?41:40
+      p.expect(k,null)
+      const fresh=p.read(k,'independent local 9')
+      assert.equal(p.commits.at(-1).binding.epoch,9)
+      assert.notEqual(fresh.proof.signal,peer.proof.signal)
+      if (order==='page-first') {
+        other.expect(41,41)
+        other.f.abortOnly()
+        other.expect(41,null)
+      }
+      p.expect(k+1,k+1)
+    })
+  }
+
+  for (const when of ['begin','delivery']) test('P02 '+id+' no owner at '+when,()=>{
+    const p=open(id,{now:10},'P02/unknown/'+when)
+    const {f}=p
+    if (when==='begin') delete p.authority.localCoverage
+    const deliver=p.begin()
+    const body=f.attest(observation('H2'))
+    delete p.authority.localCoverage
+    deliver(body,'missing trusted binding',[Number(when==='delivery'),0,true,'not-called',true,40,null])
+    assert.ok(p.commits.every(c=>!c.state.snapshot && c.binding===null))
+    p.authority.localCoverage=f.authority.localCoverage
+    p.page.repaint()
+    p.expect(40,null)
+    f.session.epoch=2
+    f.clock.now++
+    p.read(40,'new binding and fresh receipt')
+    assert.equal(f.has(body),true)
+    assert.equal(p.commits.at(-1).binding.epoch,2)
   })
 }

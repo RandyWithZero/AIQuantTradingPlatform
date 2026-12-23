@@ -5,10 +5,11 @@ type Coverage = {readonly epoch: number, readonly signal: AbortSignal}
 type Authority = {
   now: () => number
   schedule?: Schedule
-  // Independent, page-local proof covering this read through its cutoff.
-  // Abort synchronously on loss of continuity. A delayed network event or
-  // a peer's signal cannot provide this guarantee. Omit if unprovable.
+  // The offered proof may be misrouted. Only the page's own verifier can
+  // identify its stream independently of the offer, even before a first grant.
   coverage?: () => Coverage | undefined
+  // Must abort synchronously on loss. Omit if local ownership is unprovable.
+  localCoverage?: () => Coverage | undefined
   startCheck: (proof: Coverage) => (response: Observation) => {
     signal: AbortSignal
     valid: () => boolean
@@ -40,47 +41,36 @@ export function accountPage(commit: Commit, authority?: Authority) {
   const closed = new WeakMap<AbortSignal, number>()
   let local: Coverage | undefined
   let candidate: Coverage | undefined
-  // A pending abort must prevent a same-epoch retry, but an unverified
-  // high number must never become the lower bound for local authorization.
-  const interrupted = new Set<number>()
-  // A rejected ticket ends a read, not observation of the signal. Keep
-  // observations across missing or misrouted retries until a verified handoff.
-  const watching = new Map<AbortSignal, number>()
+  // A rejected ticket ends a read, not the page's continuity observation.
+  // No unverified offer (including one reusing the exact signal) can rekey it.
+  let watching: Coverage | undefined
+  function matches(a: Coverage | undefined, b: Coverage) {
+    return a !== undefined && a.signal === b.signal && a.epoch === b.epoch && !b.signal.aborted
+  }
   function withdraw() {
-    for (const n of watching.values()) interrupted.add(n)
-    retireObservers()
+    if (watching) {
+      invalidThrough = Math.max(invalidThrough, watching.epoch)
+      watching.signal.removeEventListener('abort', lost)
+      watching = undefined
+    }
     if (local) closed.set(local.signal, local.epoch)
     invalidThrough = Math.max(invalidThrough, epoch)
   }
-  function lost(event: Event) {
-    const signal = event.currentTarget
-    if (!(signal instanceof AbortSignal) || !signal.aborted) return
-    const n = watching.get(signal)
-    if (n === undefined) return
-    watching.delete(signal)
-    interrupted.add(n)
-    // A rejected foreign signal must not cancel a different pending epoch.
-    if (local?.signal === signal || candidate?.signal === signal || candidate?.epoch === n)
-      clear('offline')
+  function lost() {
+    if (watching?.signal.aborted) clear('offline')
   }
-  function retireObservers(keep?: AbortSignal) {
-    for (const signal of watching.keys()) {
-      if (signal === keep) continue
-      signal.removeEventListener('abort', lost)
-      watching.delete(signal)
+  function track(owner: Coverage) {
+    if (watching && !matches(watching,owner)) return false
+    if (!watching) {
+      watching = {signal:owner.signal, epoch:owner.epoch}
+      watching.signal.addEventListener('abort', lost, {once:true})
     }
-  }
-  function track(proof: Coverage) {
-    candidate = {signal:proof.signal, epoch:proof.epoch}
-    watching.set(proof.signal, proof.epoch)
-    proof.signal.addEventListener('abort', lost, {once:true})
+    return true
   }
   function promote(proof: Coverage) {
-    retireObservers(proof.signal)
     local = proof
     epoch = proof.epoch
     candidate = undefined
-    for (const n of interrupted) if (n < epoch) interrupted.delete(n)
   }
 
   let cancelling = false
@@ -106,32 +96,38 @@ export function accountPage(commit: Commit, authority?: Authority) {
 
   const reader = readCycle(() => {
     if (!authority) return () => undefined
-    let signal: AbortSignal
+    let offer: Coverage
     let check: ReturnType<Authority['startCheck']>
     try {
+      const owner = authority.localCoverage?.()
+      if (!owner || !Number.isSafeInteger(owner.epoch) || owner.epoch < epoch
+          || owner.epoch <= invalidThrough || !(owner.signal instanceof AbortSignal)
+          || owner.signal.aborted || !track(owner)) return () => undefined
       const proof = authority.coverage?.()
-      if (!proof || !Number.isSafeInteger(proof.epoch) || proof.epoch < epoch
-          || proof.epoch <= invalidThrough || interrupted.has(proof.epoch) || !(proof.signal instanceof AbortSignal)
-          || proof.signal.aborted) return () => undefined
-      track(proof)
-      signal = proof.signal
-      check = authority.startCheck(proof)
+      if (!proof || !Number.isSafeInteger(proof.epoch) || proof.epoch < 0
+          || !(proof.signal instanceof AbortSignal) || proof.signal.aborted
+          || !matches(watching,owner)) return () => undefined
+      offer = {signal:proof.signal, epoch:proof.epoch}
+      candidate = {signal:owner.signal, epoch:owner.epoch}
+      check = authority.startCheck(offer)
     } catch {
       return () => undefined
     }
     return response => {
       const proof = candidate
-      if (!proof || proof.signal !== signal || signal.aborted || cancellationFailure) return
+      if (!proof || !matches(watching,proof) || cancellationFailure) return
+      const {signal} = proof
       let grant: ReturnType<typeof check>
       let now: number
       try {
+        if (!matches(authority.localCoverage?.(),proof)) return
         grant = check(response)
-        if (grant?.signal !== signal || !grant.valid()) return
+        if (!matches(offer,proof) || grant?.signal !== signal || !grant.valid()) return
         now = authority.now()
       } catch {
         return
       }
-      if (candidate !== proof || signal.aborted || interrupted.has(proof.epoch)) return
+      if (candidate !== proof || !matches(watching,proof)) return
       promote(proof)
       const {deadline, clearBound, valid: currentGrant} = grant
       if (![now, deadline, clearBound].every(Number.isSafeInteger)
@@ -161,7 +157,8 @@ export function accountPage(commit: Commit, authority?: Authority) {
         try {
           const time = authority.now()
           if (!Number.isSafeInteger(time) || time < now || time >= clearAt ||
-              !currentGrant() || armed !== key || signal.aborted) return false
+              !currentGrant() || !matches(authority.localCoverage?.(),proof) ||
+              armed !== key || signal.aborted) return false
           return true
         } catch {
           return false

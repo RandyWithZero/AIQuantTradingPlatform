@@ -117,5 +117,5 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
       epoch:r.epoch,scope:r.scope,subject:r.subject,previous:r.previous,watermark:r.watermark,
       source:r.source,stream:r.stream,full:r.full,asOf:r.asOf,expires:r.expires}
   }
-  return {reader, calls, inspect, binding, ticket:r=>tickets.get(r), abortOnly, watermark:()=>last.watermark, has:r=>receipts.has(r), authority:{startCheck, coverage, now:() => clock.now}, session, clock, attest}
+  return {reader, calls, inspect, binding, ticket:r=>tickets.get(r), abortOnly, watermark:()=>last.watermark, has:r=>receipts.has(r), authority:{startCheck, coverage, localCoverage:coverage, now:() => clock.now}, session, clock, attest}
 }

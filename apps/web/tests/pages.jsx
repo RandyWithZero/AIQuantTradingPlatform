@@ -56,6 +56,7 @@ function scenario(warned = false) {
     const authority = {
       startCheck:verify, now:() => source.now,
       coverage:() => ({epoch:source.epoch,signal}),
+      localCoverage:() => ({epoch:source.epoch,signal}),
     }
     const page = accountPage((state, guard, origin) => {
       html = markup(state, 'en', guard)
