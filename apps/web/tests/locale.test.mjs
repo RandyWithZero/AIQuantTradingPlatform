@@ -128,3 +128,12 @@ for (const cause of ['gap','deadline','revoke']) test('repaint rechecks '+cause+
   assert.equal(s.state().snapshot,undefined)
   assert.equal(s.schedules(),1)
 })
+
+for (const [locale,expected] of [
+  ['en','January 5, 2026 at 14:30:00.000 UTC'],
+  ['zh-CN','2026年1月5日 14:30:00.000 UTC'],
+]) test('S15 full UTC copy in '+locale, () => {
+  const actual = utcTime(locale,Date.parse('2026-01-05T14:30:00Z'))
+  console.log('S15',locale,actual)
+  assert.equal(actual,expected)
+})

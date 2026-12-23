@@ -1,3 +1,6 @@
+import {snapshot, cleared} from './screen.mjs'
+import {messages} from './messages.mjs'
+import {languagePreference} from '../src/locale.ts'
 // Offline S07 input generator and React markup observations. No browser, adapter,
 // clocks, sessions or database outside this file participate in these tests.
 import assert from 'node:assert/strict'
@@ -211,7 +214,7 @@ console.log('S07 markup checks',checks,'physical frames NOT RUN')
 // browser cannot render a script. This is markup evidence only.
 function checkCopy(state, locale) {
   const html = markup(state, locale)
-  const copy = html.replace(/<button.*?<\/button>/g,'')
+  const copy = html.replace(/<button [^>]*lang="(?:en|zh-CN)".*?<\/button>/g,'')
     .replace(/aria-label="([^"]+)"/g,'>$1<').replace(/<[^>]*>/g,' ')
   assert.doesNotMatch(copy,/\{\w+\}|undefined|null/)
   if (locale === 'en') assert.doesNotMatch(copy,/\p{Script=Han}/u)
@@ -326,4 +329,99 @@ for (const initial of ['zh-CN','en']) {
     }
   }
   assert.equal(attempts,7)
+}
+
+// Project the real component's static markup into the same checks as the browser.
+// Each sequence keeps its original reader. Only the language can change.
+function project(html) {
+  const text = fragment => fragment.replace(/<[^>]+>/g,'')
+  const book = html.match(/<section aria-label="([^"]+)" class="book">(.*?)<\/section>/)
+  return {
+    status:text(html.match(/<p role="status"[^>]*>(.*?)<\/p>/)[1]),
+    books:book ? [book[1]] : [],
+    fields:[...(book?.[2] ?? '').matchAll(/<dt>([^<]+)<\/dt><dd>([^<]+)<\/dd>/g)]
+      .map(([,label,value]) => [label,value]),
+    alerts:[...html.matchAll(/<p role="alert"[^>]*>(.*?)<\/p>/g)].map(match => text(match[1])),
+    text:text(html),
+  }
+}
+
+for (const initial of ['zh-CN','en']) {
+  const other = initial === 'en' ? 'zh-CN' : 'en'
+  const t = messages(initial)
+  const blank = checkCopy({label:'No snapshot'},initial)
+  assert.ok(blank.includes('<nav aria-label="'+t('Page sections')+'">'))
+  assert.equal((blank.match(/<button /g) ?? []).length,6)
+  assert.equal((blank.match(/aria-current="location"/g) ?? []).length,1)
+  assert.match(blank,/aria-expanded="false" aria-controls="sections"/)
+  for (const [id,name] of [['account','Account snapshot'],['market','Market evidence'],['sources','Unconnected sources']]) {
+    assert.match(blank,new RegExp('aria-controls="'+id+'"[^>]*><svg [^>]*aria-hidden="true".*?</svg>'+t(name)+'</button>'))
+    assert.ok(blank.includes('id="'+id+'"'))
+  }
+  assert.doesNotMatch(blank,/<(a |form|input|select|textarea)|contenteditable/i)
+  console.log('navigation',initial,'three section targets, empty sample')
+
+  for (const id of [...successes,...failures]) {
+    const ok = successes.includes(id)
+    for (const cache of ok ? ['no-store'] : [null,'no-store']) {
+      const f = recoveryFixture()
+      if (id === 'P2') f.session.role = 'AUDITOR'
+      let reads = 0, schedules = 0, html
+      let stored = initial
+      const pref = languagePreference(() => ({getItem:() => stored,setItem:(_,next) => { stored = next }}))
+      const page = accountPage(state => { html = checkCopy(state,pref.locale) }, {
+        ...f.authority,
+        startCheck() { reads++; return f.authority.startCheck() },
+        schedule() { schedules++; return () => {} },
+      })
+      const show = key => {
+        const finish = page.begin()
+        finish(f.attest(observation(key)))
+      }
+      if (ok) show(id)
+      else {
+        show('H2')
+        snapshot('H2',initial,project(html))
+        page.begin()({...observation(id),cache})
+      }
+      const label = id === 'H1' ? 'HOLD · Read failed' : 'Read denied'
+      const stages = []
+      for (const lang of [initial,other,initial]) {
+        if (lang !== pref.locale) {
+          pref.select(lang)
+          page.repaint()
+        }
+        const view = project(html)
+        const check = candidate => ok ? snapshot(id,lang,candidate) : cleared(id,lang,label,candidate)
+        check(view)
+        assert.equal(reads,ok ? 1 : 2)
+        assert.equal(schedules,1)
+        stages.push(view)
+        if (lang !== other) continue
+        function reject(reason,mutate) {
+          const changed = structuredClone(view)
+          mutate(changed)
+          assert.throws(() => check(changed),assert.AssertionError,reason)
+          console.log('rejected middle only',initial,other,id,cache,reason)
+        }
+        if (id === 'Z3') {
+          reject('previous locale',v => { v.fields[1][1] = stages[0].fields[1][1] })
+          reject('invented zero',v => { v.fields[1][1] = '0.00' })
+        }
+        if (id === 'Z1' || id === 'Z2') reject('lost zero',v => { v.fields[1][1] = messages(lang)('Not provided') })
+        if (id === 'H2') {
+          reject('dropped warning',v => { v.alerts = []; v.text = v.text.replace('NEEDS_REVIEW','') })
+          reject('duplicate warning',v => { v.alerts.push(v.alerts[0]) })
+          reject('lost partial',v => { v.fields[7][1] = messages(lang)('Filled') })
+          reject('lost reserve',v => { v.fields[3][1] = '0.00' })
+        }
+        if (!ok) reject('retained text',v => { v.text += '960.00' })
+        if (id === 'H3') reject('leaked HOLD',v => { v.text += 'HOLD' })
+        if (id === 'H1') reject('wrong denial',v => { v.status = messages(lang)('Read denied') })
+      }
+      assert.deepEqual(stages[0],stages[2])
+      console.log(JSON.stringify({id,cache,initial,other,readsAdded:0,rescheduled:0,
+        stages:stages.map(v => [v.status,v.fields.map(pair => pair[1]),v.alerts])}))
+    }
+  }
 }

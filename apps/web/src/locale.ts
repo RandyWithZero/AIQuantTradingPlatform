@@ -4,6 +4,7 @@ export const preferenceKey = 'quantlab.language'
 // English keys also preserve the existing reader's exact display vocabulary.
 export const zh = {
   'QuantLab · Offline account sample': 'QuantLab · 离线账户样例',
+  'Page sections': '页面导航',
   'Language': '语言',
   'Language preference cannot be saved': '无法保存语言偏好',
   'Read only': '只读',

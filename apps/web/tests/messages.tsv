@@ -1,5 +1,6 @@
 pages	component	state	shot	en-key	zh-CN
 both	header	default	sample	QuantLab · Offline account sample	QuantLab · 离线账户样例
+both	navigation	sections	sample-nav	Page sections	页面导航
 both	header	default	sample	Language	语言
 both	header	storage-disabled	storage	Language preference cannot be saved	无法保存语言偏好
 both	header	default	sample	Read only	只读

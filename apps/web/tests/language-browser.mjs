@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {messages} from './messages.mjs'
 
 const names = {'zh-CN':'简体中文',en:'English'}
 const key = 'quantlab.language'
@@ -14,8 +15,17 @@ export async function checkLanguage(page, locale) {
     assert.equal(await button.getAttribute('type'),'button')
     assert.equal(await button.getAttribute('lang'),lang)
   }
-  assert.equal(await page.locator('a,button:not(.languages > button),[role=button],form,input,select,textarea,[contenteditable]').count(),0)
-  assert.equal(await page.locator('a,button,[role=button],form,input,select,textarea,[contenteditable]').count(),2)
+  const t = messages(locale)
+  const nav = page.getByRole('navigation',{name:t('Page sections'),exact:true})
+  assert.equal(await nav.count(),1)
+  assert.deepEqual(await nav.locator('button').allTextContents(),
+    ['Page sections','Account snapshot','Market evidence','Unconnected sources'].map(t))
+  assert.deepEqual(await nav.locator('button').evaluateAll(items =>
+    items.map(el => [el.type,el.getAttribute('aria-controls')])),
+    ['sections','account','market','sources'].map(id => ['button',id]))
+  assert.equal(await nav.locator('[aria-current=location]').count(),1)
+  assert.equal(await page.locator('a,button:not(.languages > button,nav > button,#sections > button),[role=button],form,input,select,textarea,[contenteditable]').count(),0)
+  assert.equal(await page.locator('button').count(),6)
 }
 
 export async function keyboard(page, locale) {
@@ -26,22 +36,58 @@ export async function keyboard(page, locale) {
   await checkLanguage(page,locale)
 }
 
-export async function roundTrip(page, locale, requests) {
+export async function roundTrip(page, locale, requests, verify) {
   const before = requests()
   const other = locale === 'en' ? 'zh-CN' : 'en'
-  const values = () => page.locator('.cash dd,.position dd').allTextContents()
-  const original = await values()
-  await keyboard(page,other)
-  const changed = await values()
-  assert.deepEqual(changed.slice(0,5),original.slice(0,5))
-  if (original.length) {
-    assert.equal(changed[5].split(' ')[0],original[5].split(' ')[0])
-    assert.equal(changed[6],original[6])
+  const check = verify ?? (async () => assert.equal(await page.locator('.book,[role=alert]').count(),0))
+  await check(locale)
+  for (const lang of [other,locale]) {
+    await keyboard(page,lang)
+    await check(lang)
+    assert.equal(requests(),before,'switch generated a request')
+    assert.deepEqual(await page.evaluate(() => Object.entries(localStorage)),[[key,lang]])
   }
-  await keyboard(page,locale)
-  assert.deepEqual(await values(),original)
-  assert.equal(requests(),before,'switch generated a request')
-  assert.deepEqual(await page.evaluate(() => Object.entries(localStorage)),[[key,locale]])
+}
+
+async function navigate(page, width, shot, name) {
+  const url = page.url()
+  const toggle = page.locator('nav > button')
+  const items = page.locator('#sections button')
+  const narrow = width <= 960
+  const focused = async locator => assert.equal(await locator.evaluate(el =>
+    document.activeElement === el && getComputedStyle(el).outlineStyle !== 'none'),true)
+  const press = key => page.keyboard.press(key)
+  await page.locator('.languages button').last().focus()
+  await press('Tab')
+  assert.equal(await toggle.isVisible(),narrow)
+  if (narrow) {
+    await focused(toggle)
+    assert.equal(await items.first().isVisible(),false)
+    await press('Space')
+    assert.equal(await toggle.getAttribute('aria-expanded'),'true')
+    await press('Tab')
+    await focused(items.first())
+    await shot(name+'-nav-'+width)
+    await press('Escape')
+    await focused(toggle)
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+  } else await focused(items.first())
+  for (const [index,id] of ['market','sources','account'].entries()) {
+    if (narrow) {
+      await toggle.focus()
+      await press('Enter')
+      await press('Tab')
+    } else await items.first().focus()
+    const position = (index+1)%3
+    for (let n=0; n<position; n++) await press('Tab')
+    await focused(items.nth(position))
+    await press('Enter')
+    await focused(page.locator('#'+id))
+    assert.equal(await page.locator('nav [aria-current=location]').getAttribute('aria-controls'),id)
+    assert.equal(await items.first().isVisible(),!narrow)
+    assert.equal(page.url(),url)
+  }
+  await page.evaluate(() => window.scrollTo(0,0))
 }
 
 export async function layout(page, locale, shot, name, verify) {
@@ -50,9 +96,11 @@ export async function layout(page, locale, shot, name, verify) {
     await page.setViewportSize({width,height:1000})
     await verify()
     await checkLanguage(page,locale)
+    await navigate(page,width,shot,name)
+    await verify()
     const problems = await page.evaluate(() => {
       const bad = []
-      for (const el of document.querySelectorAll('button,h1,h2,h3,article,dt,dd,p,small,footer,aside,span')) {
+      for (const el of document.querySelectorAll('strong,nav,button,h1,h2,h3,article,dt,dd,p,small,footer,aside,span,time')) {
         const rect = el.getBoundingClientRect()
         if (!rect.width || !rect.height) continue
         if (rect.left < 0 || rect.right > innerWidth || el.scrollWidth > el.clientWidth+1 ||

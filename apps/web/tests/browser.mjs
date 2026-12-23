@@ -76,16 +76,17 @@ async function suite(locale) {
   const page = await context.newPage()
   const t = messages(locale)
   const stale = locale === 'en' ? /Stale/ : /已失效/
-  const checkMarkets = (tab, phase, ages) => verifyMarkets(tab,phase,locale,ages)
+  const checkMarkets = (tab, phase, ages, lang = locale) => verifyMarkets(tab,phase,lang,ages)
   page.setDefaultTimeout(30000)
   const unexpected = []
   const loaded = []
-  let localGets = 0
+  let localGets = 0, requests = 0
   function monitor(page) {
     page.on('pageerror', e => unexpected.push(e.message))
     page.on('console', msg => { if (msg.type()==='error') unexpected.push(msg.text()) })
     page.on('websocket', () => unexpected.push('websocket'))
     page.on('request', r => {
+      requests++
       if (!files.includes(r.url().split('#')[0]) || r.method()!=='GET') unexpected.push(r.method()+' '+r.resourceType())
       else {
         localGets++
@@ -95,11 +96,13 @@ async function suite(locale) {
   }
   monitor(page)
   const status = page.getByRole('status')
-  const switchBack = async (preserve = true) => {
-    if (preserve) return roundTrip(page,locale,() => localGets)
+  const switchBack = async verify => {
+    if (verify !== false) return roundTrip(page,locale,() => requests,verify)
+    const before = requests
     await keyboard(page,locale === 'en' ? 'zh-CN' : 'en')
     assert.equal(await page.locator('.book,[role=alert]').count(),0)
     await keyboard(page,locale)
+    assert.equal(requests,before)
   }
   const book = page.getByRole('region',{name:t('Account values')})
   const checkHidden = async () => {
@@ -131,16 +134,11 @@ async function suite(locale) {
   assert.match(await page.locator('.intro').innerText(), /LOCAL_SIM/)
   assert.equal(await page.locator('.book').count(), 0)
   console.log('S07 sample mounted without account values. First physical frame not observed.')
-  for (const width of [1280,360,320]) {
-    await page.setViewportSize({width,height:1000})
+  await layout(page,locale,shot,'sample',async () => {
     await checkHidden()
-    await checkMarkets(page, 'sample-'+width)
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width)
-    await checkLanguage(page,locale)
+    await checkMarkets(page, 'sample-'+page.viewportSize().width)
     await switchBack()
-    await shot('sample-'+width)
-  }
-  await page.setViewportSize({width:1280,height:1000})
+  })
   if (locale === 'en') {
     const markup = await page.locator('body').evaluate(body => {
       const copy = body.cloneNode(true)

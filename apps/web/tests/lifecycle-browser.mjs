@@ -65,7 +65,7 @@ async function checkPendingReads({page, open, send, hidden, checkSnapshot, t, sw
     await open('synthetic')
     assert.equal(await send(observation('P1'),'defer'),1,key+' begin')
     await hidden(key+' pending','Awaiting snapshot')
-    await switchBack()
+    await switchBack(lang => hidden(key,'Awaiting snapshot',lang))
     await hidden(key+' switched','Awaiting snapshot')
     assert.equal(await page.evaluate(() => document.visibilityState),'visible',key+' foreground')
   }
@@ -162,7 +162,7 @@ export async function checkLifecycle({page, open, send, hidden, show, checkSnaps
     }
     const stale = 'Stale · Read interrupted'
     await hidden(scenario,stale)
-    await switchBack()
+    await switchBack(lang => hidden(scenario,stale,lang))
     await hidden(scenario+' switched',stale)
     assert.equal(await send(null,'late'),0,scenario)
     await hidden(scenario+' late',stale)
