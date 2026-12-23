@@ -179,7 +179,6 @@ def test_static_log(route, mode, tmp_path, custody):
               for i, raw in enumerate(history.samples(route), 1)}
     wrong = wire(dict(json.loads(inputs["3"]), alias=route + "-M2"))
     inputs["3wrong"] = check_bytes("oms", f"{route}/3wrong.json", wrong)
-    custody.extend(inputs.values())
     path = tmp_path / "offline.db"
     history.create(path, route)
     if mode == "O-MIX":
@@ -195,6 +194,7 @@ def test_static_log(route, mode, tmp_path, custody):
         report(case, rejected=2, cursor=0)
     elif mode == "O-DAMAGE":
         for key in ("1", "2"):
+            custody.append(inputs[key])
             history.replay(path, route, inputs[key])
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("UPDATE history SET cursor=1")
@@ -207,6 +207,7 @@ def test_static_log(route, mode, tmp_path, custody):
             if key in ("restart", "restore"):
                 result = f"restore 1..{len(history.restore(path, route))}"
             else:
+                custody.append(inputs[key])
                 result = history.replay(path, route, inputs[key])
             prefix = history.restore(path, route)
             with closing(sqlite3.connect(path)) as db:

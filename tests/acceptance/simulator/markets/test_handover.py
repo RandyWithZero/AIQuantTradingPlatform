@@ -133,7 +133,8 @@ def apply_one(t, book, item, code):
         assert book.recover(db) == code
         v = book.observe(db)
         receipt = v["audit"][n]
-        log(t, route, "T4", receipt=receipt, raw=item["raw"].decode(), writes=v["writes"])
+        log(t, route, "T4", receipt=receipt, raw=item["raw"].decode(), writes=v["writes"],
+            delivery=[x.decode() if isinstance(x, bytes) else x for x in before["inbox"][-1]])
         assert v["applied"] == n and receipt["code"] == code
         assert receipt["before"] == before["balances"] and receipt["after"] == v["balances"]
         assert db.execute("SELECT a.xmin=c.xmin FROM booking_audit a JOIN booking_control c "

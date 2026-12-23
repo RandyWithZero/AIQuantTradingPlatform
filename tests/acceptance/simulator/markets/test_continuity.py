@@ -13,6 +13,7 @@ from backend.data.market_quotes import screen
 from backend.oms import offline
 from backend.options.lifecycle.index import read_index
 from tests.core_markets.test_booking import snapshot
+from tests.oms.conftest import connect
 from tests.risk_markets.conftest import BOUNDARY, shift
 
 from .conftest import funded
@@ -29,6 +30,11 @@ def child(trace, path, route, action):
 
 def worker(path, route, action):
     marker()
+    if action == "rollback":
+        with connect(str(path)) as db, db.transaction(force_rollback=True):
+            db.execute("UPDATE booking_funds SET cash=cash+1 WHERE currency='USD'")
+            db.execute("UPDATE booking_funds SET cash=cash-1 WHERE currency='USD'")
+        return
     pages = read_index(route=route, context=BOUNDARY).pages
     if action == "exit":
         assert offline.append(path, route, BOUNDARY, pages[2]) == "APPENDED"
@@ -177,6 +183,12 @@ def test_sentinel(lab, tmp_path):
     assert before["values"] == after["values"]
     assert after["writes"] - before["writes"] == 3
     assert after["core"]["us_c"] - before["core"]["us_c"] == 2
+    child(trace, t.schema, "US-S", "rollback")
+    final = sample(t, book)
+    print("CHILD_CONTROL", json.dumps(final))
+    assert after["values"] == final["values"]
+    assert final["writes"] - after["writes"] == 2
+    assert final["core"]["usd"] - after["core"]["usd"] == 2
 
 
 if __name__ == "__main__":
