@@ -21,6 +21,7 @@ class Session:
 def create_app(ledger: Ledger, *, resolve: Callable[[str], Session | None],
                record_access: Callable[[dict], None]) -> FastAPI:
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False)
+    no_store = {"Cache-Control": "no-store"}
 
     def require(permission: str):
         def authorize(request: Request, response: Response, environment: str, account_id: str):
@@ -44,8 +45,10 @@ def create_app(ledger: Ledger, *, resolve: Callable[[str], Session | None],
                 "role": session.role if allowed else None, "scope": SCOPE if allowed else None,
             })
             if not allowed:
-                raise HTTPException(403, "FORBIDDEN")
-            response.headers["Cache-Control"] = "no-store"
+                # HTTPException builds a separate response from the injected one.
+                headers = no_store if permission == "account:read" else None
+                raise HTTPException(403, "FORBIDDEN", headers=headers)
+            response.headers.update(no_store)
 
         return authorize
 
@@ -56,7 +59,7 @@ def create_app(ledger: Ledger, *, resolve: Callable[[str], Session | None],
         try:
             return ledger.account()
         except HistoryError:
-            raise HTTPException(503, "HOLD") from None
+            raise HTTPException(503, "HOLD", headers=no_store) from None
 
     @app.get(prefix + "/audit", dependencies=[Depends(require("audit:read"))])
     def audit():

@@ -46,6 +46,8 @@ def test_uniform_denial(api, path, token):
         headers["Authorization"] = "Bearer " + token
     response = get(path, headers=headers)
     assert response.status_code == 403 and response.json() == {"detail": "FORBIDDEN"}
+    if not path.endswith("/audit"):
+        assert response.headers["cache-control"] == "no-store"
     assert access[-1]["scope"] is None and access[-1]["result"] == "FORBIDDEN"
     if token:
         assert token not in json.dumps(access)
@@ -54,7 +56,9 @@ def test_uniform_denial(api, path, token):
 def test_ambiguous_session(api):
     get, _, _ = api
     header = ("Authorization", "Bearer synthetic-reader")
-    assert get(PATH, headers=[header, header]).status_code == 403
+    response = get(PATH, headers=[header, header])
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_read_only_scoped_api(api, ledger, chain):
@@ -72,9 +76,26 @@ def test_read_only_scoped_api(api, ledger, chain):
     assert get("/docs").status_code == 404
 
 
-def test_never_serves_unverified_balances(api, ledger, chain):
-    get, _, _ = api
+@pytest.mark.parametrize("token,code,detail,result", [
+    ("synthetic-reader", 503, "HOLD", "AUTHORIZED"),
+    ("synthetic-audit", 403, "FORBIDDEN", "FORBIDDEN"),
+])
+def test_never_serves_unverified_balances(api, ledger, chain, token, code, detail, result):
+    get, access, _ = api
     ledger.consume(json.dumps(chain[4]).encode(), source=SOURCE, callback_id="original-1")
     ledger._journal = ()
+    response = get(PATH, headers={"Authorization": "Bearer " + token})
+    assert response.status_code == code and response.json() == {"detail": detail}
+    assert response.headers["cache-control"] == "no-store"
+    assert [row["result"] for row in access] == [result]
+
+
+def test_pending_correction_still_returns_uncacheable_snapshot(api, ledger, chain, correction):
+    get, _, _ = api
+    ledger.consume(json.dumps(chain[4]).encode(), source=SOURCE, callback_id="original-1")
+    ledger.consume(json.dumps(correction).encode(), source=SOURCE, callback_id="correction-1")
+    before = ledger.account()
     response = get(PATH, headers={"Authorization": "Bearer synthetic-reader"})
-    assert response.status_code == 503 and response.json() == {"detail": "HOLD"}
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json() == before == ledger.account()
+    assert before["status"] == "PARTIAL" and before["hold"] == "NEEDS_REVIEW"
