@@ -10,7 +10,7 @@ const paths = {
   warning:'M12 3 2 21h20z M12 9v5 M12 17v.5',
   info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 11v6 M12 7v.5',
   disabled:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M5 19 19 5',
-  disconnected:'M8 10l-3 3a4.24 4.24 0 0 0 6 6l3-3 M16 14l3-3a4.24 4.24 0 0 0-6-6l-3 3 M3 3l18 18',
+  disconnected:'M8 10l-3 3a5 5 0 0 0 6 6l3-3 M16 14l3-3a5 5 0 0 0-6-6l-3 3 M3 3l18 18',
 }
 export function Icon({name}: {name: keyof typeof paths}) {
   return <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"
