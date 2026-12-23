@@ -22,7 +22,7 @@ from .test_offline import core_events, position, vega
 
 
 def child(trace, path, route, action):
-    cmd = [sys.executable, "-m", __name__, str(trace), str(path), route, action]
+    cmd = [sys.executable, "-m", "tests.acceptance.simulator.markets.test_continuity", str(trace), str(path), route, action]
     result = subprocess.run(cmd, timeout=20, check=False)
     assert result.returncode == (37 if action == "exit" else 0)
 

@@ -38,8 +38,12 @@ def profile(path):
             return
         module, name = frame.f_globals.get("__name__"), frame.f_code.co_name
         if frame.f_code is marker.__code__ or name in PROTECTED.get(module, ()):
+            label = module + "." + name
+            # A frozen read revalidates the sole rejection from the stored receipt.
+            if label == LEGACY_REVIEW and frame.f_back.f_back.f_code.co_name == "_restore":
+                label += ".restore"
             with path.open("a", encoding="utf8") as f:
-                f.write(json.dumps([os.getpid(), threading.get_ident(), module + "." + name]) + "\n")
+                f.write(json.dumps([os.getpid(), threading.get_ident(), label]) + "\n")
 
     previous, workers = sys.getprofile(), threading.getprofile()
     threading.setprofile(trace)
@@ -120,5 +124,5 @@ def observe(pair, trace, route, step, case, originals, *, allowed=None, legacy=F
                                      events=events, offset=start, allowed=allowed,
                                      hashes=[sha256(raw).hexdigest() for raw in originals]), sort_keys=True))
     assert len(events) >= 2 and events[0][-1].endswith(".marker") and events[-1][-1].endswith(".marker")
-    assert calls == ([LEGACY_REVIEW] if legacy else [])
+    assert calls == ([LEGACY_REVIEW, LEGACY_REVIEW + ".restore"] if legacy else [])
     assert after == expected
