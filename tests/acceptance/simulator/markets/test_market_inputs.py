@@ -10,7 +10,7 @@ from .plan import HERE, OPTIONS, QUOTES, STOCKS, quote, report, risk, rows
 
 
 @pytest.mark.parametrize("case", QUOTES)
-def test_market_and_risk(case):
+def test_market_and_risk(case, custody):
     row = QUOTES[case]
     route, at = row["route"], row["at"]
     raw = quote(case)
@@ -35,7 +35,7 @@ def test_market_and_risk(case):
 
 
 @pytest.mark.parametrize("route", OPTIONS)
-def test_preview_replay(route):
+def test_preview_replay(route, custody):
     s = risk(route)
     g = s.gate
     for _ in range(3):
