@@ -4,6 +4,7 @@ import os
 import pytest
 
 from tests.core_markets.conftest import account  # noqa: F401
+from tests.core_markets.test_booking import lab  # noqa: F401
 from tests.oms.conftest import db  # noqa: F401
 
 
