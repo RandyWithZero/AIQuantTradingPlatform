@@ -18,7 +18,7 @@ async function screen(page) {
   })
 }
 
-export async function checkAccountCases({page, open, send, checkMarkets, shot, locale, t, switchBack, layout}) {
+export async function checkAccountCases({page, open, send, checkMarkets, shot, locale, t, switchBack, layout, requests}) {
   async function hidden(id, label, lang = locale) {
     cleared(id,lang,label,await screen(page))
   }
@@ -38,6 +38,44 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot, l
     if (id === 'H2') assert.ok(await book.getByRole('alert').isVisible())
     await checkMarkets(page,id,{},lang)
     console.log(JSON.stringify({id,lang,code:200,actual:view.fields,context:'synthetic proof'}))
+  }
+
+  // Inspect synchronous DOM at the actual focus and scroll calls. A blank
+  // result after navigation alone cannot establish the ordering.
+  for (const mode of ['valid','gap','revoke']) {
+    await open('synthetic')
+    await show('H2')
+    if (mode !== 'valid') await send(null,mode)
+    if (mode === 'revoke') await hidden(mode,'Read denied')
+    else await checkSnapshot('H2')
+    const before = requests()
+    const events = await page.evaluate(() => {
+      const target = document.getElementById('account')
+      const events = []
+      function observe(method) {
+        const original = target[method]
+        target[method] = function (...args) {
+          events.push([method,!!document.querySelector('.book'),!!document.querySelector('[role=alert]'),
+            /NEEDS_REVIEW|960\.00|12\.34|900\.00|60\.00/.test(document.body.textContent)])
+          return original.apply(this,args)
+        }
+      }
+      observe('focus')
+      observe('scrollIntoView')
+      try {
+        document.querySelector('nav [aria-controls=account]').click()
+        return events
+      } finally {
+        delete target.focus
+        delete target.scrollIntoView
+      }
+    })
+    const visible = mode === 'valid'
+    assert.deepEqual(events,['focus','scrollIntoView'].map(method => [method,visible,visible,visible]),mode)
+    if (visible) await checkSnapshot('H2')
+    else await hidden(mode,mode === 'gap' ? 'Stale · Read no longer verified' : 'Read denied')
+    assert.equal(requests(),before,mode+' navigation generated a request')
+    console.log(JSON.stringify({locale,mode,events,requestsAdded:0,physicalFrames:'UNKNOWN'}))
   }
 
   await open('synthetic')

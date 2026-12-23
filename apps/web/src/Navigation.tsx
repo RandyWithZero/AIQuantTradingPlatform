@@ -23,35 +23,44 @@ const sections = [
   ['account','Account snapshot'], ['market','Market evidence'], ['sources','Unconnected sources'],
 ] as const
 
+export function locateSection(id: typeof sections[number][0], beforeNavigate: () => void, select: () => void) {
+  beforeNavigate()
+  const target = document.getElementById(id)
+  if (!target) return
+  select()
+  target.focus({preventScroll:true})
+  target.scrollIntoView({block:'start'})
+}
+
 // Keep navigation local. Changing the URL fragment would change the synthetic
 // reader on reload. No snapshot or authority enters this component.
-export function Navigation({locale}: {locale: Locale}) {
+export function Navigation({locale, beforeNavigate}: {locale: Locale, beforeNavigate: () => void}) {
   const [current,setCurrent] = useState('account')
   const [open,setOpen] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
   const label = translate(locale, 'Page sections')
   return <nav aria-label={label} onKeyDown={event => {
     if (event.key === 'Escape' && open && toggle.current?.offsetWidth) {
+      beforeNavigate()
       setOpen(false)
       toggle.current.focus()
     }
   }}>
     <button type="button" ref={toggle} aria-expanded={open} aria-controls="sections"
-      onClick={() => setOpen(!open)}>
+      onClick={() => {
+        beforeNavigate()
+        setOpen(!open)
+      }}>
       <Icon name={open ? 'close' : 'menu'}/>{label}
     </button>
     <div id="sections">
       {sections.map(([id,key]) =>
         <button type="button" key={id} aria-controls={id}
           aria-current={current === id ? 'location' : undefined}
-          onClick={() => {
-            const target = document.getElementById(id)
-            if (!target) return
+          onClick={() => locateSection(id, beforeNavigate, () => {
             setCurrent(id)
             setOpen(false)
-            target.focus({preventScroll:true})
-            target.scrollIntoView({block:'start'})
-          }}>
+          })}>
           <Icon name={id}/>{translate(locale,key)}
         </button>)}
     </div>

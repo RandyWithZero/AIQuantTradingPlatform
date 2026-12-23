@@ -19,7 +19,8 @@ type ClockVector = {
   now: number
   quotes: Partial<Record<typeof markets[number][0], number>>
 }
-export function Status({state, clock, language}: {
+export function Status({state, clock, language, beforeNavigate}: {
+  beforeNavigate: () => void
   state: Display, clock?: ClockVector, language: ReturnType<typeof pageLanguage>
 }) {
   const {locale, unavailable} = language.preference
@@ -45,7 +46,7 @@ export function Status({state, clock, language}: {
       {unavailable && <small>{t('Language preference cannot be saved')}</small>}
     </div></header>
     <div className="workspace">
-      <Navigation locale={locale}/>
+      <Navigation locale={locale} beforeNavigate={beforeNavigate}/>
       <main>
         <div className="intro"><h1 id="account" tabIndex={-1}>{t('Account snapshot')}</h1><span>{t('LOCAL_SIM · Synthetic sample')}</span></div>
         <p role="status" className={informational ? 'notice' : 'error'}>

@@ -6,7 +6,7 @@ import {accountPage, bindPage} from './page.ts'
 
 const root = createRoot(document.getElementById('app'))
 const language = pageLanguage(() => page.repaint())
-const page = accountPage(state => {
-  flushSync(() => root.render(<Status state={state} language={language}/>))
+const page = accountPage((state, beforeNavigate) => {
+  flushSync(() => root.render(<Status state={state} language={language} beforeNavigate={beforeNavigate}/>))
 })
 bindPage(page, window, document)

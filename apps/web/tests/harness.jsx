@@ -15,8 +15,8 @@ if (fixture) fixture.session.clearBound = 100
 if (fixture && location.hash === '#auditor') fixture.session.role = 'AUDITOR'
 let commits = 0
 const language = pageLanguage(() => page ? page.repaint() : renderFixture())
-const page = fixture && accountPage(state => {
-  flushSync(() => root.render(<Status state={state} language={language}/>))
+const page = fixture && accountPage((state, beforeNavigate) => {
+  flushSync(() => root.render(<Status state={state} language={language} beforeNavigate={beforeNavigate}/>))
   commits++
 }, fixture.authority)
 if (page) bindPage(page, window, document)
@@ -27,7 +27,7 @@ function renderFixture() {
   const locale = language.preference.locale
   const t = key => translate(locale, key)
   flushSync(() => root.render(<>
-    <Status state={reader.current()} clock={clock} language={language}/>
+    <Status state={reader.current()} clock={clock} language={language} beforeNavigate={renderFixture}/>
     {timing && <aside aria-label={t('Synthetic timing')}>
       <p>{t(quoteAge(timing.now, timing.asOf))} / {t(expiry(timing.now, timing.expires))}</p>
       <time>{utcTime(locale, timing.now)}</time>

@@ -109,6 +109,7 @@ async function suite(locale) {
     assert.equal(await book.count(),0)
     assert.doesNotMatch(await page.locator('body').innerText(),/960\.00|12\.34|900\.00|60\.00|1000\.00|100\.00|[0-9]+ shares|Partially filled|部分成交|[0-9]+ 股|RECONCILE_REQUIRED|UNTRUSTED/)
   }
+  const checkLayout = (name,verify) => layout(page,locale,shot,name,verify,() => requests)
   const shot = (name, tab = page) => tab.screenshot({path:out+'/'+locale+'-'+name+'.png',fullPage:true})
   const hiddenShots = async name => {
     for (const width of [1280,360,320]) {
@@ -134,7 +135,7 @@ async function suite(locale) {
   assert.match(await page.locator('.intro').innerText(), /LOCAL_SIM/)
   assert.equal(await page.locator('.book').count(), 0)
   console.log('S07 sample mounted without account values. First physical frame not observed.')
-  await layout(page,locale,shot,'sample',async () => {
+  await checkLayout('sample',async () => {
     await checkHidden()
     await checkMarkets(page, 'sample-'+page.viewportSize().width)
     await switchBack()
@@ -217,7 +218,7 @@ async function suite(locale) {
   await send(change({hold:'RECONCILE_REQUIRED'}))
   await book.getByText(/RECONCILE_REQUIRED/).waitFor()
   await shot('hold')
-  await layout(page,locale,shot,'hold',async () => assert.ok(await book.isVisible()))
+  await checkLayout('hold',async () => assert.ok(await book.isVisible()))
   await send(null,'start')
   await send(null,'offline')
   await status.filter({hasText:stale}).waitFor()
@@ -267,7 +268,8 @@ async function suite(locale) {
   ]) {
     await send(partial,'read',{now,asOf:age===undefined ? undefined:now-age,expires:delta===undefined ? undefined:now+delta})
     await page.getByText(label.split(' / ').map(t).join(' / '),{exact:true}).waitFor()
-    assert.match(await page.locator('time').innerText(),/14:30:00\.000 UTC$/)
+    assert.equal(await page.locator('time').innerText(),locale === 'en'
+      ? 'January 5, 2026 at 14:30:00.000 UTC' : '2026年1月5日 14:30:00.000 UTC')
     if (age === 4999) await shot('timing')
     console.log('PASS S15/S16',label)
   }
@@ -285,7 +287,7 @@ async function suite(locale) {
     await checkMarkets(page, 'S15 rotation '+round, ages)
   }
   await checkAccountCases({page, send, checkMarkets, shot, locale, t, switchBack,
-    layout:(name,verify) => layout(page,locale,shot,name,verify),
+    layout:checkLayout, requests:() => requests,
     open: async mode => {
       await page.goto(file(sample),{waitUntil:'load'})
       await page.goto(file(harness)+'#'+mode,{waitUntil:'load'})

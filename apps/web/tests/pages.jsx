@@ -1,3 +1,4 @@
+import {checkNavigation} from './navigation.jsx'
 import {snapshot, cleared} from './screen.mjs'
 import {messages} from './messages.mjs'
 import {languagePreference} from '../src/locale.ts'
@@ -10,8 +11,8 @@ import {accountPage, bindPage} from '../src/page.ts'
 import {recoveryFixture} from './recovery-fixture.mjs'
 import {partial, successes, failures, observation} from './account-cases.mjs'
 
-const markup = (state, locale) => renderToStaticMarkup(
-  <Status state={state} language={{preference:{locale},select:() => {}}}/>)
+const markup = (state, locale, beforeNavigate) => renderToStaticMarkup(
+  <Status state={state} beforeNavigate={beforeNavigate} language={{preference:{locale},select:() => {}}}/>)
 const hidden = /Account values|960\.00|12\.34|900\.00|60\.00|4 shares|Partially filled/
 let checks = 0
 
@@ -425,3 +426,5 @@ for (const initial of ['zh-CN','en']) {
     }
   }
 }
+
+checkNavigation(markup,project)

@@ -90,14 +90,16 @@ async function navigate(page, width, shot, name) {
   await page.evaluate(() => window.scrollTo(0,0))
 }
 
-export async function layout(page, locale, shot, name, verify) {
+export async function layout(page, locale, shot, name, verify, requests) {
   const previous = page.viewportSize()
   for (const width of [1280,360,320]) {
     await page.setViewportSize({width,height:1000})
     await verify()
     await checkLanguage(page,locale)
+    const before = requests()
     await navigate(page,width,shot,name)
     await verify()
+    assert.equal(requests(),before,name+' navigation generated a request')
     const problems = await page.evaluate(() => {
       const bad = []
       for (const el of document.querySelectorAll('strong,nav,button,h1,h2,h3,article,dt,dd,p,small,footer,aside,span,time')) {
