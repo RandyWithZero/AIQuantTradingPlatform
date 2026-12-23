@@ -325,16 +325,26 @@ for (const id of ['A','B']) test('N03 '+id+' peer receipt survives borrowing',()
 const noticeCases = ['I','II-verified','II-unknown',
   'II-offer-peer','II-offer-missing','II-offer-throws',
   'II-owner-peer','II-owner-missing','II-owner-throws','II-invalid-grant','II-cutoff']
+for (const abortOrder of ['AB','BA'])
 for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
   for (const recover of ['A','B']) for (const order of noticeCases) {
-    test(['R02',reason,first,recover,order].join(' '),()=>{
+    const name=['R02',reason,first,recover,order]
+    test([...name,'abort='+abortOrder].join(' '),()=>{
       const clock = {now:10}
-      const scenario=['R02',reason,first,recover,order].join('/')
+      const scenario=[...name,'abort='+abortOrder].join('/')
       const pages = {A:open('A',clock,scenario),B:open('B',clock,scenario)}
       const early=pages[first], late=pages[first==='A'?'B':'A']
       const saved = Object.values(pages).map(p=>[p,p.read(40)])
       clock.now=11
-      for (const [p] of saved) p.f.session.allowed=false
+      const observed=[]
+      for (const [p,old] of saved)
+        old.proof.signal.addEventListener('abort',()=>observed.push(p.id),{once:true})
+      for (const [i,id] of [...abortOrder].entries()) {
+        pages[id].f.session.allowed=false
+        assert.equal(observed.join(''),abortOrder.slice(0,i+1))
+        pages[id].expect(41,null)
+        pages[abortOrder[1-i]].expect(41,i===0?41:null)
+      }
       early.page.clear(reason)
       clock.now=12
       if (order==='I') late.page.clear(reason)
@@ -356,10 +366,47 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
       }
       const one=pages[recover], two=pages[recover==='A'?'B':'A']
       clock.now=13
-      one.read(41)
+      const firstAlarm=one.read(41).alarm
       two.expect(41,null)
       clock.now=14
-      two.read(41)
+      const secondAlarm=two.read(41).alarm
+      console.log('R02 order',{scenario,abort:observed,noticeOrder:[early.id,late.id],restore:[one.id,two.id]})
+      function expireBoth() {
+        const queue=[{p:one,alarm:firstAlarm},{p:two,alarm:secondAlarm}]
+          .sort((x,y)=>x.alarm.due-y.alarm.due)
+        assert.deepEqual(queue.map(x=>[x.p.id,x.alarm.due]),[[one.id,1012],[two.id,1013]])
+        for (const [i,{p,alarm}] of queue.entries()) {
+          const {p:peer,alarm:other}=queue[1-i]
+          p.expect(42,42)
+          peer.expect(42,i===0?42:null)
+          assert.equal(p.scheduled.at(-1),alarm)
+          assert.equal(alarm.cancelled,false)
+          const prior=peer.commits.at(-1)
+          const {binding}=prior
+          const state=structuredClone(prior.state)
+          const counts=q=>[q.f.calls.starts,q.f.calls.checks,q.f.calls.deletes.length,
+            q.commits.length,q.scheduled.length]
+          const targetBefore=counts(p), peerBefore=counts(peer)
+          clock.now=alarm.due
+          alarm.fire()
+          const delta=(q,base)=>counts(q).map((n,j)=>n-base[j])
+          const targetDelta=delta(p,targetBefore), peerDelta=delta(peer,peerBefore)
+          console.log('R02 expiry',{scenario,due:clock.now,target:p.id,targetDelta,peer:peer.id,peerDelta})
+          assert.deepEqual(targetDelta,[0,0,0,1,0])
+          assert.deepEqual(peerDelta,[0,0,0,0,0])
+          p.expect(42,null)
+          assert.equal(p.commits.at(-1).binding,null)
+          assert.equal(p.commits.at(-1).state.snapshot?.hold,undefined)
+          assert.equal(alarm.cancelled,true)
+          assert.equal(peer.commits.at(-1),prior)
+          assert.deepEqual(prior.state,state)
+          assert.equal(prior.binding,binding)
+          peer.expect(42,i===0?42:null)
+          assert.equal(peer.scheduled.at(-1),other)
+          assert.equal(other.due,i===0?1013:1012)
+          assert.equal(other.cancelled,i===1)
+        }
+      }
       for (const time of [15,16]) {
         clock.now=time
         for (const [p,old] of saved) {
@@ -376,7 +423,7 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
           p.expect(42,42)
         }
       }
-      if (order==='I') return
+      if (order==='I') return expireBoth()
       clock.now=17
       const previous=saved.find(([p])=>p===late)[1].proof
       assert.equal(previous.epoch,1)
@@ -417,13 +464,7 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
         else assert.equal(p.commits.at(-1),last)
         p.expect(42,cleared?null:42)
       }
-      if (keep) {
-        const alarm=late.scheduled.at(-1)
-        clock.now=alarm.due
-        alarm.fire()
-        late.expect(42,null)
-        return
-      }
+      if (keep) return expireBoth()
       Object.assign(a,original)
       if (order==='II-cutoff') late.f.session.expires=60010
       clock.now=18
