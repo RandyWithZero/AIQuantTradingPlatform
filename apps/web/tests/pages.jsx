@@ -12,8 +12,8 @@ import {accountPage, bindPage} from '../src/page.ts'
 import {recoveryFixture} from './recovery-fixture.mjs'
 import {partial, successes, failures, observation} from './account-cases.mjs'
 
-const markup = (state, locale, beforeNavigate) => renderToStaticMarkup(
-  <Status state={state} beforeNavigate={beforeNavigate} language={{preference:{locale},select:() => {}}}/>)
+const markup = (state, locale, beforeNavigate, unavailable=false) => renderToStaticMarkup(
+  <Status state={state} beforeNavigate={beforeNavigate} language={{preference:{locale,unavailable},select:() => {}}}/>)
 let checks = 0
 
 // Each source view is a supplied synthetic premise. This does not implement
@@ -34,25 +34,21 @@ function scenario(warned = false) {
     let ticket, html, chinese, count = 0
     const issued = new WeakMap()
     const signal = AbortSignal.any([stream.signal])
-    let accepted, shown, starts = 0, checksMade = 0
+    const bindings = new WeakMap(), verified = [], starts = []
+    let shown
     function verify(coverage) {
-      starts++
-      assert.equal(coverage.signal, signal)
-      assert.equal(coverage.epoch, source.epoch)
-      const read = ticket = {...source}
+      starts.push(coverage.signal===signal && coverage.epoch===source.epoch)
+      const read = ticket = {...source,request:starts.length}
       return response => {
         const proof = issued.get(response)
-        checksMade++
         const deleted = issued.delete(response)
-        console.log('R03', {id,starts,checksMade,present:!!proof,deleted,remaining:issued.has(response),sourceK:source.k})
-        assert.equal(deleted,!!proof)
+        verified.push([!!proof,deleted,issued.has(response)])
         if (!proof || proof.read !== read || proof.bytes !== JSON.stringify(response)) return
         const valid = () => source.ready && source.allowed && source.epoch === read.epoch
           && source.generation === read.generation && source.now >= proof.at
           && Number.isSafeInteger(source.clearBound) && source.clearBound >= 0
           && source.now + source.clearBound < Math.min(read.authEnd, source.authEnd,
             proof.expiry, proof.at + read.maxAge)
-        accepted = proof.k
         return {valid, signal, clearBound:source.clearBound,
           deadline:Math.min(read.authEnd, source.authEnd, proof.expiry, proof.at + read.maxAge)}
       }
@@ -61,10 +57,10 @@ function scenario(warned = false) {
       startCheck:verify, now:() => source.now,
       coverage:() => ({epoch:source.epoch,signal}),
     }
-    const page = accountPage((state, guard) => {
+    const page = accountPage((state, guard, origin) => {
       html = markup(state, 'en', guard)
       chinese = markup(state, 'zh-CN', guard)
-      shown = state.snapshot ? accepted : undefined
+      shown = state.snapshot ? bindings.get(origin)?.k ?? 'UNKNOWN' : undefined
       count++
     }, enabled ? authority : undefined)
     bindPage(page, win, doc)
@@ -96,11 +92,27 @@ function scenario(warned = false) {
       source.k++
       source.asOf = source.now
       const response = warned ? observation('H2') : structuredClone(partial)
+      bindings.set(response,{page:id,k:source.k,request:read.request,epoch:read.epoch})
       issued.set(response, {read, bytes:JSON.stringify(response),
         k:source.k, at:source.now, expiry:source.snapshotEnd})
       return response
     }
-    return {page, win, doc, confirm, expect, has:body=>issued.has(body),
+    function deliver(step,complete,body,expected,expectedK) {
+      const before=[starts.length,verified.length,count]
+      const present=issued.has(body)
+      complete(body)
+      const delta=[starts.length-before[0],verified.length-before[1],count-before[2]]
+      const actions=verified.slice(before[1])
+      console.log('R03',{step,id,request:starts.length,binding:bindings.get(body)??null,delta,
+        present,actions,remaining:issued.has(body),shown:shown??null,sourceK:source.k})
+      assert.ok(starts.every(Boolean))
+      assert.deepEqual(delta,[0,Number(expected!=='late'),Number(expected!=='late')])
+      assert.deepEqual(actions,expected==='late'?[]:[[expected==='own',expected==='own',false]])
+      assert.equal(present,expected==='own')
+      assert.equal(issued.has(body),false)
+      assert.equal(shown,expectedK)
+    }
+    return {page, win, doc, confirm, expect, deliver, has:body=>issued.has(body),
       get shown(){return shown}, get commits(){return count}}
   }
   return {source, open}
@@ -129,20 +141,20 @@ for (const warned of [false,true]) {
   assert.equal(b.confirm(),undefined)
   const beforeBorrow = () => [source.k,a.shown,b.shown,a.has(response),b.has(response)]
   assert.deepEqual(beforeBorrow(),[42,undefined,undefined,true,false])
-  lostB(response)
+  b.deliver('borrow',lostB,response,'foreign',undefined)
   assert.deepEqual(beforeBorrow(),[42,undefined,undefined,true,false])
   b.expect('cannot borrow A42')
-  deliverA(response)
+  a.deliver('own 42',deliverA,response,'own',42)
   a.expect('own 42',true)
   source.now++
   const deliverB = b.page.begin()
   b.expect('independent new request')
   const fresh = b.confirm()
   assert.equal(source.k,43)
-  deliverB(fresh)
+  b.deliver('own 43',deliverB,fresh,'own',43)
   b.expect('own 43 without displaying 42',true)
   const commits = b.commits
-  lostB(response)
+  b.deliver('old callback',lostB,response,'late',43)
   assert.deepEqual([a.shown,b.shown,source.k,b.commits],[42,43,43,commits])
   a.expect('still own 42',true)
   b.expect('late callback after 43',true)
@@ -308,11 +320,12 @@ for (const pageId of ['A','B']) for (const initial of ['zh-CN','en']) {
     ['foreground','active'], ['background','suspended'], ['history','suspended'],
     ['background','restored'], ['history','restored'],
   ]) {
-    let locale = initial, html, commits = 0
+    let locale = initial, html, commits = 0, binding, suspended = false
     const f = recoveryFixture()
     const win = new EventTarget()
     const doc = Object.assign(new EventTarget(), {visibilityState:'visible'})
-    const page = accountPage(state => {
+    const page = accountPage((state,guard,origin) => {
+      binding=f.binding(state,origin)
       commits++
       html = checkCopy(state,locale)
     }, f.authority)
@@ -326,10 +339,12 @@ for (const pageId of ['A','B']) for (const initial of ['zh-CN','en']) {
     function toggle() {
       locale = locale === 'en' ? 'zh-CN' : 'en'
       page.repaint()
-      assert.doesNotMatch(html,/class="book"|role="alert"|960\.00/)
+      cleared('P03',locale,suspended?'Stale · Read interrupted':'Awaiting snapshot',project(html))
+      assert.equal(binding,null)
     }
     function deliver() {
       const before = commits, prior = f.calls.deliveries
+      const checksBefore=f.calls.checks, deletions=f.calls.deletes.length
       assert.ok(f.has(receipt))
       finish(receipt)
       attempts++
@@ -338,15 +353,20 @@ for (const pageId of ['A','B']) for (const initial of ['zh-CN','en']) {
         [1,1,Number(accepted),!accepted,accepted?41:40])
       assert.deepEqual(f.calls.deletes,accepted?[true]:[])
       assert.equal(commits-before,kind === 'foreground' ? 1 : 0)
-      if (kind === 'foreground') snapshot('P1',locale,project(html))
-      else assert.doesNotMatch(html,/class="book"|role="alert"|960\.00/)
-      console.log('markup P1',pageId,initial,kind,phase,attempts,'commits',commits-before)
+      assert.equal(binding,accepted?f.ticket(receipt):null)
+      if (accepted) snapshot('P1',locale,project(html))
+      else cleared('P03',locale,'Stale · Read interrupted',project(html))
+      console.log('P03',{pageId,initial,locale,kind,phase,attempts,ticket:f.ticket(receipt),
+        starts:prior===0?f.calls.starts:0,deliveries:f.calls.deliveries-prior,
+        checks:f.calls.checks-checksBefore,deletes:f.calls.deletes.slice(deletions),
+        before:true,remaining:f.has(receipt),verified:f.watermark(),binding,commits:commits-before})
     }
     toggle()
     if (kind === 'foreground') {
       deliver()
       continue
     }
+    suspended=true
     if (kind === 'history') win.dispatchEvent(new Event('pagehide'))
     else {
       doc.visibilityState = 'hidden'

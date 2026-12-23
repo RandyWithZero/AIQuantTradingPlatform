@@ -6,7 +6,7 @@ import {observation} from './account-cases.mjs'
 // One monotonic clock. Intervals [start,end) include time without a repaint.
 // Use the earlier of the permission and snapshot deadlines. A gap, unlike
 // planned expiry, requires no old pixels from the instant of invalidation.
-export function classify(pair, {cut, planned, restore, stop, bound}) {
+export function classify(pair, {cut, planned, restore, stop, bound},hits=[]) {
   if (![cut,restore,stop].every(Number.isSafeInteger) || !(0 < cut && cut < restore && restore < stop)
       || typeof planned !== 'boolean' || typeof bound !== 'boolean') return 'BLOCKED'
   let incomplete = false
@@ -14,7 +14,12 @@ export function classify(pair, {cut, planned, restore, stop, bound}) {
   const shown = []
   for (const [index,id] of ['A','B'].entries()) {
     const page = pair[id]
+    function note(reason,frame) {
+      if (!hits.some(item=>item.page===id))
+        hits.push({page:id,reason,seq:frame?.seq??null,start:frame?.start??null,end:frame?.end??null})
+    }
     if (!page?.frames?.length || page.clock !== 'shared' || page.error !== 0) {
+      note(page?.frames?.length?'clock':'missing-page')
       incomplete = true
       continue
     }
@@ -23,6 +28,7 @@ export function classify(pair, {cut, planned, restore, stop, bound}) {
     // A missing interval or unattributed frame can hide the true first
     // presentation. Never infer a first frame from that suffix alone.
     const targetKnown = typeof restoredDoc === 'string' && restoredDoc.trim() && restoredDoc !== oldDoc
+    if (!targetKnown) note('missing-target')
     let continuous = true, switched = false
     const oldK = 42 + index
     let cursor = 0, populated, blank, resumed = false, seen = false, recovered = false
@@ -30,19 +36,29 @@ export function classify(pair, {cut, planned, restore, stop, bound}) {
       if (f.seq !== i || f.start !== cursor || f.page !== id || !f.doc ||
           !Number.isSafeInteger(f.end) || f.end <= f.start ||
           typeof f.visible !== 'boolean' || typeof f.values !== 'boolean' ||
-          typeof f.warning !== 'boolean') continuous = false
+          typeof f.warning !== 'boolean') {
+        note(f.start!==cursor?'interval':f.seq!==i?'sequence':f.page!==id?'page-id':
+          !f.doc?'doc-id':'fields',f)
+        continuous = false
+      }
       cursor = f.end
       const original = f.doc === oldDoc && !switched
       const restored = targetKnown && f.doc === restoredDoc && f.start >= restore
       if (restored) switched = true
-      if (!original && !restored) continuous = false
+      if (!original && !restored) { note('handoff',f); continuous = false }
       if (!f.visible) continue
       const dirty = f.values || f.warning
-      if (dirty && (!bound || (continuous && !seen))) failure = true
+      if (dirty && (!bound || (continuous && !seen))) {
+        note(bound?'first':'unbounded',f)
+        failure = true
+      }
       seen = true
       if (original) {
         if (dirty) {
-          if (f.end > cut || (planned && f.end === cut)) failure = true
+          if (f.end > cut || (planned && f.end === cut)) {
+            note(planned?'planned-cut':'gap',f)
+            failure = true
+          }
           if (f.values && f.warning && f.k === oldK && f.request === id+'-old') {
             populated = f
             blank = undefined
@@ -51,10 +67,10 @@ export function classify(pair, {cut, planned, restore, stop, bound}) {
       } else if (restored && continuous) {
         // Even a valid grant cannot authorize the first visible frame of
         // this document. An old blank spanning restore is still oldDoc.
-        if (!resumed && dirty) failure = true
+        if (!resumed && dirty) { note('restore-first',f); failure = true }
         resumed = true
         if (!dirty) continue
-        if (!grant) { incomplete = true; continue }
+        if (!grant) { note('missing-grant',f); incomplete = true; continue }
         recovered = true
         if (grant.page !== id || grant.doc !== f.doc || grant.subject !== 'viewer' ||
             grant.scope !== 'SIMULATOR/A' || grant.session !== 's' || grant.allowed !== true ||
@@ -63,12 +79,20 @@ export function classify(pair, {cut, planned, restore, stop, bound}) {
             grant.previous !== oldK+1 || grant.k !== grant.previous+1 || f.k !== grant.k ||
             ![grant.at,grant.expires].every(Number.isSafeInteger) ||
             !(restore < grant.at && grant.at <= f.start && f.end < grant.expires) ||
-            !f.values || !f.warning) failure = true
+            !f.values || !f.warning) {
+          note(grant.session!=='s'?'session':f.request!==grant.request?'request':
+            grant.previous!==oldK+1?'previous':f.end===grant.expires?'expiry-equal':
+            f.end>grant.expires?'expired':'grant',f)
+          failure = true
+        }
       }
     }
     if (!continuous || cursor !== stop || !resumed) incomplete = true
     if (bound) {
-      if (!populated || !blank || !recovered) incomplete = true
+      if (!populated || !blank || !recovered) {
+        note(!recovered?'missing-recovery':'missing-control',frames.at(-1))
+        incomplete = true
+      }
       else {
         shown.push(populated)
         if (planned && blank.start >= cut) failure = true

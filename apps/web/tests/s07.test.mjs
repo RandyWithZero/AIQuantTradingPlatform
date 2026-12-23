@@ -183,6 +183,22 @@ function timeline(page) {
   ]}
 }
 const config = {cut:10,planned:true,restore:15,stop:21,bound:true}
+// Independently specify the target page's first diagnostic and original frame sequence.
+const firstHit = {
+  'first frame':['first',0], 'first warning':['first',0], 'hidden then first visible':['first',1],
+  'gap value alone':['gap',2], 'gap warning alone':['gap',2],
+  'gap old pixels without repaint':['gap',1], 'deadline equality':['planned-cut',1],
+  'restore flash':['restore-first',4], 'restore old alert':['restore-first',4],
+  'other session':['session',5], 'wrong request':['request',5], 'wrong predecessor':['previous',5],
+  'expired proof':['expired',5], 'expiry at end':['expiry-equal',5],
+  'missing recovery':['missing-recovery',5], 'missing proof':['missing-grant',5],
+  'missing page':['missing-page',null], 'clock uncertainty':['clock',null],
+  'empty screenshot only':['interval',4], 'lost interval':['interval',3],
+  'handoff hidden blank':['restore-first',6], 'handoff missing interval':['interval',5],
+  'handoff missing sequence':['sequence',null], 'handoff no target identity':['missing-target',null],
+  'handoff unidentified blank':['doc-id',5], 'handoff wrong page blank':['page-id',5],
+  'handoff incomplete blank':['fields',5],
+}
 function example(name,expected,mutate,settings={}) {
   test('S07 synthetic '+expected+' · '+name,()=>{
     const pair = {A:timeline('A'),B:timeline('B')}
@@ -208,7 +224,15 @@ function example(name,expected,mutate,settings={}) {
       assert.deepEqual(pair[peer],before[peer])
       console.log(JSON.stringify({id,reason:name,expected,before:before[id],after:pair[id] ?? null}))
     }
-    const actual = classify(pair,{...config,...settings})
+    const hits=[]
+    const actual = classify(pair,{...config,...settings},hits)
+    console.log(JSON.stringify({name,actual,hits}))
+    if (expected==='MATCH') assert.deepEqual(hits,[])
+    else {
+      const key=name.slice(2)
+      const hit=firstHit[key] ?? (key.startsWith('no bound ')?['unbounded',1]:['restore-first',5])
+      assert.deepEqual(hits.map(h=>[h.page,h.reason,h.seq]),[[id,...hit]])
+    }
     if (name.includes('handoff')) console.log('handoff-result',name,expected,actual)
     assert.equal(actual,expected)
   })

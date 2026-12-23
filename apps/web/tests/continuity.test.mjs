@@ -7,7 +7,9 @@ import {recoveryFixture} from './recovery-fixture.mjs'
 
 // Evidence is sampled without re-entering the display reader. A receipt can
 // be deleted by a rejected check. A successful check can precede a failed arm.
-function open(id,clock={now:10}) {
+let sequence=0
+function open(id,clock={now:10},scenario='') {
+  const instance=++sequence
   const f = recoveryFixture(clock)
   const commits = [], scheduled = []
   const authority = {...f.authority,schedule(delay,fire) {
@@ -15,11 +17,15 @@ function open(id,clock={now:10}) {
     scheduled.push(task)
     return ()=>{ task.cancelled = true }
   }}
-  const page = accountPage(state=>{
-    commits.push({state,shown:state.snapshot ? f.watermark() : null})
+  function capture(state,origin) {
+    const binding=f.binding(state,origin)
+    const shown=binding===null ? null : binding.k ?? 'UNKNOWN'
+    return {state,origin,binding,shown}
+  }
+  const page = accountPage((state,guard,origin)=>{
+    commits.push(capture(state,origin))
   },authority)
-  function expect(k,shown) {
-    const last = commits.at(-1)
+  function expect(k,shown,last=commits.at(-1)) {
     assert.equal(f.watermark(),k,id)
     assert.equal(last.shown,shown,id)
     assert.deepEqual(last.state.snapshot,shown===null ? undefined : observation('H2').body,id)
@@ -32,10 +38,16 @@ function open(id,clock={now:10}) {
     return (body,step,expected)=>{
       const before = f.has(body)
       const index = f.calls.deletes.length
+      const count=commits.length
       complete(body)
+      const last=commits.at(-1)
       const result = [started,f.calls.checks-checks,before,
         f.calls.deletes[index] ?? 'not-called',f.has(body),f.watermark(),commits.at(-1).shown]
-      console.log(JSON.stringify({id,step,now:clock.now,beforeK,result,commits:commits.length}))
+      console.log(JSON.stringify({scenario,id,instance,step,now:clock.now,epoch:f.session.epoch,
+        beforeK,result,commitDelta:commits.length-count,issued:f.ticket(body)??null,
+        request:f.calls.starts,shownTicket:last.binding,commits:commits.length}))
+      assert.equal(f.calls.deletes.length-index,expected[1])
+      if (expected[6]!==null) assert.equal(last.binding,f.ticket(body))
       assert.deepEqual(result,expected,step)
       expect(expected[5],expected[6])
       return complete
@@ -49,13 +61,46 @@ function open(id,clock={now:10}) {
     return {complete,body,alarm:scheduled.at(-1),proof:f.authority.coverage()}
   }
   expect(40,null)
-  return {id,f,page,authority,commits,scheduled,begin,read,expect}
+  return {id,f,page,authority,commits,scheduled,begin,read,expect,capture}
 }
 const held = k=>[0,0,true,'not-called',true,k,null]
 const rejected = k=>[1,1,true,true,false,k,null]
 const absent = k=>[1,1,false,false,false,k,null]
 
 for (const id of ['A','B']) {
+  for (const corrected of [1,2]) test('P02 '+id+' reject foreign 9, resume local '+corrected,()=>{
+    const p=open(id), peer=recoveryFixture(p.f.clock)
+    peer.session.epoch=9
+    p.authority.coverage=peer.authority.coverage
+    p.begin()(p.f.attest(observation('H2')),'foreign 9',rejected(40))
+    p.authority.coverage=p.f.authority.coverage
+    p.f.session.epoch=corrected
+    p.f.clock.now++
+    p.read(40,'corrected local')
+    peer.abortOnly()
+    p.expect(41,41)
+  })
+
+  test('R01 '+id+' same bytes cannot substitute a prior display ticket',()=>{
+    const p=open(id)
+    p.read(40)
+    const stale=p.commits.at(-1)
+    p.f.clock.now++
+    p.read(41)
+    const fresh=p.commits.at(-1)
+    assert.deepEqual(stale.state.snapshot,fresh.state.snapshot)
+    assert.notEqual(stale.binding,fresh.binding)
+    assert.equal(p.f.watermark(),42)
+    // Inject the old presentation into the very same capture path AFTER
+    // verification has reached 42. A watermark-based capture would report 42.
+    const wrong=p.capture(stale.state,stale.origin)
+    assert.equal(wrong.shown,41)
+    assert.throws(()=>p.expect(42,42,wrong),assert.AssertionError)
+    assert.equal(p.capture(stale.state,undefined).shown,'UNKNOWN')
+    p.expect(42,42,fresh)
+    assert.equal(p.f.binding(fresh.state,undefined),'UNKNOWN')
+  })
+
   for (const refuse of [false,true]) test('P02 pure abort '+id+' source refusal='+refuse,()=>{
     const p = open(id), {f} = p
     const deliver = p.begin()
@@ -209,7 +254,14 @@ for (const id of ['A','B']) for (const [fault,patch] of Object.entries(faults)) 
     peer.session.epoch=2
     p.authority.coverage=peer.authority.coverage
   }
-  if (fault==='request') p.page.begin()
+  if (fault==='request') {
+    const {starts,checks}=f.calls
+    p.page.begin()
+    const delta=[f.calls.starts-starts,f.calls.checks-checks]
+    console.log('R01 request preparation',{id,delta,request:f.calls.starts})
+    assert.deepEqual(delta,[1,0])
+    p.expect(41,null)
+  }
   const key = observation('H2')
   if (fault==='role') key.read.role='AUDITOR'
   if (fault==='display permission') key.read.permission='audit:read'
@@ -274,7 +326,8 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
   for (const recover of ['A','B']) for (const order of ['I','II-verified','II-unknown']) {
     test(['R02',reason,first,recover,order].join(' '),()=>{
       const clock = {now:10}
-      const pages = {A:open('A',clock),B:open('B',clock)}
+      const scenario=['R02',reason,first,recover,order].join('/')
+      const pages = {A:open('A',clock,scenario),B:open('B',clock,scenario)}
       const early=pages[first], late=pages[first==='A'?'B':'A']
       const saved = Object.values(pages).map(p=>[p,p.read(40)])
       clock.now=11
@@ -296,11 +349,16 @@ for (const reason of ['offline','revoke']) for (const first of ['A','B']) {
       for (const time of [15,16]) {
         clock.now=time
         for (const [p,old] of saved) {
-          const count=p.commits.length
+          const counts=()=>[p.f.calls.starts,p.f.calls.checks,p.f.calls.deletes.length,p.commits.length]
+          const before=counts()
+          const binding=p.commits.at(-1).binding
           assert.equal(old.alarm.cancelled,true)
           if(time===15) old.complete(old.body)
           else old.alarm.fire()
-          assert.equal(p.commits.length,count)
+          const delta=counts().map((n,i)=>n-before[i])
+          console.log('R02 stale',{scenario,id:p.id,time,delta,ticket:p.f.ticket(old.body),binding})
+          assert.deepEqual(delta,[0,0,0,0])
+          assert.equal(p.commits.at(-1).binding,binding)
           p.expect(42,42)
         }
       }

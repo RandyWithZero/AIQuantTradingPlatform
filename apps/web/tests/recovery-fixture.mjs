@@ -44,6 +44,8 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
   // A known point on a single full-snapshot stream, never derived from batches.
   let last = {watermark:40, asOf:clock.now-1}
   const receipts = new WeakMap()
+  const tickets = new WeakMap()
+  let serial = 0
   let request
 
   const startCheck = proof => {
@@ -91,7 +93,13 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
       asOf:clock.now, expires:clock.now+1000,
       previous:last.watermark, watermark:last.watermark+1, ...patch,
     }))
+    const receipt=receipts.get(response)
+    tickets.set(response,Object.freeze({ticket:++serial,request:calls.starts,epoch:receipt.epoch,k:receipt.watermark}))
     return response
+  }
+  function binding(state,origin) {
+    if (!state.snapshot) return null
+    return tickets.get(origin) ?? 'UNKNOWN'
   }
   const reader = readCycle(() => {
     const check = startCheck()
@@ -109,5 +117,5 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
       epoch:r.epoch,scope:r.scope,subject:r.subject,previous:r.previous,watermark:r.watermark,
       source:r.source,stream:r.stream,full:r.full,asOf:r.asOf,expires:r.expires}
   }
-  return {reader, calls, inspect, abortOnly, watermark:()=>last.watermark, has:r=>receipts.has(r), authority:{startCheck, coverage, now:() => clock.now}, session, clock, attest}
+  return {reader, calls, inspect, binding, ticket:r=>tickets.get(r), abortOnly, watermark:()=>last.watermark, has:r=>receipts.has(r), authority:{startCheck, coverage, now:() => clock.now}, session, clock, attest}
 }

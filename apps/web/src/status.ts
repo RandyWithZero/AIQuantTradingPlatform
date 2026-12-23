@@ -79,7 +79,7 @@ export type Observation = {
 }
 export type Display = {label: Message, snapshot?: undefined} | {label: Message, snapshot: Snapshot}
 
-function display(obs: Observation): Display {
+function display(obs: Observation, origins?: WeakMap<object, Observation>): Display {
   if (!record(obs)) return {label: 'Invalid snapshot'}
   const {code, read, path, source, body} = obs
   if (code === 403 || !read || !['VIEWER', 'AUDITOR'].includes(read.role)
@@ -91,7 +91,11 @@ function display(obs: Observation): Display {
     return {label: 'HOLD · Read failed'}
   if (code !== 200) return {label: 'Read failed'}
   if (obs.cache !== 'no-store' || !valid(body)) return {label: 'Invalid snapshot'}
-  return {label: 'Snapshot age unknown', snapshot: structuredClone(body)}
+  const snapshot = structuredClone(body)
+  // Associate the clone itself with its input. Never derive identity from
+  // equal payload bytes, the latest verified position, or a response field.
+  origins?.set(snapshot, obs)
+  return {label: 'Snapshot age unknown', snapshot}
 }
 
 // The static v1 sample has no authority that could attest to a new snapshot.
@@ -103,7 +107,7 @@ export function createReader() {
 
 type CheckRead = (response: Observation) => (() => boolean) | undefined
 
-export function readCycle(startCheck?: () => CheckRead) {
+export function readCycle(startCheck?: () => CheckRead, origins?: WeakMap<object, Observation>) {
   let pending: symbol | undefined
   let invalidated = false
   let stillValid: (() => boolean) | undefined
@@ -136,7 +140,7 @@ export function readCycle(startCheck?: () => CheckRead) {
       return (obs: Observation) => {
         if (pending !== id) return
         pending = undefined
-        const next = display(obs)
+        const next = display(obs, origins)
         if (!next.snapshot) {
           invalidate(next.label)
           return

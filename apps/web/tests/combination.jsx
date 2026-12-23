@@ -57,17 +57,23 @@ function sample(markup,project) {
       const doc=globalThis.document={documentElement:{}}
       const initial=mode==='saved'?'en':'zh-CN'
       const selected=pageLanguage(()=>page.repaint())
-      let view,guard
+      let view,guard,output
       const page=accountPage((state,before)=>{
-        view=project(markup(state,selected.preference.locale,before))
+        output=markup(state,selected.preference.locale,before,selected.preference.unavailable)
+        view=project(output)
         guard=before
       })
       assert.equal(page.begin(),undefined)
       assert.equal(selected.preference.unavailable,mode==='read error')
-      for(const lang of [initial,initial==='en'?'zh-CN':'en',initial]){
+      for(const [stage,lang] of [initial,initial==='en'?'zh-CN':'en',initial].entries()){
         if(lang!==selected.preference.locale) selected.select(lang)
         assert.equal(doc.documentElement.lang,lang)
         assert.equal(doc.title,messages(lang)('QuantLab · Offline account sample'))
+        const unavailable=mode==='read error'||(stage>0&&['write error','discard'].includes(mode))
+        const pressed=[...output.matchAll(/<button [^>]*lang="([^"]+)"[^>]*aria-pressed="([^"]+)"/g)]
+        assert.deepEqual(pressed.map(m=>m.slice(1)),['zh-CN','en'].map(l=>[l,String(lang===l)]))
+        assert.equal(view.text.includes(messages(lang)('Language preference cannot be saved')),unavailable)
+        console.log('L01',{mode,lang,stage,unavailable})
         if(lang!==initial) {
           const failed=['read error','write error','discard'].includes(mode)
           assert.equal(selected.preference.unavailable,failed)
@@ -90,14 +96,27 @@ function sample(markup,project) {
 }
 
 export function checkCombination(markup,project) {
+  const original=globalThis.fetch
+  let requests=0
+  globalThis.fetch=()=>{requests++; throw Error('unexpected fetch')}
+  try {
+    run(markup,project,()=>requests)
+    assert.equal(requests,0)
+  } finally {
+    globalThis.fetch=original
+  }
+}
+
+function run(markup,project,requests) {
   sample(markup,project)
+  const interrupted='Stale · Read interrupted'
   function open(clock,locale) {
     const f = recoveryFixture(clock)
-    let guardPage, view, commits = 0, deadline, schedules = 0, lastLabel
-    const page = accountPage((state,guard)=>{
+    let guardPage, view, commits = 0, deadline, schedules = 0, binding
+    const page = accountPage((state,guard,origin)=>{
       guardPage=guard
       const output = markup(state,locale,guard)
-      lastLabel = state.label
+      binding=f.binding(state,origin)
       view = {...project(output),locale,rows:marketRows(output)}
       view.values = view.books.length
       commits++
@@ -109,19 +128,28 @@ export function checkCombination(markup,project) {
     return {
       f,page,get view(){return view},
       visit:(target,check)=>visit(target,guardPage,check),
-      stats:()=>[commits,f.calls.starts,f.watermark(),deadline,schedules],
+      stats:()=>[commits,f.calls.starts,f.watermark(),deadline,schedules,requests(),binding],
+      get binding(){return binding},
       toggle(){
         locale = locale==='en'?'zh-CN':'en'
         page.repaint()
       },
       show(id='H2') {
+        const before=[f.calls.starts,f.calls.checks,f.calls.deletes.length]
         const accept = page.begin()
-        accept(f.attest(observation(id)))
+        const receipt=f.attest(observation(id))
+        assert.equal(f.has(receipt),true)
+        accept(receipt)
+        const delta=[f.calls.starts,f.calls.checks,f.calls.deletes.length].map((n,i)=>n-before[i])
+        assert.deepEqual(delta,[1,1,1])
+        assert.equal(f.calls.deletes.at(-1),true)
+        assert.equal(f.has(receipt),false)
+        assert.equal(binding,f.ticket(receipt))
         snapshot(id,locale,view)
       },
-      expect(show) {
+      expect(show,label=interrupted) {
         if (show) snapshot('H2',locale,view)
-        else cleared('empty',locale,lastLabel,view)
+        else cleared('empty',locale,label,view)
       },
     }
   }
@@ -132,8 +160,9 @@ export function checkCombination(markup,project) {
     const view = () => project(markup(reader.current(),locale,()=>{}))
     reader.begin()(observation('P1'))
     const t = messages(locale)
-    assert.equal(view().status,t('Snapshot age unknown'))
-    snapshot('P1',locale,view,'Snapshot age unknown')
+    const initial=view()
+    assert.equal(initial.status,t('Snapshot age unknown'))
+    snapshot('P1',locale,initial,'Snapshot age unknown')
     reader.disconnect()
     cleared('offline',locale,'Stale · Read interrupted',view())
     for (let i=0;i<2;i++) {
@@ -141,6 +170,7 @@ export function checkCombination(markup,project) {
       cleared('replay',locale,'Stale · New snapshot unverified',view())
     }
 
+    console.log('L02',locale,'initial, offline, both replays reached')
     // L03/L06: actual localized markup on both pages and independent row mutations.
     for (const visible of [false,true]) {
       const pair = [open({now:10},locale),open({now:10},other)]
@@ -165,6 +195,7 @@ export function checkCombination(markup,project) {
         }
       }
     }
+    console.log('L06',locale,'four rows and residue checked')
     for (const id of ['H2','P2']) {
       const here = open({now:10},locale), peer = open({now:10},other)
       if (id==='P2') here.f.session.role = 'AUDITOR'
@@ -180,6 +211,8 @@ export function checkCombination(markup,project) {
           assert.equal(peer.view,original)
         }
         inspect()
+        assert.equal(requests(),0)
+        console.log('L03',{locale,next,id,binding:here.binding,requests:requests()})
         for (const target of ['account','market','sources']) here.visit(target,inspect)
       }
     }
@@ -190,19 +223,23 @@ export function checkCombination(markup,project) {
         const pages = {A:open(clock,locale),B:open(clock,other)}
         const key = [mode,locale==='en'?'E':'Z',reason,first].join('-')
         const early = pages[first], late = pages[second]
+        const order=reverse?[second,first]:[first,second]
+        const runId=mode==='D'?key+'/'+order.join('>'):key
+        const explicit=reason==='revoke'?'Read denied':interrupted
         // An external test premise, independent of either reader's local state.
         const loss = {scope:mode==='local'?first:'global',at:11,reason}
         function record(step,showEarly,showLate) {
-          early.expect(showEarly)
-          late.expect(showLate)
+          early.expect(showEarly,step==='before explicit clear'?interrupted:explicit)
+          late.expect(showLate,step==='after late clear'?explicit:interrupted)
           const bothBlank = Object.values(pages).every(p=>!p.view.values && !p.view.alerts.length)
           const verdict = loss.scope!=='global'?'N/A':bothBlank?'MATCH':'FAIL'
           assert.equal(verdict,mode==='local'?'N/A':showLate?'FAIL':'MATCH')
           for (const [name,p] of Object.entries(pages)) {
             assert.equal(p.f.watermark(),41)
             const {values,alerts,locale} = p.view
-            console.log(JSON.stringify({key,step,name,locale,commits:p.stats()[0],values,
-              warning:alerts.length,verified:41,shown:values?41:null,
+            assert.equal(p.binding===null?null:p.binding.k,(p===early?showEarly:showLate)?41:null)
+            console.log(JSON.stringify({key,runId,step,name,locale,commits:p.stats()[0],values,
+              warning:alerts.length,verified:p.f.watermark(),binding:p.binding,
               loss,globalClear:verdict,physical:'BLOCKED'}))
           }
         }
@@ -227,20 +264,24 @@ export function checkCombination(markup,project) {
         late.page.clear(reason)
         record('after late clear',false,false)
         if (mode==='D') {
-          const firstRead = reverse ? late : early
-          const secondRead = firstRead===early ? late : early
-          for (const p of [early,late]) {
-            Object.assign(p.f.session,{epoch:2,allowed:true})
-            p.expect(false)
-          }
-          clock.now++
-          firstRead.show()
-          secondRead.expect(false)
-          clock.now++
-          secondRead.show()
-          for (const p of [early,late]) {
-            p.expect(true)
-            assert.equal(p.f.watermark(),42)
+          for (const p of [early,late]) Object.assign(p.f.session,{epoch:2,allowed:true})
+          for (let stage=0;stage<=2;stage++) {
+            if (stage) {
+              clock.now++
+              pages[order[stage-1]].show()
+            }
+            for(const [name,p] of Object.entries(pages)) {
+              const restored=order.indexOf(name)<stage
+              p.expect(restored,explicit)
+              assert.equal(p.f.watermark(),restored?42:41)
+              const count=restored?2:1
+              const {starts,checks,deletes}=p.f.calls
+              assert.deepEqual([starts,checks,deletes],[count,count,Array(count).fill(true)])
+              assert.deepEqual(p.binding,restored?{epoch:2,k:42,ticket:2,request:2}:null)
+              console.log(JSON.stringify({key,runId,stage,now:clock.now,name,locale:p.view.locale,
+                starts,checks,deletes,binding:p.binding,verified:p.f.watermark(),
+                values:p.view.values,warning:p.view.alerts.length,physical:'BLOCKED'}))
+            }
           }
         }
       }

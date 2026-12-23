@@ -22,7 +22,7 @@ const scheduleExpiry: Schedule = (delay, expire) => {
   return () => clearTimeout(timer)
 }
 
-type Commit = (state: Display, beforeNavigate: () => void) => void
+type Commit = (state: Display, beforeNavigate: () => void, origin?: Observation) => void
 
 // No authority is wired into the offline page. Only the isolated tests supply
 // a verifier. A blank first render is mandatory even when a prior K is known.
@@ -34,32 +34,60 @@ export function accountPage(commit: Commit, authority?: Authority) {
   let armed: symbol | undefined
   let cancel: (() => void) | undefined
 
+  const origins = new WeakMap<object, Observation>()
   // The only valid origin for a delayed notice is a signal previously
   // withdrawn on this page. Neither an epoch number nor a peer signal suffices.
-  const verified = new WeakMap<AbortSignal, number>()
   const closed = new WeakMap<AbortSignal, number>()
   let local: Coverage | undefined
+  let candidate: Coverage | undefined
+  // A pending abort must prevent a same-epoch retry, but an unverified
+  // high number must never become the lower bound for local authorization.
+  const interrupted = new Set<number>()
   function withdraw() {
-    if (local && verified.get(local.signal) === local.epoch) closed.set(local.signal, local.epoch)
+    if (candidate) interrupted.add(candidate.epoch)
+    if (local) closed.set(local.signal, local.epoch)
     invalidThrough = Math.max(invalidThrough, epoch)
   }
   function lost() {
-    if (!local?.signal.aborted) return
-    clear('offline')
+    if (local?.signal.aborted || candidate?.signal.aborted) clear('offline')
+  }
+  function untrackCandidate() {
+    if (candidate && candidate.signal !== local?.signal)
+      candidate.signal.removeEventListener('abort', lost)
+    candidate = undefined
   }
   function track(proof: Coverage) {
-    if (local?.signal === proof.signal && local.epoch === proof.epoch) return
-    local?.signal.removeEventListener('abort', lost)
-    local = {signal:proof.signal, epoch:proof.epoch}
+    untrackCandidate()
+    candidate = {signal:proof.signal, epoch:proof.epoch}
+    candidate.signal.addEventListener('abort', lost, {once:true})
+  }
+  function promote(proof: Coverage) {
+    if (local && local.signal !== proof.signal) local.signal.removeEventListener('abort', lost)
+    local = proof
     epoch = proof.epoch
-    // Remain subscribed through pending reads, rejection and suspension.
-    local.signal.addEventListener('abort', lost, {once:true})
+    candidate = undefined
+    for (const n of interrupted) if (n < epoch) interrupted.delete(n)
   }
 
+  let cancelling = false
+  let cancellationFailure: {cause: unknown} | undefined
   function disarm() {
+    const stop = cancel
     armed = undefined
-    cancel?.()
     cancel = undefined
+    return stop
+  }
+  function release(stop: (() => void) | undefined) {
+    if (!stop) return
+    cancelling = true
+    try {
+      stop()
+    } catch (cause) {
+      cancellationFailure ??= {cause}
+      pending = undefined
+    } finally {
+      cancelling = false
+    }
   }
 
   const reader = readCycle(() => {
@@ -69,7 +97,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
     try {
       const proof = authority.coverage?.()
       if (!proof || !Number.isSafeInteger(proof.epoch) || proof.epoch < epoch
-          || proof.epoch <= invalidThrough || !(proof.signal instanceof AbortSignal)
+          || proof.epoch <= invalidThrough || interrupted.has(proof.epoch) || !(proof.signal instanceof AbortSignal)
           || proof.signal.aborted) return () => undefined
       track(proof)
       signal = proof.signal
@@ -78,7 +106,8 @@ export function accountPage(commit: Commit, authority?: Authority) {
       return () => undefined
     }
     return response => {
-      if (signal.aborted) return
+      const proof = candidate
+      if (!proof || proof.signal !== signal || signal.aborted || cancellationFailure) return
       let grant: ReturnType<typeof check>
       let now: number
       try {
@@ -88,6 +117,8 @@ export function accountPage(commit: Commit, authority?: Authority) {
       } catch {
         return
       }
+      if (candidate !== proof || signal.aborted || interrupted.has(proof.epoch)) return
+      promote(proof)
       const {deadline, clearBound, valid: currentGrant} = grant
       if (![now, deadline, clearBound].every(Number.isSafeInteger)
         || now < 0 || clearBound < 0 || clearBound >= deadline) return
@@ -103,9 +134,13 @@ export function accountPage(commit: Commit, authority?: Authority) {
         const stop = schedule(delay, () => {
           if (armed === key) clear('expiry')
         })
+        if (armed !== key) {
+          release(stop)
+          return
+        }
         cancel = stop
       } catch {
-        disarm()
+        release(disarm())
         return
       }
       return () => {
@@ -113,14 +148,13 @@ export function accountPage(commit: Commit, authority?: Authority) {
           const time = authority.now()
           if (!Number.isSafeInteger(time) || time < now || time >= clearAt ||
               !currentGrant() || armed !== key || signal.aborted) return false
-          verified.set(signal, epoch)
           return true
         } catch {
           return false
         }
       }
     }
-  })
+  }, origins)
 
   // A timer or revocation notice may still be queued. Withdraw an invalid
   // display synchronously, without starting a read or moving the deadline.
@@ -129,8 +163,18 @@ export function accountPage(commit: Commit, authority?: Authority) {
     if (armed !== undefined && !state.snapshot) publish(state)
   }
   function publish(state: Display) {
-    if (!state.snapshot) disarm()
-    commit(state, beforeNavigate)
+    if (state.snapshot) {
+      commit(state, beforeNavigate, origins.get(state.snapshot))
+      return
+    }
+    // Invalidate the alarm and detach its handle before calling out. Even
+    // a broken scheduler must see an already blank display on cancellation.
+    const stop = disarm()
+    try {
+      commit(state, beforeNavigate)
+    } finally {
+      release(stop)
+    }
   }
   function paint() {
     publish(reader.current())
@@ -153,6 +197,8 @@ export function accountPage(commit: Commit, authority?: Authority) {
     }
     if (reason === 'suspend') active = false
     if (reason === 'restore') active = true
+    // Suspension drops the completion but an in-flight loss still seals its epoch.
+    if (reason === 'offline' || reason === 'revoke') untrackCandidate()
     pending = undefined
     if (reason === 'revoke') reader.revoke()
     else reader.disconnect()
@@ -163,8 +209,10 @@ export function accountPage(commit: Commit, authority?: Authority) {
   return {
     clear,
     repaint: paint,
+    get cancellationFailure() { return cancellationFailure },
     begin() {
-      if (!active || !authority) return
+      if (!active || !authority || cancelling || cancellationFailure) return
+      untrackCandidate()
       const token = pending = Symbol()
       const accept = reader.begin()
       paint()
@@ -172,6 +220,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
         if (pending !== token) return
         pending = undefined
         accept(response)
+        untrackCandidate()
         paint()
       }
     },
