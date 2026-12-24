@@ -368,14 +368,31 @@ function createPage(commit: Commit, authority?: Authority, pair?: {
 
 // Lifecycle events can withdraw a display, never authorize a read. A callback
 // cannot prove the last visible pixel was removed by an upstream deadline.
-export function bindPage(page: ReturnType<typeof accountPage>, win: Window, doc: Document) {
-  const suspend = () => page.clear('suspend')
-  const restore = () => page.clear(doc.visibilityState === 'visible' ? 'restore' : 'suspend')
+export function bindPage(page: Pick<ReturnType<typeof accountPage>, 'clear'>, win: Window, doc: Document) {
+  // Track independent causes across controller replacement. Showing the
+  // document cannot acknowledge a history return, or vice versa.
+  let hidden = doc.visibilityState !== 'visible'
+  let away = false, frozen = false
+  const readable = () => !hidden && !away && !frozen && doc.visibilityState === 'visible'
+  const update = () => page.clear(readable() ? 'restore' : 'suspend')
+  function visibility() {
+    hidden = doc.visibilityState !== 'visible'
+    update()
+  }
   win.addEventListener('offline', () => page.clear('offline'))
-  win.addEventListener('pagehide', suspend)
-  win.addEventListener('pageshow', event => { if (event.persisted) restore() })
-  doc.addEventListener('visibilitychange', restore)
-  doc.addEventListener('freeze', suspend)
-  doc.addEventListener('resume', restore)
-  if (doc.visibilityState !== 'visible') suspend()
+  win.addEventListener('pagehide', () => { away = true; update() })
+  win.addEventListener('pageshow', event => {
+    if (!event.persisted) return
+    away = false
+    update()
+  })
+  doc.addEventListener('visibilitychange', visibility)
+  doc.addEventListener('freeze', () => { frozen = true; update() })
+  doc.addEventListener('resume', () => {
+    if (!frozen) return
+    frozen = false
+    visibility()
+  })
+  if (hidden) update()
+  return readable
 }

@@ -416,6 +416,7 @@ function run(markup,project,requests) {
       const here = open(clock,locale), peer = open({now:11},other)
       here.show()
       peer.show()
+      assert.deepEqual([here.stats()[3],peer.stats()[3]],[1009,1010])
       peer.f.clock.now = 1009 // Peer cutoff is 1010.
       const still = peer.stats()
       clock.now = 1009 // Equality, without timer delivery. Only here changes.
@@ -432,6 +433,7 @@ function run(markup,project,requests) {
       if (id==='P2') here.f.session.role = 'AUDITOR'
       here.show(id)
       peer.show()
+      assert.deepEqual([here.stats()[3],peer.stats()[3]],[1009,1009])
       const before = here.stats().slice(1), still = peer.stats(), original = peer.view
       for (const next of [locale,other,locale]) {
         if(here.view.locale!==next) {

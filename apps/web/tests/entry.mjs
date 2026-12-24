@@ -8,6 +8,7 @@ import {checkRows} from './s07-evidence.mjs'
 const names = ['A','B']
 const blank = 'No snapshot', full = 'H2', lost = 'Stale · Read interrupted'
 const rejected = 'Stale · New snapshot unverified'
+const boundaries = ['hidden','pagehide','visibleFirst','showFirst','lateA','lateB']
 
 // Same root lookup, global preference, lifecycle wiring and controller factory
 // as sample.jsx. Substitute only synthetic host inputs and the React SSR sink.
@@ -15,7 +16,7 @@ export function checkEntry(markup,project,marketRows,requests) {
   const previous = [globalThis.window,globalThis.document]
   try {
     for (const initial of ['zh-CN','en'])
-      for (const mode of ['noGuardA','noGuardB','detached','expiry','removeA','removeB','AB','BA','deniedA','deniedB'])
+      for (const mode of ['noGuardA','noGuardB','detached','expiry','removeA','removeB','AB','BA','deniedA','deniedB',...boundaries])
         scenario(initial,mode)
   } finally {
     for (const [i,key] of ['window','document'].entries()) {
@@ -122,6 +123,7 @@ export function checkEntry(markup,project,marketRows,requests) {
     inspect('verified',{A:full,B:full})
     clock.now++
     switchBoth(full)
+    if (boundaries.includes(mode)) return rebuildBoundary()
     if (mode==='expiry') {
       clock.now = 1009
       switchBoth('Stale · Read no longer verified')
@@ -208,5 +210,119 @@ export function checkEntry(markup,project,marketRows,requests) {
       assert.deepEqual(due[n],[1009,clock.now+999])
     }
     switchBoth(full)
+
+    function rebuildBoundary() {
+      const late = mode.startsWith('late')
+      const first = late ? mode.at(-1) : mode==='pagehide' || mode==='showFirst' ? 'B' : 'A'
+      const second = first==='A' ? 'B' : 'A'
+      const both = mode==='visibleFirst' || mode==='showFirst'
+      const labels = {A:full,B:full}
+      const expected = {A:4,B:4}
+      function step(label,state) {
+        if (state) for (const n of names) {
+          expected[n]++
+          labels[n] = state
+        }
+        assert.deepEqual(counts(),[expected.A,expected.B])
+        inspect(label,labels)
+      }
+      function blocked(label) {
+        for (const n of names) {
+          assert.equal(entry.pages[n].begin(),undefined)
+          assert.deepEqual([f[n].calls.starts,f[n].calls.checks,f[n].calls.deletes,due[n]],[1,1,[true],[1009]])
+        }
+        step(label)
+      }
+      function visibility(state) {
+        doc.visibilityState = state
+        doc.dispatchEvent(new Event('visibilitychange'))
+        step(state,lost)
+      }
+      function show() {
+        window.dispatchEvent(Object.assign(new Event('pageshow'),{persisted:true}))
+        step('persisted pageshow',lost)
+      }
+      const source = f[first]
+      let deliver, receipt
+      if (late) {
+        deliver = entry.pages[first].begin()
+        receipt = source.attest(observation('H2'))
+        assert.deepEqual(source.ticket(receipt),{ticket:2,request:2,epoch:1,k:42})
+        expected[first]++
+        labels[first] = 'Awaiting snapshot'
+        step('generation 1 pending')
+      } else {
+        if (mode==='hidden' || mode==='visibleFirst') visibility('hidden')
+        if (mode==='pagehide' || both) {
+          window.dispatchEvent(new Event('pagehide'))
+          step('pagehide',lost)
+        }
+        if (mode==='showFirst') visibility('hidden')
+        blocked('before loss')
+      }
+      owner.connection.abort()
+      step('closed',lost)
+      for (const n of names) f[n].session.epoch = 2
+      assert.equal(entry.rebuild(proof(),host()),true)
+      step('generation 2',blank)
+      if (late) {
+        const peer = current(second)
+        const untouched = JSON.stringify([f[second].calls,due[second]])
+        function checkPeer() {
+          assert.equal(current(second),peer)
+          assert.equal(JSON.stringify([f[second].calls,due[second]]),untouched)
+          assert.deepEqual(due[first],[1009])
+        }
+        deliver(receipt)
+        step('old callback')
+        assert.equal(source.has(receipt),true)
+        assert.deepEqual([source.calls.starts,source.calls.checks,source.calls.deletes],[2,1,[true]])
+        checkPeer()
+        // Same tick and continuous K42. Change the callback, not the receipt.
+        const accept = entry.pages[first].begin()
+        expected[first]++
+        labels[first] = 'Awaiting snapshot'
+        step('generation 2 pending')
+        assert.equal(source.has(receipt),true)
+        checkPeer()
+        accept(receipt)
+        expected[first]++
+        labels[first] = rejected
+        step('new callback rejects generation 1')
+        assert.equal(source.has(receipt),false)
+        assert.deepEqual([source.calls.starts,source.calls.checks,source.calls.deletes],[3,2,[true,true]])
+        checkPeer()
+      } else {
+        blocked('rebuilt while suspended')
+        if (mode==='pagehide') {
+          window.dispatchEvent(Object.assign(new Event('pageshow'),{persisted:false}))
+          blocked('non-persisted pageshow')
+          visibility('visible')
+          blocked('still awaiting history return')
+        }
+        if (mode==='showFirst') {
+          show()
+          blocked('history returned while hidden')
+        }
+        if (mode!=='pagehide') {
+          doc.visibilityState = 'visible'
+          blocked('visible without visibilitychange')
+          visibility('visible')
+        }
+        if (mode==='visibleFirst') blocked('visible but away')
+        if (mode==='pagehide' || mode==='visibleFirst') show()
+        assert.equal(doc.visibilityState,'visible')
+        for (const n of names) assert.equal(f[n].calls.starts,1)
+      }
+      for (const n of [first,second]) {
+        clock.now++
+        read(n,42)
+        assert.equal(tickets[n].request,late && n===first ? 4 : 2)
+        assert.deepEqual(due[n],[1009,clock.now+999])
+        expected[n]+=2
+        labels[n] = full
+        step('fresh '+n)
+      }
+    }
   }
 }

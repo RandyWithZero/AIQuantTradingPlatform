@@ -31,14 +31,20 @@ export function mountReadOnly(renderer, authorities, proof, host) {
     active = pair
     prior = pair.issue && {A:{...next.A},B:{...next.B},lifetime:owner.lifetime}
     for (const name of names) {
-      pages[name] = pair[name]((...args)=>{
+      const page = pair[name]((...args)=>{
         if (active === pair) sinks[name](...args)
       },verifiers[name])
+      // A new controller starts blank, but inherits the document's read gate.
+      const begin = page.begin
+      page.begin = () => readable() ? begin() : undefined
+      pages[name] = page
     }
     return !!pair.issue && names.every(name=>pair.issue[name])
   }
   attach(proof,host)
   // A lifecycle event must always reach the current generation exactly once.
-  for (const name of names) bindPage({clear:reason=>pages[name].clear(reason)},window,document)
+  const readable = bindPage({
+    clear:reason=>names.forEach(name=>pages[name].clear(reason)),
+  },window,document)
   return {language,pages,rebuild:attach,get issue(){return active.issue}}
 }
