@@ -9,6 +9,7 @@ import {keyboard, checkLanguage, layout, preferenceCases, roundTrip, twoPages} f
 import {partial, observation} from './account-cases.mjs'
 import {checkAccountCases} from './account-browser.mjs'
 import {checkPaired} from './paired-browser.mjs'
+import {switchGrid} from './switch-browser.mjs'
 
 const vite = process.argv[2] === 'status-vite'
 if (!vite) {
@@ -24,8 +25,9 @@ const sample = vite ? 'dist/vite/sample/index.html' : 'index.html'
 const harness = vite ? 'dist/vite/harness/index.html' : 'dist/test.html'
 const css = vite ? 'dist/vite/sample/status.css' : 'src/status.css'
 const initialFiles = [sample, css, vite ? 'dist/vite/sample/sample.js' : 'dist/sample.js'].map(file)
-const files = [...initialFiles, file(harness), file(vite ? 'dist/vite/harness/harness.js' : 'dist/harness.js')]
-if (vite) files.push(file('dist/vite/harness/status.css'))
+const harnessFiles = [harness, vite ? 'dist/vite/harness/harness.js' : 'dist/harness.js',
+  vite ? 'dist/vite/harness/status.css' : css].map(file)
+const files = [...new Set([...initialFiles,...harnessFiles])]
 
 // These expectations are independent of Status.tsx. Never infer the unit from a position.
 const markets = [
@@ -46,6 +48,11 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
   for (const [index, [name, unit, feature]] of (locale === 'en' ? markets : chineseMarkets).entries()) {
     const row = page.getByRole('article',{name,exact:true})
     assert.ok(await row.isVisible(), name)
+    assert.ok(await row.locator('h3').isVisible())
+    assert.equal(await row.locator('h3').evaluate(el => el.firstChild.textContent),name)
+    assert.deepEqual(await row.locator('span > em').allTextContents(),
+      ['Quote age','Integration test','Feature'].map(t))
+    assert.ok(await row.locator('span:last-child svg[aria-hidden=true]').isVisible())
     const expected = [unit, t(ages[markets[index][0]] ?? 'Missing'), t('Not run'), feature]
     const actual = await row.evaluate(article => [
       article.querySelector('h3 small')?.textContent,
@@ -286,6 +293,7 @@ async function suite(locale) {
     })
     await page.evaluate(args => window.observe(args), {input:partial,clock:{now, quotes}})
     await checkMarkets(page, 'S15 rotation '+round, ages)
+    await switchBack(lang => checkMarkets(page,'S15 switch '+round,ages,lang))
   }
   await checkAccountCases({page, send, checkMarkets, shot, locale, t, switchBack,
     layout:checkLayout, requests:() => requests,
@@ -330,6 +338,8 @@ async function suite(locale) {
       await clean.close()
     }
   }
+  await switchGrid({context,monitor,locale,shot,verifyMarkets,requests:()=>requests,
+    sample:file(sample),harness:file(harness),loaded,initialFiles,harnessFiles})
   await context.close()
   console.log(locale,'local GETs',localGets)
   assert.deepEqual(unexpected,[])

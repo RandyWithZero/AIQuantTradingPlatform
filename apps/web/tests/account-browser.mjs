@@ -4,18 +4,19 @@ import {checkLifecycle} from './lifecycle-browser.mjs'
 import {snapshot, cleared} from './screen.mjs'
 import {messages} from './messages.mjs'
 
-async function screen(page) {
-  return page.evaluate(() => {
-    const all = selector => [...document.querySelectorAll(selector)]
+export async function screen(page, selector) {
+  return page.evaluate(selector => {
+    const root = selector ? document.querySelector(selector) : document
+    const all = selector => [...root.querySelectorAll(selector)]
     return {
       books:all('.book,[aria-label="Account values"],[aria-label="账户数据"]').map(el => el.getAttribute('aria-label')),
-      status:document.querySelector('[role=status]').textContent,
+      status:root.querySelector('[role=status]').textContent,
       fields:all('.cash > div,.position > div').map(row =>
         [row.querySelector('dt').textContent,row.querySelector('dd').textContent]),
       alerts:all('[role=alert]').map(el => el.textContent),
-      text:document.body.textContent,
+      text:(selector ? root : document.body).textContent,
     }
-  })
+  },selector)
 }
 
 export async function checkAccountCases({page, open, send, checkMarkets, shot, locale, t, switchBack, layout, requests}) {

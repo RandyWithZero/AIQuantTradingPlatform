@@ -4,10 +4,10 @@ import {messages} from './messages.mjs'
 const names = {'zh-CN':'简体中文',en:'English'}
 const key = 'quantlab.language'
 
-export async function checkLanguage(page, locale) {
+export async function checkLanguage(page, locale, root = page, prefix = '') {
   assert.equal(await page.locator('html').getAttribute('lang'),locale)
   assert.equal(await page.title(),locale === 'en' ? 'QuantLab · Offline account sample' : 'QuantLab · 离线账户样例')
-  const group = page.getByRole('group',{name:locale === 'en' ? 'Language' : '语言',exact:true})
+  const group = root.getByRole('group',{name:locale === 'en' ? 'Language' : '语言',exact:true})
   assert.equal(await group.count(),1)
   for (const [lang,name] of Object.entries(names)) {
     const button = group.getByRole('button',{name,exact:true,pressed:lang === locale})
@@ -16,16 +16,16 @@ export async function checkLanguage(page, locale) {
     assert.equal(await button.getAttribute('lang'),lang)
   }
   const t = messages(locale)
-  const nav = page.getByRole('navigation',{name:t('Page sections'),exact:true})
+  const nav = root.getByRole('navigation',{name:t('Page sections'),exact:true})
   assert.equal(await nav.count(),1)
   assert.deepEqual(await nav.locator('button').allTextContents(),
     ['Page sections','Account snapshot','Market evidence','Unconnected sources'].map(t))
   assert.deepEqual(await nav.locator('button').evaluateAll(items =>
     items.map(el => [el.type,el.getAttribute('aria-controls')])),
-    ['sections','account','market','sources'].map(id => ['button',id]))
+    ['sections','account','market','sources'].map(id => ['button',prefix+id]))
   assert.equal(await nav.locator('[aria-current=location]').count(),1)
-  assert.equal(await page.locator('a,button:not(.languages > button,nav > button,#sections > button),[role=button],form,input,select,textarea,[contenteditable]').count(),0)
-  assert.equal(await page.locator('button').count(),6)
+  assert.equal(await root.locator('a,button:not(.languages > button,nav > button,#'+prefix+'sections > button),[role=button],form,input,select,textarea,[contenteditable]').count(),0)
+  assert.equal(await root.locator('button').count(),6)
 }
 
 export async function keyboard(page, locale) {
@@ -49,15 +49,19 @@ export async function roundTrip(page, locale, requests, verify) {
   }
 }
 
-async function navigate(page, width, shot, name) {
+export async function navigate(page, width, shot, name, root = page, prefix = '', inspect) {
   const url = page.url()
-  const toggle = page.locator('nav > button')
-  const items = page.locator('#sections button')
+  const toggle = root.locator('nav > button')
+  const items = root.locator('#'+prefix+'sections button')
   const narrow = width <= 960
   const focused = async locator => assert.equal(await locator.evaluate(el =>
     document.activeElement === el && getComputedStyle(el).outlineStyle !== 'none'),true)
   const press = key => page.keyboard.press(key)
-  await page.locator('.languages button').last().focus()
+  // Grid callers continue directly from the button that switched language.
+  if (root===page) await root.locator('.languages button').first().focus()
+  if (await root.locator('.languages button').first().evaluate(el=>el===document.activeElement))
+    await press('Tab')
+  await focused(root.locator('.languages button').last())
   await press('Tab')
   assert.equal(await toggle.isVisible(),narrow)
   if (narrow) {
@@ -71,6 +75,8 @@ async function navigate(page, width, shot, name) {
     await press('Escape')
     await focused(toggle)
     assert.equal(await toggle.getAttribute('aria-expanded'),'false')
+    assert.equal(await items.first().isVisible(),false)
+    await inspect?.('escape')
   } else await focused(items.first())
   for (const [index,id] of ['market','sources','account'].entries()) {
     if (narrow) {
@@ -82,10 +88,12 @@ async function navigate(page, width, shot, name) {
     for (let n=0; n<position; n++) await press('Tab')
     await focused(items.nth(position))
     await press('Enter')
-    await focused(page.locator('#'+id))
-    assert.equal(await page.locator('nav [aria-current=location]').getAttribute('aria-controls'),id)
+    await focused(root.locator('main #'+prefix+id))
+    assert.equal(await root.locator('nav [aria-current=location]').getAttribute('aria-controls'),prefix+id)
+    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
     assert.equal(await items.first().isVisible(),!narrow)
     assert.equal(page.url(),url)
+    await inspect?.(id)
   }
   await page.evaluate(() => window.scrollTo(0,0))
 }
@@ -100,21 +108,25 @@ export async function layout(page, locale, shot, name, verify, requests) {
     await navigate(page,width,shot,name)
     await verify()
     assert.equal(requests(),before,name+' navigation generated a request')
-    const problems = await page.evaluate(() => {
-      const bad = []
-      for (const el of document.querySelectorAll('strong,nav,button,h1,h2,h3,article,dt,dd,p,small,footer,aside,span,time')) {
-        const rect = el.getBoundingClientRect()
-        if (!rect.width || !rect.height) continue
-        if (rect.left < 0 || rect.right > innerWidth || el.scrollWidth > el.clientWidth+1 ||
-            el.scrollHeight > el.clientHeight+1) bad.push(el.outerHTML)
-      }
-      return bad
-    })
-    assert.deepEqual(problems,[])
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width)
+    await bounds(page,width)
     await shot(name+'-'+width)
   }
   await page.setViewportSize(previous)
+}
+
+export async function bounds(page,width) {
+  const problems = await page.evaluate(() => {
+    const bad = []
+    for (const el of document.querySelectorAll('strong,nav,button,h1,h2,h3,article,dt,dd,p,small,footer,aside,span,time')) {
+      const rect = el.getBoundingClientRect()
+      if (!rect.width || !rect.height) continue
+      if (rect.left < 0 || rect.right > innerWidth || el.scrollWidth > el.clientWidth+1 ||
+          el.scrollHeight > el.clientHeight+1) bad.push(el.outerHTML)
+    }
+    return bad
+  })
+  assert.deepEqual(problems,[])
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth),width)
 }
 
 export async function preferenceCases(context, url, monitor, shot) {
