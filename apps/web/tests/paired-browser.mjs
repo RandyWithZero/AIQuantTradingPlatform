@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {messages} from './messages.mjs'
 import {snapshot,cleared} from './screen.mjs'
 import {checkRows} from './s07-evidence.mjs'
 
@@ -47,6 +48,63 @@ function dispatch({event,name,locale}) {
   return {report,views,lang:document.documentElement.lang}
 }
 
+// Exercise the actual handlers. Derive the heading independently of the
+// button's ARIA reference, including when only the focus call is misrouted.
+async function navigation(page,locale,width,inspect) {
+  const t = messages(locale), narrow = width<=960
+  const sections = [['market','Market evidence'],['account','Account snapshot'],['sources','Unconnected sources']]
+  for (const name of names) {
+    const root = name==='A'?'#app':'#app-peer', peer = name==='A'?'#app-peer':'#app'
+    const prefix = name==='A'?'':'peer-'
+    const toggle = page.locator(root+' nav > button')
+    assert.equal(await toggle.isVisible(),narrow)
+    assert.equal(await toggle.getAttribute('aria-controls'),prefix+'sections')
+    assert.equal(await toggle.textContent(),t('Page sections'))
+    async function menu(open) {
+      assert.equal(await toggle.getAttribute('aria-expanded'),String(open))
+      assert.equal(await page.locator(root+' nav > div').isVisible(),!narrow || open)
+      assert.equal(await page.locator(peer+' nav > button').getAttribute('aria-expanded'),'false')
+      assert.equal(await page.locator(peer+' nav > div').isVisible(),!narrow)
+    }
+    for (const [key,title] of sections) for (const divert of [false,true]) {
+      const id = prefix+key, opposite = (name==='A'?'peer-':'')+key
+      await menu(false)
+      if (narrow) {
+        await toggle.evaluate(el=>el.click())
+        await menu(true)
+      }
+      const button = page.locator(root+' nav [aria-controls="'+id+'"]')
+      assert.ok(await button.isVisible())
+      assert.equal(await button.textContent(),t(title))
+      const heading = key==='account'?'h1':'h2'
+      assert.equal(await page.locator(root+' main '+heading+'#'+id).textContent(),t(title))
+      const focus = await page.evaluate(({root,peer,id,opposite,divert})=>{
+        const local = document.querySelector(root), other = document.querySelector(peer)
+        const target = local.querySelector('main #'+id), wrong = other.querySelector('main #'+opposite)
+        const item = local.querySelector('nav [aria-controls="'+id+'"]')
+        item.focus()
+        if (document.activeElement!==item) throw Error('Button unavailable '+id)
+        // Change only this heading's focus destination for one click.
+        if (divert) target.focus = options=>wrong.focus(options)
+        try {
+          item.click()
+          const actual = document.activeElement
+          return {id:actual.id,local:actual===target && local.contains(actual),peer:actual===wrong}
+        } finally {
+          if (divert) delete target.focus
+        }
+      },{root,peer,id,opposite,divert})
+      assert.equal(await button.getAttribute('aria-current'),'location')
+      assert.equal(await button.getAttribute('aria-controls'),id)
+      assert.deepEqual(focus,{id:divert?opposite:id,local:!divert,peer:divert},locale+' '+width+' '+id)
+      await menu(false)
+      assert.equal(await page.evaluate(()=>document.activeElement.id),focus.id)
+      await inspect()
+      console.log(JSON.stringify({locale,width,name,key,divert,expected:id,focus,physical:'BLOCKED'}))
+    }
+  }
+}
+
 export async function checkPaired(page,sample,harness,initial,requests) {
   await scenario('unproven','A')
   for (const first of names) {
@@ -55,12 +113,22 @@ export async function checkPaired(page,sample,harness,initial,requests) {
       await scenario(early,first,late)
   }
 
-  async function scenario(mode,first,late) {
+  const previous = page.viewportSize()
+  try {
+    for (const width of [1280,360,320]) {
+      await page.setViewportSize({width,height:1000})
+      await scenario('navigation','A',undefined,width)
+    }
+  } finally {
+    await page.setViewportSize(previous)
+  }
+
+  async function scenario(mode,first,late,width) {
     const second = first==='A'?'B':'A'
     // Force a fresh document even when only the hash would change.
     await page.goto(sample,{waitUntil:'load'})
     await page.goto(harness+(mode==='unproven'?'#paired-unproven':'#paired'),{waitUntil:'load'})
-    const baseline = requests(), id = [initial,mode,first,late].join('/')
+    const baseline = requests(), id = [initial,mode,first,late??width].join('/')
     const commits = {A:1,B:1}, reads = {A:0,B:0}, state = {A:'N',B:'N'}
     let locale = initial
     function both(value) {
@@ -103,6 +171,7 @@ export async function checkPaired(page,sample,harness,initial,requests) {
     }
     await read(first)
     await read(second)
+    if (mode==='navigation') return navigation(page,locale,width,()=>check('inspect'))
     for (const n of names) {
       await check('navigate',n)
       locale = locale==='en'?'zh-CN':'en'
