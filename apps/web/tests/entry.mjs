@@ -8,16 +8,31 @@ import {checkRows} from './s07-evidence.mjs'
 const names = ['A','B']
 const blank = 'No snapshot', full = 'H2', lost = 'Stale · Read interrupted'
 const rejected = 'Stale · New snapshot unverified'
-const boundaries = ['hidden','pagehide','visibleFirst','showFirst','lateA','lateB']
+// [first reader, events before closing, events after rebuilding]. Only the
+// final event may release both readers. A property write sends no event.
+const freezes = {
+  freeze:['A',['freeze'],['resume']],
+  visibleBeforeResume:['B',['hidden','freeze'],['visible','resume']],
+  resumeHidden:['A',['hidden','freeze'],['resume','visible']],
+  resumeVisible:['B',['hidden','freeze'],['visibleOnly','resume']],
+  showBeforeResume:['A',['pagehide','freeze'],['pageshow','resume']],
+  resumeAway:['B',['freeze','pagehide'],['resume','pageshow']],
+}
+const boundaries = ['hidden','pagehide','visibleFirst','showFirst','lateA','lateB',...Object.keys(freezes)]
 
 // Same root lookup, global preference, lifecycle wiring and controller factory
 // as sample.jsx. Substitute only synthetic host inputs and the React SSR sink.
 export function checkEntry(markup,project,marketRows,requests) {
   const previous = [globalThis.window,globalThis.document]
   try {
-    for (const initial of ['zh-CN','en'])
+    for (const initial of ['zh-CN','en']) {
       for (const mode of ['noGuardA','noGuardB','detached','expiry','removeA','removeB','AB','BA','deniedA','deniedB',...boundaries])
         scenario(initial,mode)
+      for (const n of names) {
+        scenario(initial,'epochMatch'+n,2)
+        scenario(initial,'epochOnly'+n,1)
+      }
+    }
   } finally {
     for (const [i,key] of ['window','document'].entries()) {
       if (previous[i]===undefined) delete globalThis[key]
@@ -25,7 +40,7 @@ export function checkEntry(markup,project,marketRows,requests) {
     }
   }
 
-  function scenario(initial,mode) {
+  function scenario(initial,mode,receiptEpoch) {
     let stored = initial
     globalThis.window = Object.assign(new EventTarget(),{localStorage:{
       getItem:()=>stored,setItem:(_,value)=>{stored=value},
@@ -157,11 +172,13 @@ export function checkEntry(markup,project,marketRows,requests) {
     inspect('one old generation',{A:lost,B:lost})
     f[order[1]].session.epoch = 2
     if (mode.startsWith('denied')) f[mode.at(-1)].session.role = 'UNAUTHORIZED'
-    assert.equal(entry.rebuild(proof(),next),true)
+    const renewed = proof()
+    assert.equal(entry.rebuild(renewed,next),true)
     for (const n of names) old[n].repaint()
     assert.deepEqual(counts(),[6,6])
     const labels = {A:blank,B:blank}
     inspect('rebuilt',labels)
+    if (receiptEpoch!==undefined) return checkEpoch(mode.at(-1),receiptEpoch,labels)
     if (mode.startsWith('denied')) {
       const n = mode.at(-1)
       entry.pages[n].begin()(f[n].attest(observation('H2')))
@@ -211,9 +228,45 @@ export function checkEntry(markup,project,marketRows,requests) {
     }
     switchBoth(full)
 
+    // Separate fresh fixtures keep the request ordinal, verified K and clock
+    // identical. Each receipt must also match its own current request Symbol.
+    function checkEpoch(n,epoch,labels) {
+      const peer = n==='A'?'B':'A', untouched = current(peer), source = f[n]
+      const match = mode.startsWith('epochMatch')
+      assert.equal(epoch,match ? 2 : 1)
+      clock.now++
+      const accept = entry.pages[n].begin()
+      labels[n] = 'Awaiting snapshot'
+      assert.deepEqual(counts(),n==='A'?[7,6]:[6,7])
+      inspect('current request 2',labels)
+      const receipt = source.attest(observation('H2'),{epoch})
+      assert.equal(renewed[n].epoch,2)
+      assert.equal(renewed[n].signal.aborted,false)
+      assert.equal(source.authority.localCoverage().signal,renewed[n].signal)
+      assert.deepEqual({...source.session},{subject:'synthetic-viewer',epoch:2,scope:'SIMULATOR/A',
+        role:'VIEWER',permission:'account:read',allowed:true,expires:60010,clearBound:1})
+      assert.deepEqual(source.ticket(receipt),{ticket:2,request:2,epoch,k:42})
+      assert.deepEqual(receipt,observation('H2'))
+      assert.deepEqual(source.inspect(receipt),{current:true,payload:true,epoch,scope:'SIMULATOR/A',
+        subject:'synthetic-viewer',previous:41,watermark:42,source:'LOCAL_SIM',stream:'ledger-A',
+        full:true,asOf:12,expires:1012})
+      assert.deepEqual([source.calls.starts,source.calls.checks,source.calls.deletes],[2,1,[true]])
+      accept(receipt)
+      assert.equal(source.has(receipt),false)
+      assert.deepEqual([source.calls.starts,source.calls.checks,source.calls.deletes],[2,2,[true,true]])
+      assert.deepEqual(counts(),n==='A'?[8,6]:[6,8])
+      assert.equal(current(peer),untouched)
+      assert.deepEqual([f[peer].calls.starts,f[peer].calls.checks,f[peer].calls.deletes,due[peer]],[1,1,[true],[1009]])
+      if (match) tickets[n] = source.ticket(receipt)
+      labels[n] = match ? full : rejected
+      assert.deepEqual(due[n],match ? [1009,1011] : [1009])
+      inspect('receipt epoch '+epoch,labels)
+    }
+
     function rebuildBoundary() {
       const late = mode.startsWith('late')
-      const first = late ? mode.at(-1) : mode==='pagehide' || mode==='showFirst' ? 'B' : 'A'
+      const freeze = freezes[mode]
+      const first = freeze?.[0] ?? (late ? mode.at(-1) : ['pagehide','showFirst'].includes(mode) ? 'B' : 'A')
       const second = first==='A' ? 'B' : 'A'
       const both = mode==='visibleFirst' || mode==='showFirst'
       const labels = {A:full,B:full}
@@ -242,6 +295,14 @@ export function checkEntry(markup,project,marketRows,requests) {
         window.dispatchEvent(Object.assign(new Event('pageshow'),{persisted:true}))
         step('persisted pageshow',lost)
       }
+      function lifecycle(event) {
+        if (event==='visibleOnly') { doc.visibilityState = 'visible'; return }
+        if (event==='visible' || event==='hidden') return visibility(event)
+        if (event==='pageshow') return show()
+        const target = event==='pagehide' ? window : doc
+        target.dispatchEvent(new Event(event))
+        step(event,lost)
+      }
       const source = f[first]
       let deliver, receipt
       if (late) {
@@ -251,6 +312,11 @@ export function checkEntry(markup,project,marketRows,requests) {
         expected[first]++
         labels[first] = 'Awaiting snapshot'
         step('generation 1 pending')
+      } else if (freeze) {
+        for (const event of freeze[1]) {
+          lifecycle(event)
+          blocked('before loss '+event)
+        }
       } else {
         if (mode==='hidden' || mode==='visibleFirst') visibility('hidden')
         if (mode==='pagehide' || both) {
@@ -292,6 +358,14 @@ export function checkEntry(markup,project,marketRows,requests) {
         assert.equal(source.has(receipt),false)
         assert.deepEqual([source.calls.starts,source.calls.checks,source.calls.deletes],[3,2,[true,true]])
         checkPeer()
+      } else if (freeze) {
+        blocked('rebuilt while frozen')
+        for (const [i,event] of freeze[2].entries()) {
+          lifecycle(event)
+          if (i+1<freeze[2].length) blocked('partial restore '+event)
+        }
+        assert.equal(doc.visibilityState,'visible')
+        for (const n of names) assert.equal(f[n].calls.starts,1)
       } else {
         blocked('rebuilt while suspended')
         if (mode==='pagehide') {
