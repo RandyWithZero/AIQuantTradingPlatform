@@ -8,6 +8,7 @@ import {messages} from './messages.mjs'
 import {keyboard, checkLanguage, layout, preferenceCases, roundTrip, twoPages} from './language-browser.mjs'
 import {partial, observation} from './account-cases.mjs'
 import {checkAccountCases} from './account-browser.mjs'
+import {checkPaired} from './paired-browser.mjs'
 
 const vite = process.argv[2] === 'status-vite'
 if (!vite) {
@@ -317,6 +318,7 @@ async function suite(locale) {
   assert.equal(await status.textContent(),t('Verified synthetic snapshot'))
   await shot('synthetic-recovery')
   console.log('PASS S07 independent fixture, current read and contiguous W41 -> W42')
+  await checkPaired(page,file(sample),file(harness),locale,()=>requests)
   await page.close()
   await twoPages(context,file(harness)+'#synthetic',monitor,locale,observation('H2'))
   if (locale === 'zh-CN') {

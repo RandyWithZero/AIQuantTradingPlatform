@@ -23,9 +23,9 @@ const sections = [
   ['account','Account snapshot'], ['market','Market evidence'], ['sources','Unconnected sources'],
 ] as const
 
-export function locateSection(id: typeof sections[number][0], beforeNavigate: () => void, select: () => void) {
+export function locateSection(id: typeof sections[number][0], beforeNavigate: () => void, select: () => void, prefix: '' | 'peer-' = '') {
   beforeNavigate()
-  const target = document.getElementById(id)
+  const target = document.getElementById(prefix+id)
   if (!target) return
   select()
   target.focus({preventScroll:true})
@@ -34,7 +34,7 @@ export function locateSection(id: typeof sections[number][0], beforeNavigate: ()
 
 // Keep navigation local. Changing the URL fragment would change the synthetic
 // reader on reload. No snapshot or authority enters this component.
-export function Navigation({locale, beforeNavigate}: {locale: Locale, beforeNavigate: () => void}) {
+export function Navigation({locale, beforeNavigate, prefix=''}: {locale: Locale, beforeNavigate: () => void, prefix?: '' | 'peer-'}) {
   const [current,setCurrent] = useState('account')
   const [open,setOpen] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
@@ -46,21 +46,21 @@ export function Navigation({locale, beforeNavigate}: {locale: Locale, beforeNavi
       toggle.current.focus()
     }
   }}>
-    <button type="button" ref={toggle} aria-expanded={open} aria-controls="sections"
+    <button type="button" ref={toggle} aria-expanded={open} aria-controls={prefix+'sections'}
       onClick={() => {
         beforeNavigate()
         setOpen(!open)
       }}>
       <Icon name={open ? 'close' : 'menu'}/>{label}
     </button>
-    <div id="sections">
+    <div id={prefix+'sections'}>
       {sections.map(([id,key]) =>
-        <button type="button" key={id} aria-controls={id}
+        <button type="button" key={id} aria-controls={prefix+id}
           aria-current={current === id ? 'location' : undefined}
           onClick={() => locateSection(id, beforeNavigate, () => {
             setCurrent(id)
             setOpen(false)
-          })}>
+          },prefix)}>
           <Icon name={id}/>{translate(locale,key)}
         </button>)}
     </div>

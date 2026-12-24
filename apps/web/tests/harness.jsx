@@ -6,15 +6,18 @@ import { accountPage, bindPage } from '../src/page.ts'
 import { Status } from '../src/Status.tsx'
 import { createReader, quoteAge, expiry } from '../src/status.ts'
 import { recoveryFixture } from './recovery-fixture.mjs'
+import { mountSyntheticPair } from './paired.mjs'
 
-const root = createRoot(document.getElementById('app'))
+const pair = ['#paired','#paired-unproven'].includes(location.hash)
+  ? mountSyntheticPair(location.hash==='#paired') : undefined
+const root = pair ? undefined : createRoot(document.getElementById('app'))
 const fixture = ['#synthetic','#auditor'].includes(location.hash)
   ? recoveryFixture({get now() { return Date.now() }}) : undefined
 // Synthetic allowance only. A browser does not promise a bounded paint.
 if (fixture) fixture.session.clearBound = 100
 if (fixture && location.hash === '#auditor') fixture.session.role = 'AUDITOR'
 let commits = 0
-const language = pageLanguage(() => page ? page.repaint() : renderFixture())
+const language = !pair && pageLanguage(() => page ? page.repaint() : renderFixture())
 const page = fixture && accountPage((state, beforeNavigate) => {
   flushSync(() => root.render(<Status state={state} language={language} beforeNavigate={beforeNavigate}/>))
   commits++
@@ -34,10 +37,10 @@ function renderFixture() {
     </aside>}
   </>))
 }
-if (!page) renderFixture()
+if (!page && !pair) renderFixture()
 let late
 let callbackCalls = 0
-window.observe = async ({event, input, timing, clock}) => {
+window.observe = pair ?? (async ({event, input, timing, clock}) => {
   // Exercise the same page transitions as the sample with an isolated test verifier.
   if (page) {
     const before = commits
@@ -95,4 +98,4 @@ window.observe = async ({event, input, timing, clock}) => {
   vector = {timing, clock}
   renderFixture()
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-}
+})

@@ -19,7 +19,8 @@ type ClockVector = {
   now: number
   quotes: Partial<Record<typeof markets[number][0], number>>
 }
-export function Status({state, clock, language, beforeNavigate}: {
+export function Status({state, clock, language, beforeNavigate, prefix=''}: {
+  prefix?: '' | 'peer-'
   beforeNavigate: () => void
   state: Display, clock?: ClockVector, language: ReturnType<typeof pageLanguage>
 }) {
@@ -46,9 +47,9 @@ export function Status({state, clock, language, beforeNavigate}: {
       {unavailable && <small>{t('Language preference cannot be saved')}</small>}
     </div></header>
     <div className="workspace">
-      <Navigation locale={locale} beforeNavigate={beforeNavigate}/>
+      <Navigation locale={locale} beforeNavigate={beforeNavigate} prefix={prefix}/>
       <main>
-        <div className="intro"><h1 id="account" tabIndex={-1}>{t('Account snapshot')}</h1><span>{t('LOCAL_SIM · Synthetic sample')}</span></div>
+        <div className="intro"><h1 id={prefix+'account'} tabIndex={-1}>{t('Account snapshot')}</h1><span>{t('LOCAL_SIM · Synthetic sample')}</span></div>
         <p role="status" className={informational ? 'notice' : 'error'}>
           <Icon name={informational ? 'info' : 'warning'}/>{t(label)}</p>
         {data && <section aria-label={t('Account values')} className="book">
@@ -71,8 +72,8 @@ export function Status({state, clock, language, beforeNavigate}: {
             : <p className="hold">{t('Hold reason · {reason}').replace('{reason}', t('None reported'))}</p>}
           <p className="note">{t('FX time unknown · No combined valuation · SYNTH has no market assignment')}</p>
         </section>}
-        <section aria-labelledby="market">
-          <h2 tabIndex={-1} id="market">{t('Market evidence')}</h2>
+        <section aria-labelledby={prefix+'market'}>
+          <h2 tabIndex={-1} id={prefix+'market'}>{t('Market evidence')}</h2>
           <div className="columns" aria-hidden="true"><span>{t('Market')}</span><span>{t('Quote age')}</span>
             <span>{t('Integration test')}</span><span>{t('Feature')}</span></div>
           {markets.map(([name, currency, unit, feature]) =>
@@ -84,8 +85,8 @@ export function Status({state, clock, language, beforeNavigate}: {
                 <Icon name={feature === 'Disabled' ? 'disabled' : 'disconnected'}/>{t(feature)}</span>
             </article>)}
         </section>
-        <section aria-labelledby="sources">
-          <h2 tabIndex={-1} id="sources">{t('Unconnected sources')}</h2>
+        <section aria-labelledby={prefix+'sources'}>
+          <h2 tabIndex={-1} id={prefix+'sources'}>{t('Unconnected sources')}</h2>
           <dl className="signals">
             {signals.map(name => <Item key={name} name={t(name)} value={t('Unknown')}/>)}
             <Item name={t('Authorization expiry')} value={t(expiry())}/>

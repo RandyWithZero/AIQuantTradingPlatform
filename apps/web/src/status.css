@@ -45,7 +45,7 @@ strong svg { color:var(--accent); }
 .workspace { display:grid; grid-template-columns:218px minmax(0,1fr); gap:36px; padding:32px 0; }
 nav { align-self:start; position:sticky; top:20px; }
 nav > button { display:none; }
-#sections { display:grid; gap:6px; }
+#sections, #peer-sections { display:grid; gap:6px; }
 nav button { padding:11px 12px; text-align:left; font-size:15px; color:var(--muted); }
 nav [aria-current] {
   background:var(--tint); color:var(--accent); font-weight:700;
@@ -95,8 +95,8 @@ aside { margin-bottom:var(--gap); }
   .workspace { display:block; padding:16px 0; }
   nav { position:static; margin-bottom:16px; }
   nav > button { display:flex; border-color:var(--edge); background:white; padding:8px 12px; }
-  nav > [aria-expanded=false] + #sections { display:none; }
-  #sections { margin-top:10px; background:white; border:1px solid var(--edge); border-radius:var(--radius); padding:8px; }
+  nav > [aria-expanded=false] + :is(#sections,#peer-sections) { display:none; }
+  #sections, #peer-sections { margin-top:10px; background:white; border:1px solid var(--edge); border-radius:var(--radius); padding:8px; }
 }
 @media (max-width:740px) {
   :root { --gap:14px; }
