@@ -25,41 +25,62 @@ const scheduleExpiry: Schedule = (delay, expire) => {
 
 type Commit = (state: Display, beforeNavigate: () => void, origin?: Observation) => void
 
-// One synchronous display domain, one generation. Only a trusted source can
-// bind both local streams and attest a loss limited to the exact losing stream.
-// Separate browser tabs have no such guarantee. Omit the proof in that case.
+// One synchronous display domain, one generation. A source verdict alone
+// cannot authorize an exception. Separate tabs must omit coverage.
 type PairProof = {
   A: Coverage
   B: Coverage
-  // The trusted source identifies one loss across its abort and matching notice.
+  // Independently verify the host's loss ID at abort and again at delivery.
   localOnly: (lost: Coverage, event: 'abort' | 'offline' | 'revoke') => symbol | undefined
 }
-export function accountPair(proof?: PairProof) {
-  const hidden = (commit: Commit) => accountPage(commit)
+type Loss = 'offline' | 'revoke'
+type Delivery = {issued: symbol, received?: symbol}
+type Issue = (reason: Loss) => {id: symbol, deliver: (received?: symbol) => void}
+
+// The mounting host owns both sinks and a separate synchronous withdrawal
+// channel. Never obtain the host or its event issuer from the read verifier.
+export function accountPair(roots: {A: Element, B?: Element | null}, proof?: PairProof,
+                            lifetime?: AbortSignal) {
+  const stop = new AbortController()
+  const hidden = (commit: Commit) => createPage(commit,undefined,{
+    stop:stop.signal, lose:()=>stop.abort(),
+  })
   const valid = (p?: Coverage) => p && Number.isSafeInteger(p.epoch) && p.epoch >= 0
     && p.signal instanceof AbortSignal && !p.signal.aborted
+  const {A,B} = roots
+  const ownerDocument = A?.ownerDocument
+  const connected = () => !!ownerDocument && A !== B && A.isConnected && B?.isConnected &&
+    A.ownerDocument === ownerDocument && B.ownerDocument === ownerDocument
   if (!proof || !valid(proof.A) || !valid(proof.B) || proof.A.signal === proof.B.signal
-      || typeof proof.localOnly !== 'function') return {A:hidden, B:hidden}
+      || typeof proof.localOnly !== 'function' || !connected()
+      || !(lifetime instanceof AbortSignal) || lifetime.aborted
+      || lifetime === proof.A.signal || lifetime === proof.B.signal)
+    return {A:hidden, B:hidden, issue:undefined}
 
   // This latch can only remove displays. It never changes either authority,
   // supplies a read grant, or forwards a peer's explicit notice.
-  const stop = new AbortController()
+  lifetime.addEventListener('abort', () => stop.abort(), {once:true})
   const attached = new Set<AbortSignal>()
-  function bind({signal,epoch}: Coverage) {
+  const issue: Partial<Record<'A' | 'B', Issue>> = {}
+  function bind(name: 'A' | 'B', {signal,epoch}: Coverage) {
+    let current: {id: symbol, reason: Loss} | undefined
     let pendingNotice: symbol | undefined
-    function lose(event: 'abort' | 'offline' | 'revoke', noticeId?: symbol) {
+    function lose(event: 'abort' | Loss, delivery?: Delivery) {
       if (stop.signal.aborted) return
       // Consume before calling out. A standing registration cannot renew it.
       const expected = pendingNotice
       pendingNotice = undefined
+      const issued = current
+      if (event !== 'abort') current = undefined
       try {
         const id = signal.aborted ? proof?.localOnly({signal,epoch},event) : undefined
-        if (typeof id === 'symbol') {
+        if (connected() && issued && id === issued.id) {
           if (event === 'abort') {
             pendingNotice = id
             return
           }
-          if (id === expected && noticeId === expected) return
+          if (delivery && event === issued.reason && id === expected &&
+              delivery.issued === expected && delivery.received === expected) return
         }
       } catch { /* Unknown scope closes the pair. */ }
       stop.abort()
@@ -69,7 +90,7 @@ export function accountPair(proof?: PairProof) {
       if (stop.signal.aborted || signal.aborted) return hidden(commit)
       function pinned() {
         const owner = authority.localCoverage?.()
-        if (owner?.signal === signal && owner.epoch === epoch) return owner
+        if (connected() && owner?.signal === signal && owner.epoch === epoch) return owner
       }
       try {
         if (!attached.has(signal) && pinned()) attached.add(signal)
@@ -77,11 +98,24 @@ export function accountPair(proof?: PairProof) {
       } catch {
         return hidden(commit)
       }
-      return createPage(commit, {...authority, localCoverage: () =>
+      const page = createPage(commit, {...authority, localCoverage: () =>
         attached.size === 2 ? pinned() : undefined}, {stop:stop.signal, lose})
+      const notify = page.clear
+      // Only the host keeps the delivery closure. The verifier sees an ID,
+      // never the capability to identify an unrelated delivery as this one.
+      issue[name] = reason => {
+        const id = Symbol('local loss')
+        current = {id,reason}
+        return {id, deliver(received) {
+          notify(reason,undefined,{issued:id,received})
+        }}
+      }
+      // Browser lifecycle and ordinary notifications cannot present a raw ID.
+      page.clear = (reason,notice) => notify(reason,notice)
+      return page
     }
   }
-  return {A:bind(proof.A), B:bind(proof.B)}
+  return {A:bind('A',proof.A), B:bind('B',proof.B), issue}
 }
 
 // No authority is wired into the offline page. Only the isolated tests supply
@@ -92,7 +126,7 @@ export function accountPage(commit: Commit, authority?: Authority) {
 
 function createPage(commit: Commit, authority?: Authority, pair?: {
   stop: AbortSignal
-  lose: (reason: 'offline' | 'revoke', noticeId?: symbol) => void
+  lose: (reason: Loss, delivery?: Delivery) => void
 }) {
   let active = true
   let epoch = -1
@@ -283,12 +317,12 @@ function createPage(commit: Commit, authority?: Authority, pair?: {
   }
   const stopHere = () => clear('offline')
   pair?.stop.addEventListener('abort', stopHere, {once:true})
-  function notify(reason: Parameters<typeof clear>[0], notice?: Coverage, noticeId?: symbol) {
+  function notify(reason: Parameters<typeof clear>[0], notice?: Coverage, delivery?: Delivery) {
     if (pair && (reason === 'offline' || reason === 'revoke')) {
       // The caller commits its own label exactly once. The latch withdraws
       // the peer synchronously even if neither underlying signal has aborted.
       pair.stop.removeEventListener('abort', stopHere)
-      pair.lose(reason,noticeId)
+      pair.lose(reason,delivery)
     }
     clear(reason, notice)
   }
