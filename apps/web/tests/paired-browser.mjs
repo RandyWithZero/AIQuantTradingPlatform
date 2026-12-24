@@ -66,7 +66,8 @@ async function navigation(page,locale,width,inspect) {
       assert.equal(await page.locator(peer+' nav > button').getAttribute('aria-expanded'),'false')
       assert.equal(await page.locator(peer+' nav > div').isVisible(),!narrow)
     }
-    for (const [key,title] of sections) for (const divert of [false,true]) {
+    for (const [key,title] of sections) for (const phase of ['normal','redirect','retry']) {
+      const divert = phase==='redirect'
       const id = prefix+key, opposite = (name==='A'?'peer-':'')+key
       await menu(false)
       if (narrow) {
@@ -85,22 +86,31 @@ async function navigation(page,locale,width,inspect) {
         item.focus()
         if (document.activeElement!==item) throw Error('Button unavailable '+id)
         // Change only this heading's focus destination for one click.
-        if (divert) target.focus = options=>wrong.focus(options)
+        const original = target.focus
+        const own = Object.getOwnPropertyDescriptor(target,'focus')
+        let redirects = 0, actual
+        if (divert) target.focus = options=>{
+          redirects++
+          wrong.focus(options)
+        }
         try {
           item.click()
-          const actual = document.activeElement
-          return {id:actual.id,local:actual===target && local.contains(actual),peer:actual===wrong}
+          actual = document.activeElement
         } finally {
-          if (divert) delete target.focus
+          if (divert && own) Object.defineProperty(target,'focus',own)
+          else if (divert) delete target.focus
         }
+        return {id:actual.id,local:actual===target && local.contains(actual),peer:actual===wrong,
+          redirects,restored:target.focus===original}
       },{root,peer,id,opposite,divert})
       assert.equal(await button.getAttribute('aria-current'),'location')
       assert.equal(await button.getAttribute('aria-controls'),id)
-      assert.deepEqual(focus,{id:divert?opposite:id,local:!divert,peer:divert},locale+' '+width+' '+id)
+      assert.deepEqual(focus,{id:divert?opposite:id,local:!divert,peer:divert,
+        redirects:divert?1:0,restored:true},locale+' '+width+' '+id+' '+phase)
       await menu(false)
       assert.equal(await page.evaluate(()=>document.activeElement.id),focus.id)
       await inspect()
-      console.log(JSON.stringify({locale,width,name,key,divert,expected:id,focus,physical:'BLOCKED'}))
+      console.log(JSON.stringify({locale,width,name,key,phase,divert,expected:id,focus,physical:'BLOCKED'}))
     }
   }
 }
