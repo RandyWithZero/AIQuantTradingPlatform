@@ -49,51 +49,86 @@ export async function roundTrip(page, locale, requests, verify) {
   }
 }
 
+export async function focused(locator) {
+  assert.ok(await locator.evaluate(el=>document.activeElement===el &&
+    getComputedStyle(el).outlineStyle!=='none' && parseFloat(getComputedStyle(el).outlineWidth)>0))
+}
+
 export async function navigate(page, width, shot, name, root = page, prefix = '', inspect) {
-  const url = page.url()
+  const url = page.url(), narrow = width<=960
+  const t = messages(await page.locator('html').getAttribute('lang'))
   const toggle = root.locator('nav > button')
-  const items = root.locator('#'+prefix+'sections button')
-  const narrow = width <= 960
-  const focused = async locator => assert.equal(await locator.evaluate(el =>
-    document.activeElement === el && getComputedStyle(el).outlineStyle !== 'none'),true)
+  const menu = root.locator('nav > div#'+prefix+'sections')
+  const items = menu.locator('button')
   const press = key => page.keyboard.press(key)
-  // Grid callers continue directly from the button that switched language.
-  if (root===page) await root.locator('.languages button').first().focus()
-  if (await root.locator('.languages button').first().evaluate(el=>el===document.activeElement))
+  const labels = {account:'Account snapshot',market:'Market evidence',sources:'Unconnected sources'}
+  let current = 'account'
+  async function checkMenu(open) {
+    assert.equal(await toggle.getAttribute('aria-controls'),prefix+'sections')
+    assert.equal(await toggle.isVisible(),narrow)
+    assert.equal(await toggle.getAttribute('aria-expanded'),String(open))
+    assert.equal(await menu.count(),1)
+    assert.equal(await menu.isVisible(),!narrow || open)
+    for (let i=0; i<3; i++) assert.equal(await items.nth(i).isVisible(),!narrow || open)
+    await inspect?.(open?'open':'closed',current)
+  }
+  // Legacy layouts can start at any section. The grid continues from the
+  // selected language button without searching for a replacement focus.
+  const english = root.locator('.languages button[lang=en]')
+  if (root===page) {
+    for (let i=0; i<8 && !await english.evaluate(el=>el===document.activeElement); i++) await press('Tab')
+  } else if (await root.locator('.languages button[lang=zh-CN]').evaluate(el=>el===document.activeElement)) {
     await press('Tab')
-  await focused(root.locator('.languages button').last())
+  }
+  await focused(english)
   await press('Tab')
-  assert.equal(await toggle.isVisible(),narrow)
   if (narrow) {
+    await checkMenu(false)
     await focused(toggle)
-    assert.equal(await items.first().isVisible(),false)
     await press('Space')
-    assert.equal(await toggle.getAttribute('aria-expanded'),'true')
+    await checkMenu(true)
+    await focused(toggle)
     await press('Tab')
     await focused(items.first())
     await shot(name+'-nav-'+width)
+    await focused(items.first())
     await press('Escape')
     await focused(toggle)
-    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
-    assert.equal(await items.first().isVisible(),false)
-    await inspect?.('escape')
-  } else await focused(items.first())
+    await checkMenu(false)
+  }
   for (const [index,id] of ['market','sources','account'].entries()) {
+    // Shift+Tab from a non-tabbable heading returns to the last visible
+    // navigation control. Escape already returned to the narrow toggle.
+    if (index) await press('Shift+Tab')
     if (narrow) {
-      await toggle.focus()
+      await focused(toggle)
       await press('Enter')
+      await checkMenu(true)
+      await focused(toggle)
       await press('Tab')
-    } else await items.first().focus()
-    const position = (index+1)%3
-    for (let n=0; n<position; n++) await press('Tab')
+    }
+    let position = narrow || !index ? 0 : 2
+    const destination = (index+1)%3
     await focused(items.nth(position))
+    while (position!==destination) {
+      const forward = position<destination
+      await press(forward?'Tab':'Shift+Tab')
+      position += forward?1:-1
+      await focused(items.nth(position))
+    }
+    await checkMenu(narrow)
+    const button = items.nth(destination)
+    assert.equal(await button.getAttribute('aria-controls'),prefix+id)
+    await focused(button)
     await press('Enter')
-    await focused(root.locator('main #'+prefix+id))
+    const title = root.locator('main '+(id==='account'?'h1':'h2')+'#'+prefix+id)
+    await focused(title)
+    assert.equal(await title.innerText(),t(labels[id]))
     assert.equal(await root.locator('nav [aria-current=location]').getAttribute('aria-controls'),prefix+id)
-    assert.equal(await toggle.getAttribute('aria-expanded'),'false')
-    assert.equal(await items.first().isVisible(),!narrow)
     assert.equal(page.url(),url)
-    await inspect?.(id)
+    current = id
+    await checkMenu(false)
+    await focused(title)
   }
   await page.evaluate(() => window.scrollTo(0,0))
 }

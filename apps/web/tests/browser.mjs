@@ -9,7 +9,7 @@ import {keyboard, checkLanguage, layout, preferenceCases, roundTrip, twoPages} f
 import {partial, observation} from './account-cases.mjs'
 import {checkAccountCases} from './account-browser.mjs'
 import {checkPaired} from './paired-browser.mjs'
-import {switchGrid} from './switch-browser.mjs'
+import {gridEvidence,switchGrid} from './switch-browser.mjs'
 
 const vite = process.argv[2] === 'status-vite'
 if (!vite) {
@@ -50,14 +50,58 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
     assert.ok(await row.isVisible(), name)
     assert.ok(await row.locator('h3').isVisible())
     assert.equal(await row.locator('h3').evaluate(el => el.firstChild.textContent),name)
-    assert.deepEqual(await row.locator('span > em').allTextContents(),
-      ['Quote age','Integration test','Feature'].map(t))
-    assert.ok(await row.locator('span:last-child svg[aria-hidden=true]').isVisible())
+    const labels = ['Quote age','Integration test','Feature'].map(t)
+    const glyph = index%2
+      ? 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M5 19 19 5'
+      : 'M8 10l-3 3a5 5 0 0 0 6 6l3-3 M16 14l3-3a5 5 0 0 0-6-6l-3 3 M3 3l18 18'
     const expected = [unit, t(ages[markets[index][0]] ?? 'Missing'), t('Not run'), feature]
-    const actual = await row.evaluate(article => [
-      article.querySelector('h3 small')?.textContent,
-      ...Array.from(article.querySelectorAll(':scope > span'), cell => cell.lastChild?.textContent),
-    ])
+    const actual = await row.evaluate((article,{labels,market,glyph}) => {
+      const compact = innerWidth<=740
+      function visible(node) {
+        const range = document.createRange()
+        range.selectNodeContents(node)
+        const rect = node.nodeType===Node.TEXT_NODE ? range.getBoundingClientRect() : node.getBoundingClientRect()
+        if (rect.width<=1 || rect.height<=1) return false
+        for (let el=node.nodeType===Node.TEXT_NODE?node.parentElement:node; el; el=el.parentElement) {
+          const style = getComputedStyle(el)
+          if (style.visibility!=='visible' || style.opacity==='0' || style.clipPath!=='none' ||
+              style.color==='rgba(0, 0, 0, 0)') return false
+        }
+        return true
+      }
+      const columns = article.parentElement.querySelector('.columns')
+      const cells = [...article.children]
+      if (cells.length!==4 || columns.children.length!==4 || visible(columns)===compact)
+        throw Error('Unexpected market layout')
+      if (!compact) [market,...labels].forEach((label,i)=>{
+        const header = columns.children[i]
+        if (!visible(header) || header.innerText!==label ||
+            Math.abs(header.getBoundingClientRect().left-cells[i].getBoundingClientRect().left)>1)
+          throw Error('Wrong column '+label)
+      })
+      const heading = cells.shift()
+      if (heading.childNodes.length!==2 || !visible(heading.firstChild) || !visible(heading.querySelector('small')))
+        throw Error('Invalid market heading')
+      return [heading.querySelector('small').textContent,...cells.map((cell,i)=>{
+        const label = cell.querySelector(':scope > em')
+        if (!label || label.textContent!==labels[i] || compact && !visible(label))
+          throw Error('Missing label '+labels[i])
+        const children = [...cell.childNodes]
+        if (children.shift()!==label) throw Error('Unexpected prefix '+labels[i])
+        if (i===2) {
+          const icon = children.shift()
+          if (!icon?.matches?.('svg[aria-hidden=true]') || !visible(icon) || icon.children.length!==1 ||
+              !icon.firstElementChild.matches('path') || !visible(icon.firstElementChild) ||
+              getComputedStyle(icon.firstElementChild).stroke==='none' ||
+              icon.firstElementChild.getAttribute('d')!==glyph || icon.textContent!=='')
+            throw Error('Incorrect feature icon')
+        }
+        // Reject even a single extra text node or badge before a missing quote.
+        if (children.length!==1 || children[0].nodeType!==Node.TEXT_NODE || !visible(children[0]))
+          throw Error('Invalid value '+labels[i])
+        return children[0].textContent
+      })]
+    },{labels,market:t('Market'),glyph})
     console.log(JSON.stringify({phase, locale, name, expected, actual}))
     assert.deepEqual(actual, expected, name)
     for (const field of ['h3 small', 'span:nth-of-type(1)', 'span:nth-of-type(2)', 'span:nth-of-type(3)']) {
@@ -66,6 +110,7 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
     assert.doesNotMatch(await row.innerText(), /SYNTH|Pass|通过/i)
   }
 }
+const evidence = gridEvidence(out)
 const browser = await chromium.launch({
   executablePath:process.env.CHROME_PATH,
   env:{HOME:process.env.HOME, PATH:process.env.PATH, LD_LIBRARY_PATH:process.env.CHROME_LIBS || ''},
@@ -75,6 +120,7 @@ try {
   if (vite) assert.equal(browser.version(), '149.0.7827.55')
   await suite('zh-CN')
   await suite('en')
+  evidence.finish()
 } finally {
   await browser.close()
 }
@@ -338,7 +384,7 @@ async function suite(locale) {
       await clean.close()
     }
   }
-  await switchGrid({context,monitor,locale,shot,verifyMarkets,requests:()=>requests,
+  await switchGrid({context,monitor,locale,evidence,verifyMarkets,requests:()=>requests,
     sample:file(sample),harness:file(harness),loaded,initialFiles,harnessFiles})
   await context.close()
   console.log(locale,'local GETs',localGets)
