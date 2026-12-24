@@ -131,7 +131,15 @@ export async function switchGrid({context,monitor,locale,evidence,verifyMarkets,
         assert.equal(tab.url(),url)
         assert.deepEqual(await tab.evaluate(()=>Object.entries(localStorage)),[['quantlab.language',lang]])
         assert.equal(await tab.locator('header').count(),roots.length)
-        if (fresh || !fixture) cleared(id,lang,'No snapshot',await screen(tab))
+        if (fresh || !fixture) {
+          const body = await screen(tab)
+          cleared(id,lang,'No snapshot',body)
+          if (phase==='reload') {
+            // Only change the text projection, as for two adjacent out-of-root blocks.
+            const leak = {...body,text:body.text+['960.00','USD'].join('')}
+            assert.throws(()=>cleared(id,lang,'No snapshot',leak),{code:'ERR_ASSERTION',operator:'doesNotMatch'})
+          }
+        }
         const report = pair && await tab.evaluate(()=>window.observe({event:'inspect'}))
         for (const selector of roots) {
           const root = tab.locator(selector), peer = selector==='#app-peer'
@@ -177,6 +185,7 @@ export async function switchGrid({context,monitor,locale,evidence,verifyMarkets,
         if (phase==='nav') await focused(tab.locator(owner+' nav > div button').first())
         assert.ok(!captures.has(key),key)
         const png = await tab.screenshot({fullPage:true})
+        if (phase==='switched') await focused(language(target))
         assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a',key)
         assert.equal(png.readUInt32BE(16),width,key)
         assert.ok(png.readUInt32BE(20)>=1000,key)
@@ -184,6 +193,15 @@ export async function switchGrid({context,monitor,locale,evidence,verifyMarkets,
         const sha256 = await evidence.record(tab,file,phase,width,png)
         assert.equal(await tab.evaluate(()=>performance.timeOrigin),documentStart)
         await verify(phase)
+        if (phase==='switched') {
+          // Project a jump to the other button without moving real keyboard focus.
+          const check = lang=>assert.equal(lang,target)
+          check(await tab.evaluate(()=>document.activeElement.lang))
+          const jump = await language(locale).getAttribute('lang')
+          assert.equal(jump,locale)
+          assert.throws(()=>check(jump),{code:'ERR_ASSERTION'})
+          await focused(language(target))
+        }
         captures.add(key)
         console.log(JSON.stringify({file,phase,generation,marker,sha256,bytes:png.length,physical:'BLOCKED'}))
       }
@@ -201,7 +219,7 @@ export async function switchGrid({context,monitor,locale,evidence,verifyMarkets,
       await verify('before')
       await select(target)
       await capture(name+'-switched-'+width,'switched')
-      await navigate(tab,width,key=>capture(key,'nav'),name,tab.locator(owner),prefix,verify)
+      await navigate(tab,width,key=>capture(key,'nav'),name,tab.locator(owner),prefix,verify,target)
       await load(true)
       await capture(name+'-reload-'+width,'reload')
       await tab.close()

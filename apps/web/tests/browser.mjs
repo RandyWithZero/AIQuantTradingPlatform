@@ -55,8 +55,20 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
       ? 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M5 19 19 5'
       : 'M8 10l-3 3a5 5 0 0 0 6 6l3-3 M16 14l3-3a5 5 0 0 0-6-6l-3 3 M3 3l18 18'
     const expected = [unit, t(ages[markets[index][0]] ?? 'Missing'), t('Not run'), feature]
-    const actual = await row.evaluate((article,{labels,market,glyph}) => {
+    const actual = await row.evaluate((article,{labels,market,glyph,probe}) => {
       const compact = innerWidth<=740
+      // The fixture uses solid sRGB paint. Do not infer ink from a path box.
+      function painted(color) {
+        if (/^rgb\([\d., ]+\)$/.test(color)) return true
+        const alpha = /^rgba\([\d., ]+, *([\d.]+)\)$/.exec(color)
+        return !!alpha && Number(alpha[1])>0
+      }
+      function hasStroke({strokeWidth,strokeOpacity,stroke}) {
+        return parseFloat(strokeWidth)>0 && parseFloat(strokeOpacity)>0 && painted(stroke)
+      }
+      function directText(label) {
+        return label.childNodes.length===1 && label.firstChild.nodeType===Node.TEXT_NODE
+      }
       function visible(node) {
         const range = document.createRange()
         range.selectNodeContents(node)
@@ -84,24 +96,39 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
         throw Error('Invalid market heading')
       return [heading.querySelector('small').textContent,...cells.map((cell,i)=>{
         const label = cell.querySelector(':scope > em')
-        if (!label || label.textContent!==labels[i] || compact && !visible(label))
+        if (!label || label.textContent!==labels[i] || compact && (!directText(label) ||
+            !visible(label) || !visible(label.firstChild) || !painted(getComputedStyle(label).color) ||
+            !painted(getComputedStyle(label).webkitTextFillColor)))
           throw Error('Missing label '+labels[i])
+        if (compact && probe) {
+          const copy = label.cloneNode(true)
+          const wrapper = document.createElement('b')
+          wrapper.style.opacity = '0'
+          wrapper.append(copy.firstChild)
+          copy.append(wrapper)
+          if (copy.textContent!==labels[i] || directText(copy)) throw Error('Missed wrapped label')
+        }
         const children = [...cell.childNodes]
         if (children.shift()!==label) throw Error('Unexpected prefix '+labels[i])
         if (i===2) {
           const icon = children.shift()
           if (!icon?.matches?.('svg[aria-hidden=true]') || !visible(icon) || icon.children.length!==1 ||
               !icon.firstElementChild.matches('path') || !visible(icon.firstElementChild) ||
-              getComputedStyle(icon.firstElementChild).stroke==='none' ||
               icon.firstElementChild.getAttribute('d')!==glyph || icon.textContent!=='')
             throw Error('Incorrect feature icon')
+          const {strokeWidth,strokeOpacity,stroke} = getComputedStyle(icon.firstElementChild)
+          const paint = {strokeWidth,strokeOpacity,stroke}
+          if (!hasStroke(paint)) throw Error('Invisible feature stroke')
+          if (probe) for (const change of [{strokeWidth:'0px'},{strokeOpacity:'0'},{stroke:'rgba(23, 45, 59, 0)'}]) {
+            if (hasStroke({...paint,...change})) throw Error('Missed invisible stroke '+Object.keys(change)[0])
+          }
         }
         // Reject even a single extra text node or badge before a missing quote.
         if (children.length!==1 || children[0].nodeType!==Node.TEXT_NODE || !visible(children[0]))
           throw Error('Invalid value '+labels[i])
         return children[0].textContent
       })]
-    },{labels,market:t('Market'),glyph})
+    },{labels,market:t('Market'),glyph,probe:phase==='sample-360' || phase==='sample-320'})
     console.log(JSON.stringify({phase, locale, name, expected, actual}))
     assert.deepEqual(actual, expected, name)
     for (const field of ['h3 small', 'span:nth-of-type(1)', 'span:nth-of-type(2)', 'span:nth-of-type(3)']) {

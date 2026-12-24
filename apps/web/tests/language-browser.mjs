@@ -54,7 +54,7 @@ export async function focused(locator) {
     getComputedStyle(el).outlineStyle!=='none' && parseFloat(getComputedStyle(el).outlineWidth)>0))
 }
 
-export async function navigate(page, width, shot, name, root = page, prefix = '', inspect) {
+export async function navigate(page, width, shot, name, root = page, prefix = '', inspect, target) {
   const url = page.url(), narrow = width<=960
   const t = messages(await page.locator('html').getAttribute('lang'))
   const toggle = root.locator('nav > button')
@@ -77,8 +77,10 @@ export async function navigate(page, width, shot, name, root = page, prefix = ''
   const english = root.locator('.languages button[lang=en]')
   if (root===page) {
     for (let i=0; i<8 && !await english.evaluate(el=>el===document.activeElement); i++) await press('Tab')
-  } else if (await root.locator('.languages button[lang=zh-CN]').evaluate(el=>el===document.activeElement)) {
-    await press('Tab')
+  } else {
+    assert.ok(target==='zh-CN' || target==='en')
+    await focused(root.locator('.languages button[lang="'+target+'"]'))
+    if (target==='zh-CN') await press('Tab')
   }
   await focused(english)
   await press('Tab')

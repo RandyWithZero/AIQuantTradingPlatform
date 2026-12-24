@@ -39,9 +39,9 @@ export function cleared(id, locale, label, view) {
   assert.deepEqual(view.fields,[],id)
   assert.deepEqual(view.alerts,[],id)
   assert.equal(view.status,messages(locale)(label),id)
-  // Include CSS-hidden text and text outside the original region.
+  // textContent joins adjacent blocks, so an amount can end immediately before USD.
   assert.doesNotMatch(view.text,
-    /SYNTH|\d+\.\d{2}\b|\d+ shares|NEEDS_REVIEW|Partially filled|Hold reason|Booking batches|FORBIDDEN|部分成交|暂挂原因|入账批次|\d+ 股|Not provided|未提供|Account values|账户数据/,id)
+    /SYNTH|\d+\.\d{2}|\d+ shares|NEEDS_REVIEW|Partially filled|Hold reason|Booking batches|FORBIDDEN|部分成交|暂挂原因|入账批次|\d+ 股|Not provided|未提供|Account values|账户数据/,id)
   assert.equal(view.text.split('HOLD').length-1,label === 'HOLD · Read failed' ? 1 : 0,id+' HOLD')
   if (label === 'HOLD · Read failed') assert.doesNotMatch(view.text,/Read denied|拒绝读取/,id)
   if (label === 'Read denied') assert.doesNotMatch(view.text,/Read failed|读取失败/,id)
