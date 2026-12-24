@@ -9,6 +9,7 @@ import {observation} from './account-cases.mjs'
 import {checkRows} from './s07-evidence.mjs'
 import {snapshot,cleared} from './screen.mjs'
 import {messages} from './messages.mjs'
+import {checkEntry} from './entry.mjs'
 
 function marketRows(output) {
   return [...output.matchAll(/<article aria-label="([^"]+)">(.*?)<\/article>/g)].map(([,name,row])=>{
@@ -109,18 +110,21 @@ export function checkCombination(markup,project) {
 
 function run(markup,project,requests) {
   sample(markup,project)
+  checkEntry(markup,project,marketRows,requests)
   const interrupted='Stale · Read interrupted'
   function open(clock,locale,make=accountPage,f=recoveryFixture(clock)) {
     const history = []
+    const trace = []
     let guardPage, view, deadline, schedules = 0, binding
     const page = make((state,guard,origin)=>{
+      trace.push('commit')
       guardPage=guard
       const output = markup(state,locale,guard)
       binding=f.binding(state,origin)
       view = {...project(output),locale,rows:marketRows(output)}
       view.values = view.books.length
       history.push({view,binding})
-    },{...f.authority,schedule(delay){
+    },{...f.authority,now(){trace.push('check');return f.authority.now()},schedule(delay){
       deadline = clock.now+delay
       schedules++
       return ()=>{}
@@ -131,8 +135,13 @@ function run(markup,project,requests) {
       stats:()=>[history.length,f.calls.starts,f.watermark(),deadline,schedules,requests(),binding],
       get binding(){return binding},
       toggle(){
+        const before = [deadline,schedules,f.calls.starts,f.calls.checks,requests()]
+        const visible = !!binding
+        trace.length = 0
         locale = locale==='en'?'zh-CN':'en'
         page.repaint()
+        assert.deepEqual(trace,visible?['check','commit']:['commit'])
+        assert.deepEqual([deadline,schedules,f.calls.starts,f.calls.checks,requests()],before)
       },
       show(id='H2') {
         const before=[f.calls.starts,f.calls.checks,f.calls.deletes.length]
@@ -172,7 +181,7 @@ function run(markup,project,requests) {
     const doc = {}
     const mounts = {A:{ownerDocument:doc,isConnected:true},
       B:{ownerDocument:scope==='crossTab'?{}:doc,isConnected:true}}
-    const host = new AbortController()
+    const host = new AbortController(), removal = new AbortController()
     const lifetime = scope==='sourceOnly'?undefined:scope==='sharedSignal'?owners.A.signal:host.signal
     const returns = []
     const pair = accountPair(mounts,scope==='unproven' ? undefined : {...owners,localOnly:(lost,event)=>{
@@ -185,7 +194,7 @@ function run(markup,project,requests) {
         returns.push(result)
         return result
       }
-    }},lifetime)
+    }},{lifetime,beforeDetach:(a,b)=>a===mounts.A && b===mounts.B ? removal.signal : undefined})
     const pages = {A:open(clock,locale,pair.A,a),B:open(clock,other,pair.B,b)}
     const early = pages[first], late = pages[second]
     const keep = scope==='local' || scope==='local7'
@@ -402,6 +411,22 @@ function run(markup,project,requests) {
       }
     }
     console.log('L06',locale,'four rows and residue checked')
+    {
+      const clock = {now:10}
+      const here = open(clock,locale), peer = open({now:11},other)
+      here.show()
+      peer.show()
+      peer.f.clock.now = 1009 // Peer cutoff is 1010.
+      const still = peer.stats()
+      clock.now = 1009 // Equality, without timer delivery. Only here changes.
+      const count = here.stats()[0]
+      here.toggle()
+      assert.equal(here.stats()[0],count+1)
+      here.expect(false,'Stale · Read no longer verified')
+      assert.equal(here.binding,null)
+      assert.deepEqual(peer.stats(),still)
+      peer.expect(true)
+    }
     for (const id of ['H2','P2']) {
       const here = open({now:10},locale), peer = open({now:10},other)
       if (id==='P2') here.f.session.role = 'AUDITOR'
@@ -409,7 +434,11 @@ function run(markup,project,requests) {
       peer.show()
       const before = here.stats().slice(1), still = peer.stats(), original = peer.view
       for (const next of [locale,other,locale]) {
-        if(here.view.locale!==next) here.toggle()
+        if(here.view.locale!==next) {
+          const count = here.stats()[0]
+          here.toggle()
+          assert.equal(here.stats()[0],count+1)
+        }
         const inspect=()=>{
           snapshot(id,next,here.view)
           assert.deepEqual(here.stats().slice(1),before)

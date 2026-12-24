@@ -36,11 +36,16 @@ type PairProof = {
 type Loss = 'offline' | 'revoke'
 type Delivery = {issued: symbol, received?: symbol}
 type Issue = (reason: Loss) => {id: symbol, deliver: (received?: symbol) => void}
+type Host = {
+  lifetime: AbortSignal
+  // The owner must withdraw synchronously BEFORE either root can be removed.
+  // A DOM observation after removal cannot supply this contract.
+  beforeDetach: (a: Element, b: Element) => AbortSignal | undefined
+}
 
 // The mounting host owns both sinks and a separate synchronous withdrawal
 // channel. Never obtain the host or its event issuer from the read verifier.
-export function accountPair(roots: {A: Element, B?: Element | null}, proof?: PairProof,
-                            lifetime?: AbortSignal) {
+export function accountPair(roots: {A: Element, B?: Element | null}, proof?: PairProof, host?: Host) {
   const stop = new AbortController()
   const hidden = (commit: Commit) => createPage(commit,undefined,{
     stop:stop.signal, lose:()=>stop.abort(),
@@ -48,18 +53,30 @@ export function accountPair(roots: {A: Element, B?: Element | null}, proof?: Pai
   const valid = (p?: Coverage) => p && Number.isSafeInteger(p.epoch) && p.epoch >= 0
     && p.signal instanceof AbortSignal && !p.signal.aborted
   const {A,B} = roots
+  const lifetime = host?.lifetime
+  const denied = {A:hidden, B:hidden, issue:undefined, closed:stop.signal}
   const ownerDocument = A?.ownerDocument
   const connected = () => !!ownerDocument && A !== B && A.isConnected && B?.isConnected &&
     A.ownerDocument === ownerDocument && B.ownerDocument === ownerDocument
-  if (!proof || !valid(proof.A) || !valid(proof.B) || proof.A.signal === proof.B.signal
+  if (!host || !B || !proof || !valid(proof.A) || !valid(proof.B) || proof.A.signal === proof.B.signal
       || typeof proof.localOnly !== 'function' || !connected()
       || !(lifetime instanceof AbortSignal) || lifetime.aborted
       || lifetime === proof.A.signal || lifetime === proof.B.signal)
-    return {A:hidden, B:hidden, issue:undefined}
+    return denied
+
+  let removal: AbortSignal | undefined
+  try {
+    removal = host.beforeDetach(A,B)
+  } catch {
+    return denied
+  }
+  if (!(removal instanceof AbortSignal) || removal.aborted || lifetime.aborted || !connected()
+      || removal === proof.A.signal || removal === proof.B.signal) return denied
 
   // This latch can only remove displays. It never changes either authority,
   // supplies a read grant, or forwards a peer's explicit notice.
   lifetime.addEventListener('abort', () => stop.abort(), {once:true})
+  removal.addEventListener('abort', () => stop.abort(), {once:true})
   const attached = new Set<AbortSignal>()
   const issue: Partial<Record<'A' | 'B', Issue>> = {}
   function bind(name: 'A' | 'B', {signal,epoch}: Coverage) {
@@ -115,7 +132,7 @@ export function accountPair(roots: {A: Element, B?: Element | null}, proof?: Pai
       return page
     }
   }
-  return {A:bind('A',proof.A), B:bind('B',proof.B), issue}
+  return {A:bind('A',proof.A), B:bind('B',proof.B), issue, closed:stop.signal}
 }
 
 // No authority is wired into the offline page. Only the isolated tests supply
