@@ -13,18 +13,42 @@ function authorized(session, now) {
 }
 
 export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')}) {
-  const session = {
+  // Only the synthetic source can guarantee synchronous loss notification.
+  // Each page owns its own source. A change also voids an in-flight proof.
+  let continuity = new AbortController(), withdrawnThrough = -1
+  function coverage() {
+    if (session.epoch <= withdrawnThrough) return
+    if (continuity.signal.aborted) continuity = new AbortController()
+    return {epoch:session.epoch, signal:continuity.signal}
+  }
+  const session = new Proxy({
     subject:'synthetic-viewer', epoch:1, scope:'SIMULATOR/A', role:'VIEWER',
     permission:'account:read', allowed:true, expires:clock.now+60000, clearBound:1,
-  }
+  }, {
+    set(target, field, value) {
+      const previous = target[field]
+      target[field] = value
+      if (field === 'allowed' && value !== true) withdrawnThrough = Math.max(withdrawnThrough,target.epoch)
+      // A longer session cannot move the deadline of a previously bound read.
+      const extension = field === 'expires' && integer(value) && value > previous
+      if (previous !== value && !extension) continuity.abort()
+      return true
+    },
+    deleteProperty(target, field) {
+      delete target[field]
+      continuity.abort()
+      return true
+    },
+  })
   // A known point on a single full-snapshot stream, never derived from batches.
   let last = {watermark:40, asOf:clock.now-1}
   const receipts = new WeakMap()
   let request
 
-  const startCheck = () => {
+  const startCheck = proof => {
+    const {signal} = continuity
     const started = clock.now
-    const principal = structuredClone(session)
+    const principal = structuredClone({...session})
     const ticket = Symbol()
     request = ticket
     const current = () => authorized(principal, started) && authorized(session, clock.now)
@@ -35,6 +59,7 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
     return response => {
       const receipt = receipts.get(response)
       receipts.delete(response)
+      if (proof && (proof.signal !== signal || proof.epoch !== principal.epoch)) return
       if (!receipt || receipt.ticket !== ticket || !current()
           || receipt.payload !== JSON.stringify(response)
           || receipt.subject !== principal.subject || receipt.epoch !== principal.epoch
@@ -49,7 +74,7 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
       const {clearBound} = session
       if (!valid() || !integer(clearBound) || clock.now+clearBound >= deadline) return
       last = {watermark:receipt.watermark, asOf:receipt.asOf}
-      return {valid, deadline, clearBound}
+      return {valid, deadline, clearBound, signal}
     }
   }
 
@@ -68,5 +93,5 @@ export function recoveryFixture(clock = {now: Date.parse('2026-01-05T14:30:00Z')
     const check = startCheck()
     return response => check(response)?.valid
   })
-  return {reader, authority:{startCheck, now:() => clock.now}, session, clock, attest}
+  return {reader, authority:{startCheck, coverage, now:() => clock.now}, session, clock, attest}
 }
