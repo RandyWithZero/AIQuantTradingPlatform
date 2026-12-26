@@ -76,8 +76,21 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
         if (rect.width<=1 || rect.height<=1) return false
         for (let el=node.nodeType===Node.TEXT_NODE?node.parentElement:node; el; el=el.parentElement) {
           const style = getComputedStyle(el)
-          if (style.visibility!=='visible' || style.opacity==='0' || style.clipPath!=='none' ||
-              style.color==='rgba(0, 0, 0, 0)') return false
+          if (style.visibility!=='visible' || style.opacity==='0' || style.clipPath!=='none') return false
+        }
+        return true
+      }
+      function hasInk({color,webkitTextFillColor}) {
+        return painted(color) && painted(webkitTextFillColor)
+      }
+      function visibleText(node) {
+        if (node.nodeType!==Node.TEXT_NODE || !visible(node)) return false
+        // Resolve inheritance at the text owner. A sibling SVG can still have a visible stroke.
+        const {color,webkitTextFillColor} = getComputedStyle(node.parentElement)
+        const ink = {color,webkitTextFillColor}
+        if (!hasInk(ink)) return false
+        if (probe) for (const change of [{color:'rgba(23, 45, 59, 0)'},{webkitTextFillColor:'rgba(80, 100, 116, 0)'}]) {
+          if (hasInk({...ink,...change})) throw Error('Missed invisible text '+Object.keys(change)[0])
         }
         return true
       }
@@ -87,18 +100,19 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
         throw Error('Unexpected market layout')
       if (!compact) [market,...labels].forEach((label,i)=>{
         const header = columns.children[i]
-        if (!visible(header) || header.innerText!==label ||
+        if (!visible(header) || !directText(header) || !visibleText(header.firstChild) || header.innerText!==label ||
             Math.abs(header.getBoundingClientRect().left-cells[i].getBoundingClientRect().left)>1)
           throw Error('Wrong column '+label)
       })
       const heading = cells.shift()
-      if (heading.childNodes.length!==2 || !visible(heading.firstChild) || !visible(heading.querySelector('small')))
+      const unit = heading.querySelector(':scope > small')
+      if (heading.childNodes.length!==2 || !visibleText(heading.firstChild) ||
+          !unit || !visible(unit) || ![...unit.childNodes].every(visibleText))
         throw Error('Invalid market heading')
-      return [heading.querySelector('small').textContent,...cells.map((cell,i)=>{
+      return [unit.textContent,...cells.map((cell,i)=>{
         const label = cell.querySelector(':scope > em')
         if (!label || label.textContent!==labels[i] || compact && (!directText(label) ||
-            !visible(label) || !visible(label.firstChild) || !painted(getComputedStyle(label).color) ||
-            !painted(getComputedStyle(label).webkitTextFillColor)))
+            !visible(label) || !visibleText(label.firstChild)))
           throw Error('Missing label '+labels[i])
         if (compact && probe) {
           const copy = label.cloneNode(true)
@@ -124,11 +138,11 @@ async function verifyMarkets(page, phase, locale, ages = {}) {
           }
         }
         // Reject even a single extra text node or badge before a missing quote.
-        if (children.length!==1 || children[0].nodeType!==Node.TEXT_NODE || !visible(children[0]))
+        if (children.length!==1 || !visibleText(children[0]))
           throw Error('Invalid value '+labels[i])
         return children[0].textContent
       })]
-    },{labels,market:t('Market'),glyph,probe:phase==='sample-360' || phase==='sample-320'})
+    },{labels,market:t('Market'),glyph,probe:['sample-1280','sample-360','sample-320'].includes(phase)})
     console.log(JSON.stringify({phase, locale, name, expected, actual}))
     assert.deepEqual(actual, expected, name)
     for (const field of ['h3 small', 'span:nth-of-type(1)', 'span:nth-of-type(2)', 'span:nth-of-type(3)']) {
