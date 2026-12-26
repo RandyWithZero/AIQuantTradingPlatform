@@ -118,6 +118,7 @@ async function navigation(page,locale,width,inspect) {
 export async function checkPaired(page,sample,harness,initial,requests) {
   await scenario('unproven','A')
   await scenario('hiddenAtMount','A')
+  await scenario('hiddenAtMount','B')
   for (const first of names) {
     await scenario('freeze',first)
     for (const early of ['offline','revoke']) for (const late of ['offline','revoke'])
