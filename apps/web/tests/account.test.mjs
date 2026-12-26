@@ -139,8 +139,8 @@ test('S07 · no trusted bound, exhausted margin or failed alarm never publishes'
     f.authority.schedule = () => { attempts++; throw new Error('alarm unavailable') }
     // A proof returned by a verifier must also pass the page boundary.
     const start = f.authority.startCheck
-    f.authority.startCheck = () => {
-      const check = start()
+    f.authority.startCheck = proof => {
+      const check = start(proof)
       return response => ({...check(response), clearBound:bound})
     }
     const page = accountPage(state => frames.push(state), f.authority)
