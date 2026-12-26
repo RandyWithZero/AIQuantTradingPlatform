@@ -362,12 +362,16 @@ async function suite(locale) {
     [-1,-1,'Future timestamp / Expired'],[undefined,undefined,'Missing / Unknown'],
   ]) {
     await send(partial,'read',{now,asOf:age===undefined ? undefined:now-age,expires:delta===undefined ? undefined:now+delta})
+    assert.equal(await page.locator('aside').getAttribute('aria-label'),t('Synthetic timing'))
     await page.getByText(label.split(' / ').map(t).join(' / '),{exact:true}).waitFor()
     assert.equal(await page.locator('time').innerText(),locale === 'en'
       ? 'January 5, 2026 at 14:30:00.000 UTC' : '2026年1月5日 14:30:00.000 UTC')
     if (age === 4999) await shot('timing')
     console.log('PASS S15/S16',label)
   }
+  await send(partial,'read',{asOf:now,expires:now+1})
+  assert.equal(await page.locator('aside p').textContent(),t('Unknown')+' / '+t('Unknown'))
+  assert.equal(await page.locator('aside time').textContent(),t('Unknown'))
   const vectors = [
     [4999,'Within window'], [5000,'Expired'], [-1,'Future timestamp'], [undefined,'Missing'],
   ]
@@ -379,8 +383,19 @@ async function suite(locale) {
       ages[name] = label
     })
     await page.evaluate(args => window.observe(args), {input:partial,clock:{now, quotes}})
+    await checkTimingCleared()
     await checkMarkets(page, 'S15 rotation '+round, ages)
-    await switchBack(lang => checkMarkets(page,'S15 switch '+round,ages,lang))
+    await switchBack(async lang => {
+      await checkTimingCleared()
+      await checkMarkets(page,'S15 switch '+round,ages,lang)
+    })
+  }
+  async function checkTimingCleared() {
+    assert.equal(await page.locator('aside, time, [aria-label="Synthetic timing"], [aria-label="合成时序"]').count(),0)
+    // Include text outside the root and across nodes. Signals legitimately say Unknown.
+    const text = (await page.locator('body').textContent()).replace(/\s+/g,'')
+    assert.doesNotMatch(text,/Synthetictiming|合成时序|January5,2026|2026年1月5日|14:30:00\.000|Beforeexpiry|未到期/)
+    assert.doesNotMatch(text,/(?:Withinwindow|Expired|Futuretimestamp|Missing|Unknown|有效期内|已过期|未来时点|无行情|未知)\/(?:Expired|Unknown|已过期|未知)/)
   }
   await checkAccountCases({page, send, checkMarkets, shot, locale, t, switchBack,
     layout:checkLayout, requests:() => requests,

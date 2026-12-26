@@ -26,6 +26,7 @@ export function checkEntry(markup,project,marketRows,requests) {
   const previous = [globalThis.window,globalThis.document]
   try {
     for (const initial of ['zh-CN','en']) {
+      scenario(initial,'hiddenAtMount')
       for (const mode of ['noGuardA','noGuardB','detached','expiry','removeA','removeB','AB','BA','deniedA','deniedB',...boundaries])
         scenario(initial,mode)
       for (const n of names) {
@@ -46,7 +47,7 @@ export function checkEntry(markup,project,marketRows,requests) {
       getItem:()=>stored,setItem:(_,value)=>{stored=value},
     }})
     const doc = globalThis.document = Object.assign(new EventTarget(),{
-      visibilityState:'visible',documentElement:{},
+      visibilityState:mode==='hiddenAtMount'?'hidden':'visible',documentElement:{},
       getElementById:id=>id==='app'?roots.A:id==='app-peer'?roots.B:null,
     })
     const roots = {A:{ownerDocument:doc,isConnected:true},B:{ownerDocument:doc,isConnected:mode!=='detached'}}
@@ -117,6 +118,33 @@ export function checkEntry(markup,project,marketRows,requests) {
       assert.equal(tickets[n].epoch,k===41?1:2)
       assert.equal(f[n].has(receipt),false)
       assert.equal(current(n).binding,tickets[n])
+    }
+    if (mode==='hiddenAtMount') {
+      assert.deepEqual(counts(),[2,2])
+      for (const n of names) {
+        cleared(n,initial,blank,calls[n][0].view)
+        assert.equal(calls[n][0].binding,null)
+        assert.equal(entry.pages[n].begin(),undefined)
+      }
+      inspect('initial suspension',{A:lost,B:lost})
+      switchBoth(lost)
+      doc.visibilityState = 'visible'
+      doc.dispatchEvent(new Event('resume')) // No preceding freeze.
+      assert.deepEqual(counts(),[3,3])
+      for (const n of names) assert.equal(entry.pages[n].begin(),undefined)
+      doc.dispatchEvent(new Event('visibilitychange'))
+      assert.deepEqual(counts(),[4,4])
+      inspect('visible before fresh reads',{A:lost,B:lost})
+      for (const n of names) assert.deepEqual([f[n].calls.starts,f[n].calls.checks,due[n]],[0,0,[]])
+      read('A',41)
+      assert.deepEqual(counts(),[6,4])
+      assert.deepEqual([f.B.calls.starts,f.B.calls.checks,due.B],[0,0,[]])
+      inspect('only A verified',{A:full,B:lost})
+      read('B',41)
+      assert.deepEqual(counts(),[6,6])
+      assert.deepEqual(due,{A:[1009],B:[1009]})
+      inspect('both verified',{A:full,B:full})
+      return
     }
     assert.deepEqual(counts(),[1,1])
     inspect('initial',{A:blank,B:blank})

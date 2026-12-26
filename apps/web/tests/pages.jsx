@@ -520,3 +520,93 @@ for (const initial of ['zh-CN','en']) {
 
 checkNavigation(markup,project)
 checkCombination(markup,project)
+
+// Neither the resource inventory nor six identical Unknown values verify
+// where a translation was rendered.
+for (const initial of ['zh-CN','en']) {
+  const other = initial === 'en' ? 'zh-CN' : 'en'
+  const t = messages(initial)
+  const blank = checkCopy({label:'No snapshot'},initial)
+  const signals = blank.match(/<dl class="signals">(.*?)<\/dl>/)[1]
+  assert.deepEqual([...signals.matchAll(/<dt>([^<]*)<\/dt><dd>([^<]*)<\/dd>/g)]
+    .map(([,name,value])=>[name,value]).sort(),
+    ['Broker link','Risk usage','Kill switch','Last reconciliation','Order timeline','Authorization expiry']
+      .map(key=>[t(key),t('Unknown')]).sort())
+  assert.ok(blank.includes('<span>'+t('LOCAL_SIM · Synthetic sample')+'</span>'))
+  assert.ok(blank.includes('<footer>'+t('Offline sample · v1.0.0 · Live trading and options disabled')+'</footer>'))
+
+  // A successful write may still fail its first read-back. A later verified
+  // write must remove the warning in both languages.
+  let stored = initial, failRead = false
+  const pref = languagePreference(()=>({
+    getItem() { if (failRead) throw Error('read-back'); return stored },
+    setItem(_,value) { stored = value },
+  }))
+  for (const lang of [other,initial]) {
+    failRead = lang === other
+    pref.select(lang)
+    assert.deepEqual([stored,pref.locale,pref.unavailable],[lang,lang,failRead])
+    const html = markup({label:'No snapshot'},pref.locale,()=>{},pref.unavailable)
+    const header = html.match(/<header>(.*?)<\/header>/)[1]
+    assert.deepEqual([...header.matchAll(/<small>([^<]*)<\/small>/g)].map(m=>m[1]),
+      failRead ? [messages(lang)('Language preference cannot be saved')] : [])
+  }
+
+  // Additional valid currency and holds, outside the frozen GET captures.
+  const hold503 = {...partial,code:503,body:{detail:'HOLD'}}
+  for (const [hold,error,label] of [
+    [null,null,'Invalid snapshot'],
+    ['ALIAS_CONFLICT',{...hold503,read:undefined},'Read denied'],
+    ['EXECUTION_CONFLICT',{...hold503,source:'OTHER'},'Invalid source or scope'],
+    ['LIMIT_EXCEEDED',{...hold503,body:null},'Read failed'],
+    ['CORRECTION_CONFLICT',{...hold503,body:{detail:'OTHER'}},'Read failed'],
+    ['UNKNOWN_EXECUTION',{...partial,cache:null},'Invalid snapshot'],
+    ['RECONCILE_REQUIRED',{...hold503,path:partial.path+'/audit'},'Invalid source or scope'],
+  ]) {
+    const f = recoveryFixture({now:10})
+    let view, binding, lang = initial, commits = 0, arms = 0
+    const page = accountPage((state,guard,origin)=>{
+      view = project(markup(state,lang,guard))
+      binding = f.binding(state,origin)
+      commits++
+    },{...f.authority,schedule() { arms++; return ()=>{} }})
+    const late = page.begin()
+    const pending = f.attest(observation('P1'))
+    const input = observation('P1')
+    input.body.hold = hold
+    input.body.cash.EUR = '87.60'
+    page.begin()(f.attest(input))
+    for (const next of [initial,other,initial]) {
+      if (next !== lang) { lang = next; page.repaint() }
+      const copy = messages(lang)
+      const reason = copy('Hold reason · {reason}').replace('{reason}',hold ?? copy('None reported'))
+      assert.equal(binding,f.ticket(input))
+      assert.equal(view.status,copy('Verified synthetic snapshot'))
+      assert.deepEqual(view.fields.filter(([key])=>key.startsWith('EUR')),
+        [[copy('{currency} cash').replace('{currency}','EUR'),'87.60']])
+      assert.deepEqual(view.alerts,hold ? [reason] : [])
+      assert.equal(view.text.split(reason).length,2)
+      assert.ok(view.text.includes(copy('FX time unknown · No combined valuation · SYNTH has no market assignment')))
+    }
+    function empty(expected) {
+      cleared(hold ?? 'no hold',lang,expected,view)
+      assert.equal(binding,null)
+      assert.doesNotMatch(view.text,/EUR|None reported|未报告/)
+      if (hold) assert.ok(!view.text.includes(hold))
+    }
+    const finish = page.begin()
+    empty('Awaiting snapshot')
+    finish(error)
+    empty(label)
+    for (const next of [other,initial]) {
+      lang = next
+      page.repaint()
+      empty(label)
+      const before = commits
+      late(pending)
+      assert.equal(commits,before)
+      empty(label)
+      assert.deepEqual([f.calls.starts,f.calls.checks,f.watermark(),arms],[3,1,41,1])
+    }
+  }
+}
