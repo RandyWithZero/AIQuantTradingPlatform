@@ -1,3 +1,4 @@
+import {pageLanguage, translate, utcTime} from '../src/locale.ts'
 // Test bundle only. A new page creates a new scenario, never a recovery.
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
@@ -13,12 +14,27 @@ const fixture = ['#synthetic','#auditor'].includes(location.hash)
 if (fixture) fixture.session.clearBound = 100
 if (fixture && location.hash === '#auditor') fixture.session.role = 'AUDITOR'
 let commits = 0
-const page = fixture && accountPage(state => {
-  flushSync(() => root.render(<Status state={state}/>))
+const language = pageLanguage(() => page ? page.repaint() : renderFixture())
+const page = fixture && accountPage((state, beforeNavigate) => {
+  flushSync(() => root.render(<Status state={state} language={language} beforeNavigate={beforeNavigate}/>))
   commits++
 }, fixture.authority)
 if (page) bindPage(page, window, document)
 const reader = createReader()
+let vector
+function renderFixture() {
+  const {timing, clock} = vector ?? {}
+  const locale = language.preference.locale
+  const t = key => translate(locale, key)
+  flushSync(() => root.render(<>
+    <Status state={reader.current()} clock={clock} language={language} beforeNavigate={renderFixture}/>
+    {timing && <aside aria-label={t('Synthetic timing')}>
+      <p>{t(quoteAge(timing.now, timing.asOf))} / {t(expiry(timing.now, timing.expires))}</p>
+      <time>{utcTime(locale, timing.now)}</time>
+    </aside>}
+  </>))
+}
+if (!page) renderFixture()
 let late
 let callbackCalls = 0
 window.observe = async ({event, input, timing, clock}) => {
@@ -51,7 +67,7 @@ window.observe = async ({event, input, timing, clock}) => {
       if (event === 'deliver-pending') {
         return {
           calls:callbackCalls-prior, total:callbackCalls, commits:commits-before,
-          values:!!document.querySelector('[aria-label="Account values"]'),
+          values:!!document.querySelector('.book'),
           alert:!!document.querySelector('[role="alert"]'),
         }
       }
@@ -72,11 +88,7 @@ window.observe = async ({event, input, timing, clock}) => {
   else if (event === 'start') late = reader.begin()
   else if (event === 'late') late(input)
   else reader.begin()(input)
-  root.render(<>
-    <Status state={reader.current()} clock={clock}/>
-    {timing && <aside aria-label="Synthetic timing">
-      {quoteAge(timing.now, timing.asOf)} / {expiry(timing.now, timing.expires)}
-    </aside>}
-  </>)
+  vector = {timing, clock}
+  renderFixture()
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 }

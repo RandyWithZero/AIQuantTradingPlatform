@@ -16,9 +16,11 @@ const scheduleExpiry: Schedule = (delay, expire) => {
   return () => clearTimeout(timer)
 }
 
+type Commit = (state: Display, beforeNavigate: () => void) => void
+
 // No authority is wired into the offline page. Only the isolated tests supply
 // a verifier. A blank first render is mandatory even when a prior K is known.
-export function accountPage(commit: (state: Display) => void, authority?: Authority) {
+export function accountPage(commit: Commit, authority?: Authority) {
   let active = true
   let pending: symbol | undefined
   let armed: symbol | undefined
@@ -63,10 +65,18 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
     }
   })
 
-  function paint() {
+  // A timer or revocation notice may still be queued. Withdraw an invalid
+  // display synchronously, without starting a read or moving the deadline.
+  function beforeNavigate() {
     const state = reader.current()
+    if (armed !== undefined && !state.snapshot) publish(state)
+  }
+  function publish(state: Display) {
     if (!state.snapshot) disarm()
-    commit(state)
+    commit(state, beforeNavigate)
+  }
+  function paint() {
+    publish(reader.current())
   }
   function clear(reason: 'offline' | 'revoke' | 'suspend' | 'restore' | 'expiry') {
     if (reason === 'suspend') active = false
@@ -80,6 +90,7 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
 
   return {
     clear,
+    repaint: paint,
     begin() {
       if (!active || !authority) return
       const token = pending = Symbol()
