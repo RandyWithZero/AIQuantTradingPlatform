@@ -4,7 +4,13 @@ import {recoveryFixture} from './recovery-fixture.mjs'
 
 // Isolated harness only. The host owns both roots for this scenario. No
 // request, authority, grant or response can be supplied by the caller.
-export function mountSyntheticPair(proven) {
+export function mountSyntheticPair(proven,initiallyHidden=false) {
+  // A synthetic visibility input before bindPage, not a background tab.
+  if (initiallyHidden) {
+    if (document.visibilityState!=='visible' || Object.hasOwn(document,'visibilityState'))
+      throw Error('Expected an unmodified visible document')
+    Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'})
+  }
   const a = document.getElementById('app')
   const b = document.createElement('div')
   b.id = 'app-peer'
@@ -24,6 +30,15 @@ export function mountSyntheticPair(proven) {
   const entry = mountStatus({A:f.A.authority,B:f.B.authority},proof(),owner,(n,state,origin)=>{
     commits[n]++
     binding[n] = f[n].binding(state,origin)
+    if (initiallyHidden && commits[n]===1) {
+      const root = n==='A'?a:b
+      const blank = document.documentElement.lang==='en'?'No snapshot':'暂无快照'
+      if (state.label!=='No snapshot' || binding[n]!==null ||
+          root.querySelector('[role=status]')?.textContent!==blank ||
+          root.querySelector('.book,[role=alert],.cash,.position') ||
+          /SYNTH|NEEDS_REVIEW|\d+\.\d{2}/.test(root.textContent))
+        throw Error('Populated first commit '+n)
+    }
   })
   function report(n) {
     const {starts,checks,deletes} = f[n].calls

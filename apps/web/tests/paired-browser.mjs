@@ -10,7 +10,7 @@ const labels = {N:'No snapshot',I:'Stale · Read interrupted',D:'Read denied'}
 function dispatch({event,name,locale}) {
   const roots = {A:document.getElementById('app'),B:document.getElementById('app-peer')}
   let action = event
-  if (event==='freeze' || event==='resume') {
+  if (event==='freeze' || event==='resume' || event==='visibilitychange') {
     document.dispatchEvent(new Event(event))
     action = 'inspect'
   } else if (event==='switch') {
@@ -117,6 +117,7 @@ async function navigation(page,locale,width,inspect) {
 
 export async function checkPaired(page,sample,harness,initial,requests) {
   await scenario('unproven','A')
+  await scenario('hiddenAtMount','A')
   for (const first of names) {
     await scenario('freeze',first)
     for (const early of ['offline','revoke']) for (const late of ['offline','revoke'])
@@ -137,7 +138,8 @@ export async function checkPaired(page,sample,harness,initial,requests) {
     const second = first==='A'?'B':'A'
     // Force a fresh document even when only the hash would change.
     await page.goto(sample,{waitUntil:'load'})
-    await page.goto(harness+(mode==='unproven'?'#paired-unproven':'#paired'),{waitUntil:'load'})
+    const hidden = mode==='hiddenAtMount'
+    await page.goto(harness+(hidden?'#paired-hidden':mode==='unproven'?'#paired-unproven':'#paired'),{waitUntil:'load'})
     const baseline = requests(), id = [initial,mode,first,late??width].join('/')
     const commits = {A:1,B:1}, reads = {A:0,B:0}, state = {A:'N',B:'N'}
     let locale = initial
@@ -173,6 +175,31 @@ export async function checkPaired(page,sample,harness,initial,requests) {
       reads[n]++
       state[n]='H'
       await check('read',n,true)
+    }
+    if (hidden) {
+      both('I')
+      await check('inspect')
+      for (const n of names) await check('read',n,false)
+      locale = initial==='en'?'zh-CN':'en'
+      await page.locator('#app .languages button[lang="'+locale+'"]').click()
+      both()
+      await check('inspect')
+      assert.equal(await page.evaluate(()=>{
+        if (document.visibilityState!=='hidden') throw Error('Missing hidden input')
+        delete document.visibilityState
+        return document.visibilityState
+      }),'visible')
+      await check('resume') // No freeze. A visible property alone cannot reopen either reader.
+      for (const n of names) await check('read',n,false)
+      both('I')
+      await check('visibilitychange')
+      await read(first)
+      await read(second)
+      locale = initial
+      await page.locator('#app-peer .languages button[lang="'+locale+'"]').click()
+      both()
+      await check('inspect')
+      return
     }
     await check('inspect')
     if (mode==='unproven') {

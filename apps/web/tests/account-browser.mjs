@@ -134,5 +134,63 @@ export async function checkAccountCases({page, open, send, checkMarkets, shot, l
     }
   }
   assert.equal(completed.size,18)
+  // Keep the original GET cases separate from these extended P1 inputs.
+  const p1 = observation('P1')
+  const hold503 = {...p1,code:503,body:{detail:'HOLD'}}
+  for (const [hold,error,label] of [
+    [null,null,'Invalid snapshot'],
+    ['ALIAS_CONFLICT',{...hold503,read:undefined},'Read denied'],
+    ['EXECUTION_CONFLICT',{...hold503,source:'OTHER'},'Invalid source or scope'],
+    ['LIMIT_EXCEEDED',{...hold503,body:null},'Read failed'],
+    ['CORRECTION_CONFLICT',{...hold503,body:{detail:'OTHER'}},'Read failed'],
+    ['UNKNOWN_EXECUTION',{...p1,cache:null},'Invalid snapshot'],
+    ['RECONCILE_REQUIRED',{...hold503,path:p1.path+'/audit'},'Invalid source or scope'],
+  ]) {
+    await open('synthetic')
+    const baseline = requests(), key = hold ?? 'no hold'
+    assert.equal(await send(p1,'defer'),1,key)
+    const input = observation('P1')
+    input.body.hold = hold
+    input.body.cash.EUR = '87.60'
+    assert.equal(await send(input,'attested'),2,key)
+    await switchBack(async lang => {
+      const copy = messages(lang), view = await screen(page)
+      const reason = copy('Hold reason · {reason}').replace('{reason}',hold ?? copy('None reported'))
+      assert.equal(view.status,copy('Verified synthetic snapshot'))
+      assert.ok(await page.locator('.book .cash').isVisible(),key)
+      assert.deepEqual(view.fields.filter(([name])=>name.startsWith('EUR')),
+        [[copy('{currency} cash').replace('{currency}','EUR'),'87.60']])
+      assert.deepEqual(view.alerts,hold ? [reason] : [])
+      assert.equal(view.text.split(reason).length,2,key)
+      assert.equal(await page.locator('.book .hold,.book [role=alert]').innerText(),reason)
+      assert.equal(await page.locator('.book .note').innerText(),
+        copy('FX time unknown · No combined valuation · SYNTH has no market assignment'))
+      assert.deepEqual(await send(null,'inspect-read'),{
+        binding:{ticket:2,request:2,epoch:1,k:41},starts:2,checks:1,k:41,
+      })
+    })
+    async function empty(lang,expected) {
+      const view = await screen(page)
+      cleared(key,lang,expected,view)
+      assert.doesNotMatch(view.text,/EUR|None reported|未报告/)
+      if (hold) assert.ok(!view.text.includes(hold))
+      assert.deepEqual(await send(null,'inspect-read'),{binding:null,starts:3,checks:1,k:41})
+      assert.equal(requests(),baseline,key)
+    }
+    assert.equal(await send(null,'begin-error'),1,key)
+    await empty(locale,'Awaiting snapshot')
+    assert.equal(await send(error,'finish-error'),1,key)
+    const phases = []
+    await switchBack(async lang => {
+      await empty(lang,label)
+      phases.push(lang)
+      if (phases.length===1) return
+      const result = await send(null,'deliver-pending')
+      assert.deepEqual(result,{calls:1,total:phases.length-1,commits:0,values:false,alert:false},key)
+      await empty(lang,label)
+      console.log(JSON.stringify({key,locale,lang,label,...result,physicalFrames:'UNKNOWN'}))
+    })
+    assert.deepEqual(phases,[locale,locale==='en'?'zh-CN':'en',locale])
+  }
   await checkLifecycle({page, open, send, hidden, show, checkSnapshot, t, switchBack, shot})
 }

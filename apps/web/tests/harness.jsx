@@ -8,8 +8,8 @@ import { createReader, quoteAge, expiry } from '../src/status.ts'
 import { recoveryFixture } from './recovery-fixture.mjs'
 import { mountSyntheticPair } from './paired.mjs'
 
-const pair = ['#paired','#paired-unproven'].includes(location.hash)
-  ? mountSyntheticPair(location.hash==='#paired') : undefined
+const pair = ['#paired','#paired-unproven','#paired-hidden'].includes(location.hash)
+  ? mountSyntheticPair(location.hash!=='#paired-unproven',location.hash==='#paired-hidden') : undefined
 const root = pair ? undefined : createRoot(document.getElementById('app'))
 const fixture = ['#synthetic','#auditor'].includes(location.hash)
   ? recoveryFixture({get now() { return Date.now() }}) : undefined
@@ -17,9 +17,11 @@ const fixture = ['#synthetic','#auditor'].includes(location.hash)
 if (fixture) fixture.session.clearBound = 100
 if (fixture && location.hash === '#auditor') fixture.session.role = 'AUDITOR'
 let commits = 0
+let binding, pendingError
 const language = !pair && pageLanguage(() => page ? page.repaint() : renderFixture())
-const page = fixture && accountPage((state, beforeNavigate) => {
+const page = fixture && accountPage((state, beforeNavigate, origin) => {
   flushSync(() => root.render(<Status state={state} language={language} beforeNavigate={beforeNavigate}/>))
+  binding = fixture.binding(state,origin)
   commits++
 }, fixture.authority)
 if (page) bindPage(page, window, document)
@@ -52,6 +54,16 @@ window.observe = pair ?? (async ({event, input, timing, clock}) => {
       fixture.session.expires = Date.now()+60000
     }
     else if (event === 'no-bound') fixture.session.clearBound = undefined
+    // Split this read without replacing the earlier request-bound P1 callback.
+    else if (event === 'begin-error') pendingError = page.begin()
+    else if (event === 'finish-error') {
+      const finish = pendingError
+      pendingError = undefined
+      finish(input)
+    }
+    else if (event === 'inspect-read') return {
+      binding, starts:fixture.calls.starts, checks:fixture.calls.checks, k:fixture.watermark(),
+    }
     else if (event === 'defer') {
       // Count calls at the captured completion, independent of dispatch attempts.
       const finish = new Proxy(page.begin(), {
