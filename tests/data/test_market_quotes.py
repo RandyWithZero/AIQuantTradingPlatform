@@ -275,3 +275,58 @@ def test_input_boundaries(tmp_path, monkeypatch):
     (tmp_path / "rules.json").write_bytes(encode(rules))
     with pytest.raises(ValueError, match="RULE_MISSING"):
         market.screen("US-S", at, raw)
+
+
+def with_trailing_space(raw):
+    padded = raw + b" "
+    assert len(padded) == len(raw) + 1
+    assert padded[:-1] == raw and padded[-1] == 0x20
+    assert json.loads(padded) == json.loads(raw)
+    return padded
+
+
+def stock_history(route, source):
+    base = observation(route)
+    snapshot = base["snapshot"]
+    assert snapshot["contract_id"] == route
+    assert snapshot["binding"]["market"] == route[:2]
+    assert snapshot["as_of"] == base["received_at"] == base["available_at"] == source
+    assert base["snapshot_id"] == f"{route}-q1"
+
+    # Q uses the local encoder. O and R follow the split in test_knowledge_time.
+    quote = encode(dict(base, snapshot_id=f"Q-{route}"))
+    original = encode(dict(base, bid_minor=1000, ask_minor=1020))
+    revised = encode(dict(base, snapshot_id="q2", received_at=offset(source, 1000),
+                          available_at=offset(source, 2000), adjustment_version="split-2-for-1-v1",
+                          bid_minor=500, ask_minor=510))
+    return {"Q": quote, "Q+": with_trailing_space(quote),
+            "O": original, "O+": with_trailing_space(original), "R": revised}
+
+
+@pytest.mark.parametrize("route,source", [
+    pytest.param("US-S", "2026-03-09T13:30:00.000Z", id="US-S"),
+    pytest.param("HK-S", "2026-03-09T05:00:00.000Z", id="HK-S"),
+])
+@pytest.mark.parametrize("delay,order,expected", [
+    pytest.param(0, ("Q", "Q"), "Q", id="replay"),
+    pytest.param(0, ("Q+", "Q+"), "Q+", id="replay-padded"),
+    pytest.param(0, ("Q", "Q+"), "SNAPSHOT_CONFLICT", id="A3"),
+    pytest.param(0, ("Q+", "Q"), "SNAPSHOT_CONFLICT", id="A3-reverse"),
+    pytest.param(2000, ("O", "O"), "O", id="old-replay"),
+    pytest.param(2000, ("O+", "O+"), "O+", id="old-replay-padded"),
+    pytest.param(2000, ("O", "R"), "R", id="revision"),
+    pytest.param(2000, ("O+", "R"), "R", id="revision-padded"),
+    pytest.param(2000, ("O", "O+", "R"), "SNAPSHOT_CONFLICT", id="B4"),
+    pytest.param(2000, ("R", "O+", "O"), "SNAPSHOT_CONFLICT", id="B4-reverse"),
+])
+def test_visible_trailing_space(route, source, delay, order, expected):
+    records = stock_history(route, source)
+    at = offset(source, delay)
+    # Equal deliveries must compare by bytes even when received in separate buffers.
+    history = [memoryview(records[key]).tobytes() for key in order]
+    if expected == "SNAPSHOT_CONFLICT":
+        with pytest.raises(ValueError) as error:
+            market.visible(route, at, history)
+        assert str(error.value) == expected
+    else:
+        assert market.visible(route, at, history).raw == records[expected]
