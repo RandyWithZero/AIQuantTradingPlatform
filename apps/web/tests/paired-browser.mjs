@@ -8,8 +8,15 @@ const labels = {N:'No snapshot',I:'Stale · Read interrupted',D:'Read denied'}
 
 // Sample both roots in the dispatch task, before any later notice or new read.
 function dispatch({event,name,locale}) {
+  const restoring = event==='restoreVisibility'
+  if (restoring) {
+    if (!Object.hasOwn(document,'visibilityState') || document.visibilityState!=='hidden')
+      throw Error('Missing hidden input')
+    delete document.visibilityState
+    if (document.visibilityState!=='visible') throw Error('Expected visible document')
+  }
   const roots = {A:document.getElementById('app'),B:document.getElementById('app-peer')}
-  let action = event
+  let action = restoring ? 'inspect' : event
   if (event==='freeze' || event==='resume' || event==='visibilitychange') {
     document.dispatchEvent(new Event(event))
     action = 'inspect'
@@ -22,7 +29,9 @@ function dispatch({event,name,locale}) {
     if (document.activeElement!==target) throw Error('Focus escaped root '+name)
     action = 'inspect'
   }
-  const report = window.observe({event:action,name})
+  const observed = window.observe({event:action,name})
+  // Capture the fixture's live deletion arrays before yielding to the page.
+  const report = restoring ? structuredClone(observed) : observed
   const views = Object.values(roots).map(root=>{
     const all = selector=>[...root.querySelectorAll(selector)]
     for (const el of all('[aria-controls],[aria-labelledby]')) {
@@ -185,11 +194,8 @@ export async function checkPaired(page,sample,harness,initial,requests) {
       await page.locator('#app .languages button[lang="'+locale+'"]').click()
       both()
       await check('inspect')
-      assert.equal(await page.evaluate(()=>{
-        if (document.visibilityState!=='hidden') throw Error('Missing hidden input')
-        delete document.visibilityState
-        return document.visibilityState
-      }),'visible')
+      // Sample in the same task as restoration, then again in a separate call.
+      await check('restoreVisibility')
       // Probe both roots before any lifecycle event, alternating which is probed first.
       await check('inspect')
       for (const n of [first,second]) await check('read',n,false)
