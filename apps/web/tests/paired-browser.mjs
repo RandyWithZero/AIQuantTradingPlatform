@@ -190,6 +190,9 @@ export async function checkPaired(page,sample,harness,initial,requests) {
         delete document.visibilityState
         return document.visibilityState
       }),'visible')
+      // Probe both roots before any lifecycle event, alternating which is probed first.
+      await check('inspect')
+      for (const n of [first,second]) await check('read',n,false)
       await check('resume') // No freeze. A visible property alone cannot reopen either reader.
       for (const n of names) await check('read',n,false)
       both('I')
