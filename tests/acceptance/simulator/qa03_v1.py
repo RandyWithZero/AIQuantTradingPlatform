@@ -228,7 +228,8 @@ def check(tx, stage, ctx, raw, plan, presented):
     session = replace(ctx.session, operation=stage, principal=principal, role=role)
     portfolio = replace(ctx.portfolio, reserved_cents=tx.state["reserved"],
                         outstanding=(replace(plan.reservation, state=tx.state["status"]),))
-    quote = quotes.lookup(tx.db, SCOPE, "SYNTH", sim.START)
+    quote = quotes.lookup(tx.db, SCOPE, "SYNTH", datetime.fromisoformat(ctx.now))
+    assert quote == ctx.quote
     current = replace(ctx, session=session, portfolio=portfolio, quote=quote)
     verdict = recheck(stage, raw, current, plan, fence, presented)
     emit(stage, session=asdict(session), fence=asdict(fence), verdict=asdict(verdict),
@@ -418,10 +419,14 @@ def submission(tx, ctx, raw, plan, attempt):
                         digest(asdict(ticket)), sim.GENERATION)
     local = sim.Local(sim.GENERATION, (ticket,), fence.consumed_by, grant, fence.work[3],
                       risk["reserved_amount"], (), (fence.work[1],), (), (), fence.history_verified)
-    assert current.quote.as_of == sim.START
+    # The live book can differ from the signal's evidence and the opening tick.
+    quote_at = ms(current.quote.as_of.isoformat())
+    assert current.quote.as_of == sim.START + timedelta(milliseconds=quote_at)
+    if current.now == sim.timestamp(0):
+        assert quote_at == 0
     review = sim.Review(ms(current.now), lease.holder, lease.epoch, ticket.lease_end,
                         current.risk_version, current.mandate.policy_hash, origin.attempt_digest,
-                        0, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
+                        quote_at, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
                         current.healthy, current.entitled, current.quote.delayed, current.revoked,
                         current.kill_switch, current.frozen, tx.state["since"], verdict.passed)
     config = sim.Config(*SCOPE, "synthetic", "in_process", False, False,

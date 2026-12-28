@@ -5,11 +5,56 @@ from dataclasses import asdict
 
 from backend.core.contracts import SCOPE, decode, digest
 from backend.data import outbox
+from backend.risk import dispatch
+from backend.risk.model import Verdict
 from backend.simulator.evidence import timestamp
 from backend.simulator.proof import QUERY, Snapshot, packet
 
 from . import store
-from .market import elapsed, instant, require
+from .market import check_lease, elapsed, instant, require
+
+
+class FreezeUnavailable(RuntimeError):
+    """Abort T2 without flushing the control row or a success audit."""
+
+
+def confirm_expired(tx, raw, issued, plan, live, fence, lease):
+    """Only for an independently checked, untouched QA-03 READY under the T2 lock."""
+    state, originals = tx.state, tx.get("originals")
+    check_lease(lease, live.now)
+    require(state["frozen"] is False and live.revoked is False
+            and live.mandate == issued.mandate and live.signal == issued.signal
+            and live.evidence == issued.evidence and live.now >= issued.mandate.expires_at
+            and state["lease"] == asdict(lease) and state["since"] is None
+            and state["last_time"] is None and state["watermark"] == state["deliveries"] == 0
+            and state["status"] == fence.state == "READY" and tx.revision == 2
+            and not tx.pending and set(tx.facts) == {"originals", "binding", "reserve", "work"}
+            and all(list(rows) == ["one"] for rows in tx.facts.values())
+            and local_indexes(tx.db) == ((), ()) and not outbox.pending(tx.db, SCOPE),
+            "UNPROVEN_READY")
+    require(originals["intent"].encode() == raw and originals["decision"].encode() == plan.decision
+            and originals["issuance"].encode() == plan.issuance
+            and originals["signal"].encode() == issued.signal and originals["evidence"].encode() == issued.evidence
+            and tx.get("binding") == fence.original_hash and tuple(tx.get("work")) == fence.work
+            and digest(tx.get("reserve")) == digest(asdict(plan.reservation))
+            and type(state["reserved"]) is int and state["reserved"] == plan.reservation.reserved_cents == 10000
+            and live.portfolio.outstanding == (plan.reservation,)
+            and live.portfolio.reserved_cents == state["reserved"], "RESERVATION_MISMATCH")
+    # A denied recheck short-circuits before the ownership and original checks.
+    require(dispatch._owner("T2", live, fence, lease, issued.now)
+            and dispatch._original(decode(raw, "OrderIntent"), issued, plan, fence), "WRONG_OWNER")
+    verdict = dispatch.recheck("T2", raw, live, plan, fence, lease)
+    if live.frozen is None:
+        raise FreezeUnavailable(verdict)
+    require(live.frozen is False and verdict == Verdict(("AUTH_EXPIRED",)), "OTHER_REFUSAL")
+    current = store.committed(tx.db)
+    require(current.revision == tx.revision
+            and digest([current.state, current.facts]) == digest([state, tx.facts]), "STALE_CUT")
+    tx.add("release", dict(reservation_id=plan.reservation.reservation_id, amount_minor=state["reserved"],
+                           reason="UNATTEMPTED", watermark=0))
+    state.update(status="CLOSED", reserved=0, last_time=live.now)
+    tx.outcome("CLOSED")
+    return verdict
 
 
 def freeze(tx, now, *, rejection=None):
