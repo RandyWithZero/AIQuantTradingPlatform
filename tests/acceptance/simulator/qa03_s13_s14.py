@@ -7,11 +7,13 @@ from uuid import uuid4
 
 import pytest
 
-from backend.core.contracts import Acceptance, SCOPE, SOURCE, decode, digest
+from backend.core.contracts import Acceptance, SCOPE, SOURCE, amount, decode, digest
 from backend.core.ledger import Ledger
 from backend.data import outbox
 from backend.oms import store
-from backend.oms.qa03_terminal import confirm_rejected, freeze, require_sealed_history
+from backend.oms.qa03_terminal import (
+    confirm_rejected, confirm_sealed, freeze, local_indexes, require_sealed_history,
+)
 from backend.risk.model import Inputs, Keys
 from backend.simulator import evidence as sim
 from backend.simulator.gateway import Gateway
@@ -53,7 +55,7 @@ def _fixture(case):
     return fixture, scenario
 
 
-def _start(db, ctx, vectors, root, fixture, fault, resolve=q.SESSIONS.get):
+def _start(db, ctx, vectors, root, fixture, fault, resolve=q.SESSIONS.get, *, late=False):
     assert not ctx.portfolio.outstanding
     assert (ctx.portfolio.cash_cents, ctx.portfolio.shares, ctx.portfolio.reserved_cents) == (100000, 0, 0)
     raw, ctx = q.project(fixture, ctx, vectors)
@@ -68,7 +70,13 @@ def _start(db, ctx, vectors, root, fixture, fault, resolve=q.SESSIONS.get):
             ticket = source.attempt
             call = ack.Call(workers._session(db).pid, workers._xid(db), plan, config, source,
                             root, q.wire(tx.facts), ack._owners(db))
-            gateway = Gateway(config, source, local, review, resolve, fault=fault, source_dir=root)
+            if late:
+                from backend.simulator.gap import GapGateway
+
+                assert fault == "BEFORE_ACCEPT"
+                gateway = GapGateway(config, source, local, review, resolve, source_dir=root)
+            else:
+                gateway = Gateway(config, source, local, review, resolve, fault=fault, source_dir=root)
             run = Run(origin, ctx, call, gateway, local, review, fault)
             assert gateway.counters("oms") == dict(C=0, S=0, calls=())
             gateway.preflight(ticket.owner, ticket)
@@ -401,3 +409,153 @@ def test_s14_sealed_no_late_commit_holds(db, ctx, vectors, tmp_path, inputs):
     _sealed_hold(db, run, anchor, full, sealed, cut, "NO_LATE_COMMIT")
     q.emit("S14_BLOCKED_NO_LATE_COMMIT", seal=asdict(sealed.checkpoint), head=asdict(cut.checkpoint),
            source_positions=[r["position"] for r in cut.records], reserved=10000, counters=run.counters())
+
+
+def _gap(call, resolve, head=None, **options):
+    from backend.simulator.gap import read_gap
+
+    return read_gap(call.root, call.config, call.source, resolve, "oms", call.ref,
+                    retained=() if head is None else (head,), **options)
+
+
+def _sealed_check(db, run, resolve, anchor, pending, old, latest, proof, *, damage=None, stop=None):
+    call = run.call
+    try:
+        with store.locked(db, "RECOVER") as tx:
+            db.execute("LOCK TABLE oms_fact, oms_audit, data01.intake, data01.delivery IN SHARE MODE")
+            assert _held(tx, run, 4) == anchor
+            xid = workers._xid(db)
+            head = latest.checkpoint
+            assert _gap(call, resolve, head, as_of=pending.checkpoint) == pending
+            before = _gap(call, resolve, head, as_of=old.checkpoint)
+            current = _gap(call, resolve, head)
+            assert before == old and current == latest
+            orders, mapped = local_indexes(db)
+            assert orders == mapped == ()
+            # Change only the mapped observation crossing the locked release boundary.
+            if damage == "mapped_unreadable":
+                mapped = None
+            elif damage == "mapped_present":
+                mapped = (call.ref,)
+            outcome = confirm_sealed(tx, call.source, run.gateway, proof, before, current,
+                                     run.ctx.portfolio, orders, mapped)
+            assert stop is None and outcome == "SEALED_UNACCEPTED"
+            assert workers._xid(db) == xid
+    except ValueError as err:
+        if stop is None or err.args != (stop,):
+            raise
+        assert recovery._status(db, xid) == "aborted"
+        assert _read_hold(run) == anchor and _gap(call, resolve, head) == latest
+        q.emit("S14_HOLD", reason=stop, head=asdict(head), watermark=proof.watermark,
+               xid=xid, anchor=anchor, frozen=True, reserved=10000, releases=0)
+        return
+    return xid
+
+
+def _sealed_readback(run, resolve, anchor, latest, proof, xid):
+    call = run.call
+    with connect(run.origin.schema) as reader, reader.transaction():
+        assert recovery._database(reader) == run.origin.database
+        assert recovery._status(reader, xid) == "committed"
+        tx = store.committed(reader)
+        owner = str(int(xid) & 0xffffffff)
+        control = _anchor(reader)
+        assert control[:2] == (owner, 5) and tx.revision == 5
+        assert local_indexes(reader) == ((), ()) and not outbox.pending(reader, SCOPE)
+        assert reader.execute("""
+            SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
+                   to_regclass('t4_batch'), to_regclass('t4_ack_slot')
+        """).fetchone() == (None,) * 5
+        audit = reader.execute("SELECT seq,action,result,before_hash,after_hash,snapshot,xmin::text "
+                               "FROM oms_audit ORDER BY seq").fetchall()
+        assert len(audit) == 5 and audit[-2][4] == anchor[2] and audit[-2][6] == anchor[0]
+        assert audit[-1][:5] == (5, "RECOVER", "SEALED_UNACCEPTED", anchor[2], control[2])
+        assert audit[-1][6] == owner and len({r[6] for r in audit}) == 5
+        assert audit[-1][5]["additions"] == [["confirmation", "3"], ["release", "one"]]
+        expected = dict(audit[-2][5]["state"], reserved=0, since=None, watermark=3, status="SEALED_UNACCEPTED")
+        assert tx.state["frozen"] is True and q.wire(tx.state) == q.wire(expected)
+        assert reader.execute("SELECT kind,identity,xmin::text FROM oms_fact "
+                              "WHERE kind IN ('release','confirmation') ORDER BY kind").fetchall() == [
+            ("confirmation", "3", owner), ("release", "one", owner)]
+        assert reader.execute("SELECT kind,xmin::text FROM oms_fact WHERE kind NOT IN "
+                              "('release','confirmation') ORDER BY kind").fetchall() == list(call.owners)
+        facts = json.loads(call.facts)
+        facts["confirmation"] = {"3": dict(proof=asdict(proof), head=asdict(latest.checkpoint),
+                                            commits=[c.commit_id for c in latest.commits])}
+        facts["release"] = {"one": dict(reservation_id=run.origin.keys.reservation_id,
+                                        amount_minor=10000, reason="SEALED_UNACCEPTED", watermark=3)}
+        assert q.wire(tx.facts) == q.wire(facts)
+        assert _gap(call, resolve, latest.checkpoint) == latest
+        assert run.gateway.complete("oms", call.ref, proof, anchor[1]) is True
+        return control, q.wire((audit, tx.state, tx.facts)), run.counters()
+
+
+@pytest.mark.parametrize("damage,reason", [(None, None), ("mapped_unreadable", "MAPPED_UNAVAILABLE"),
+                                            ("mapped_present", "MAPPED_PRESENT")],
+                         ids=["complete", "mapped_unreadable", "mapped_present"])
+def test_s14_sealed_late_commit(db, ctx, vectors, tmp_path, inputs, damage, reason):
+    fixture, case = _fixture("S14")
+    branch, = (v for v in case["variants"] if v["branch"] == "sealed_unaccepted")
+    assert branch["actions"] == ["call_once", "seal_no_acceptance", "H7_gap", "replay_I",
+                                 "attempt_new_J", "commit_1", "reread_old", "read_new",
+                                 "recheck_under_lock", "reread"]
+    resolve = inputs["resolve"]
+    run = _start(db, ctx, vectors, tmp_path / "late", fixture, "BEFORE_ACCEPT", resolve, late=True)
+    call, gateway = run.call, run.gateway
+    ticket = call.source.attempt
+    anchor = _read_hold(run)
+    pending = _gap(call, resolve)
+    p, = pending.commits
+    assert p.phase == "PENDING" and p.attempt == ticket and p.pending_id == p.commit_id
+    assert pending.outcome is None and pending.records == pending.callbacks == ()
+    assert gateway.fence_reason("oms") == "UNKNOWN"
+    with pytest.raises(ValueError, match="^SOURCE_UNDECIDED$"):
+        _ = pending.acceptances
+    with db.transaction():
+        tx = store.committed(db)
+        assert _held(tx, run, 4) == anchor
+        result = gateway.seal("recover", ticket, revision=tx.revision, pending=pending.checkpoint)
+    old = _gap(call, resolve, pending.checkpoint)
+    assert old.commits[:1] == pending.commits and old.outcome == result
+    assert result.state == "SEALED_UNACCEPTED" and result.position == branch["sealed_at"] == 2
+    assert result.ref == ticket.ref and result.order_id is result.response is None
+    assert old.acceptances == 0 and old.callbacks == ()
+    assert [r["position"] for r in old.records] == branch["initial_committed"] == [2, 3]
+    gap = gateway.query("oms", ticket.ref, anchor[1])
+    assert gap == old.snapshot() and gap.watermark == branch["initial_watermark"] == 0
+    _sealed_check(db, run, resolve, anchor, pending, old, old, gap, stop="H7_INCOMPLETE")
+    _challenge(db, run, anchor, "UNKNOWN", run.ctx.now, _second(fixture, run.origin))
+
+    gateway.commit_marker("venue", ticket, sealed=old.checkpoint)
+    historical = _gap(call, resolve, old.checkpoint, as_of=old.checkpoint)
+    assert historical == old and historical.snapshot() == gap
+    latest = _gap(call, resolve, old.checkpoint)
+    assert [cut.checkpoint.revision for cut in (pending, old, latest)] == [1, 2, 3]
+    assert latest.commits[:2] == old.commits and latest.outcome == old.outcome
+    assert [tuple(r["position"] for r in c.rows) for c in latest.commits] == [(), (2, 3), (1,)]
+    assert len({c.commit_id for c in latest.commits}) == 3
+    assert all(c.pending_id == p.commit_id and c.attempt == ticket for c in latest.commits)
+    assert latest.acceptances == 0 and latest.callbacks == ()
+    q.emit("S14_SOURCE", ref=call.ref, commits=[(c.phase, c.commit_id) for c in latest.commits],
+           pending=p.commit_id, head=asdict(latest.checkpoint), counters=run.counters())
+    _sealed_check(db, run, resolve, anchor, pending, old, latest, historical.snapshot(), stop="H7_INCOMPLETE")
+    proof = gateway.query("oms", ticket.ref, anchor[1])
+    assert proof == latest.snapshot() and proof.watermark == branch["new_watermark"] == branch["barrier"] == 3
+    assert [page["stream"] for page in proof.pages] == branch["complete_streams"]
+    xid = _sealed_check(db, run, resolve, anchor, pending, old, latest, proof, damage=damage, stop=reason)
+    if reason:
+        assert xid is None and _read_hold(run) == anchor
+        return
+    first = _sealed_readback(run, resolve, anchor, latest, proof, xid)
+    again = gateway.reread("oms", ticket.ref, 3)
+    assert again == proof and _sealed_readback(run, resolve, anchor, latest, again, xid) == first
+    _, state, facts = json.loads(first[1])
+    streams = {p["stream"]: p["rows"] for p in again.pages}
+    assert first[2]["S"] == latest.acceptances == 0 and "qa03_spend" not in facts
+    economics = dict(calls=first[2]["C"], submissions=first[2]["S"],
+                     ledger_business_events=len(facts.get("qa03_spend", {})),
+                     cash=streams["balances"][0][1], position=str(streams["positions"][0][1]),
+                     reserved=amount(state["reserved"]), releases=len(facts["release"]))
+    assert economics == fixture["oracles"][branch["oracle"]]
+    q.emit("S14_RELEASE", ref=call.ref, reservation=ticket.reservation_id, xid=xid, anchor=first[0],
+           proof=digest(asdict(proof)), counters=first[2], economics=economics, frozen=state["frozen"])
