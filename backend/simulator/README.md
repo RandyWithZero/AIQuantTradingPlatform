@@ -84,6 +84,18 @@ checked = Receiver(connect, t4, pending, kept, final_checkpoint=tip).read()
 | `test_five_confirmations_after_exit` | `[S11]`、`[S12]`，依赖联合路径 |
 | `test_stop_before_next` | `[same-fill-old-op]`、`[ack-with-fill-key]`、`[ack-return-lost]`、`[partial-for-p1]`、`[filled-with-fill-key]`、`[p1-for-partial]`、`[partial-return-lost]`，依赖联合路径 |
 
+## S14 先封存、后提交位置 1
+
+仅在封存正例使用 `backend.simulator.gap.GapGateway`。保持双关、独占新目录和原 T2。普通 `Gateway` 的 BEFORE_ACCEPT 仍无持久 PENDING，普通封存仍同交 1、2。传输省去 1 不能通过迟交检查。
+
+1. 构造 `gw = GapGateway(config, origin, local, review, resolve, source_dir=root)`。沿原 CALL、preflight 和 H3 复核，仅调用一次 `gw.submit(ticket.owner, ticket)`。锁内先永久拦截接受，提交 PENDING 后才抛 UNKNOWN。OMS 另行冻结、保留原预留。提交或回读异常只读查证，不续写。
+2. 首次独读 `p = read_gap(root, config, origin, resolve, "oms", ticket.ref, retained=())`。保存检查点和整件。此时无终局，禁止把空日志当成零接受证明。后续每次用 `retained=(最新已见检查点,)`，已丢失时停步。持有入口、封存、控制和查询分别要求原 owner 的 submit、seal、control 和 read 权限。
+3. `gw.seal("recover", ticket, revision=tx.revision, pending=p.checkpoint)` 同交位置 2 终局和位置 3 屏障。独读得 `old`，须与首件同前缀，并与 `gw.query("oms", ticket.ref, tx.revision)` 核同一缺序截面。W0 无完整页，保持 HOLD。由 OMS 核原 I 重放及新 J 阻断。
+4. `gw.commit_marker("venue", ticket, sealed=old.checkpoint)` 单独提交位置 1。先以 `as_of=old.checkpoint` 新连重读旧件，再省略 as_of 读最新件 `new`。旧件仍为 [2,3]。新件保存三个独立提交及其原行序，逻辑序为 [1,2,3]。已见新头后再查任何旧件都传 `retained=(new.checkpoint,)`。退出后只准原引用独读，不重建网关。
+5. 复比 `new.commits[:2] == old.commits`、原票与 PENDING 号。另核 `old.acceptances == new.acceptances == 0`、无订单号、回调或成交。锁内独读原前缀和新头，取 `proof = new.snapshot()`，交 #72 的 `require_sealed_history(tx, origin, gw, proof, old, new)`。仅新 W3 可核齐七流。网关不代证本地 orders、mapped、授权归属、账实或释放。
+
+每次写入在单独的 SQLite 顶层事务内产生本地提交标识、写整帧并推进检查点。物理序取帧序，帧内行序取原数组顺序。两个文件共同回退依赖外部保留的最新检查点检出。本地标识仅在该实验中使用，不能代替 PostgreSQL xid 或独立监护。专项见 `tests/simulator/qa03_gap.py`。
+
 ## 可注入故障及限制
 
 - 通过鉴权的 `refresh` 若抛错，在释放 H3 锁前永久阻止本次 T2 新增接受，并向调用方原样抛出异常。`fence_reason(session)` 需 read 权限，返回首次持续拒因或 None。时钟缺失记为 CLOCK_UNTRUSTED。即使恢复同版输入，原尝试仍报 FENCED。时钟、租约世代与风险版本各自保留已读整数高水位，任一回退报 FENCE_REGRESSED。上游仍须在失效时推进版本。此标记不代表封存，不能用于释放预留。先接受则原终局和回报保持不变。
