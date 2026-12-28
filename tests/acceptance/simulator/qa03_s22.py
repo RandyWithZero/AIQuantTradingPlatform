@@ -29,6 +29,12 @@ H0 = {
 }
 
 
+def _expect(ok, reason, *details):
+    if not ok:
+        from tests.acceptance.simulator.qa03_s22_csl import Violation
+        raise Violation(reason, *details)
+
+
 def _start(db, ctx, vectors, root, fault):
     root.parent.mkdir()
     fixture, case, origin, ctx = prior._start(db, ctx, vectors, root, "S22")
@@ -64,10 +70,12 @@ def _observe(*, h0, case="S22"):
         if event == "return" and code in decisions:
             returns.append((code.co_name, value))
 
-    assert sys.getprofile() is None
+    assert sys.getprofile() is None, "THREAD_OBSERVER_BUSY"
     sys.setprofile(observe)
     try:
         yield returns
+        if case == "S22":
+            _expect(not any(calls.values()), "S22_UNEXPECTED_ENTRIES", calls)
         q.emit(f"{case}_THREAD_ENTRIES", counts=calls)
         assert sys.getprofile() is observe and not any(calls.values()), calls
     finally:
@@ -79,10 +87,11 @@ def _economics(tx, oracle, portfolio, **evidence):
     expected = oracle.copy()
     counts = [expected.pop(key) for key in ("calls", "submissions", "ledger_business_events")]
     assert counts == [0, 0, 0]
-    assert not set(tx.facts).intersection(("qa03_spend", "attempt", "attempt_hash", "consumed_by", "mapping"))
+    _expect(not set(tx.facts).intersection(("qa03_spend", "attempt", "attempt_hash", "consumed_by", "mapping")),
+            "S22_UNEXPECTED_DISPATCH")
     observed = dict(cash=amount(portfolio.cash_cents), position=str(portfolio.shares),
                     reserved=amount(tx.state["reserved"]), releases=len(tx.facts.get("release", {})))
-    assert observed == expected
+    _expect(observed == expected, "S22_ECONOMICS")
     q.emit("S22_READBACK", opening_and_oms=observed, expected_csl=counts, independent_event="S22_CSL",
            o5=["UNKNOWN", "UNKNOWN"], oms_spend_keys=len(tx.facts.get("qa03_spend", {})), **evidence)
 
@@ -113,23 +122,26 @@ def test_s22_h0(db, ctx, vectors, tmp_path, fault):
     assert window.observed == ["INITIAL", "H0_REFUSED"]
 
 
-def _refuse(db, origin, current, reason, oracle, window):
+def _refuse(db, origin, current, reason, oracle, window, *, readback=connect):
     with _observe(h0=True) as returns:
         plan = q.issue(db, origin.raw, current, origin.keys, locked_check=window.capture)
     assert [name for name, _ in returns] == ["plan_t1", "commit_intent", "issue"]
     assert all(result is plan for _, result in returns)
-    assert plan.verdict == Verdict((reason,))
-    assert plan.issuance is plan.reservation is plan.binding_hash is plan.replay_id is None
+    _expect(plan.verdict == Verdict((reason,)), "S22_H0_VERDICT")
+    _expect(plan.issuance is plan.reservation is plan.binding_hash is plan.replay_id is None,
+            "S22_UNEXPECTED_GRANT")
     event = decode(plan.decision, "RiskDecision")
     risk, intent = event["payload"], decode(origin.raw, "OrderIntent")
     assert (event["event_id"], risk["decision_id"]) == (origin.keys.event_id, origin.keys.decision_id)
     assert event["causation_id"] == intent["event_id"] and risk["evaluated_at"] == current.now
     assert all(risk[k] == intent["payload"][k] for k in ("intent_id", "intent_hash"))
-    assert risk["allowed"] is False and risk["reason_codes"] == [reason]
-    assert not {"authorization_id", "reservation_id", "reserved_amount"}.intersection(risk)
+    _expect(risk["allowed"] is False and risk["reason_codes"] == [reason], "S22_DECISION")
+    _expect(not {"authorization_id", "reservation_id", "reserved_amount"}.intersection(risk),
+            "S22_DECISION_GRANT")
+    window.decision = plan.decision
 
     xid = window.xid
-    with connect(origin.schema) as reader, reader.transaction():
+    with readback(origin.schema) as reader, reader.transaction():
         tx = store.committed(reader)
         assert recovery._database(reader) == origin.database and recovery._status(reader, xid) == "committed"
         owner = prior._owner(xid)
@@ -142,11 +154,99 @@ def _refuse(db, origin, current, reason, oracle, window):
         assert reader.execute("SELECT xmin::text,* FROM oms_control").fetchall() == [
             (owner, *SCOPE, state, 1, fingerprint, False)]
         assert not tx.facts and tx.state == state
-        for table in ("intake", "event_key", "delivery", "inbox", "outbox"):
-            assert not reader.execute(f"SELECT 1 FROM data01.{table} LIMIT 1").fetchall(), table
+        window.check_refusal(reader, "first")
         _economics(tx, oracle, current.portfolio, t1=xid, verdict=asdict(plan.verdict), decision=event,
                    session=asdict(current.session), portfolio_at=current.portfolio.as_of,
                    entitled=current.entitled, key=intent["payload"]["idempotency_key"], audit=fingerprint)
+
+
+def _control(db, ctx, vectors, tmp_path):
+    from tests.acceptance.simulator.qa03_s22_csl import Window
+
+    scans = []
+
+    class TracedWindow(Window):
+        def _finish(self, sample, error):
+            value = super()._finish(sample, error)
+            if sample.stage != "local":
+                scans.append((sample.stage, sample.reader, sample.result(), value))
+            return value
+
+    root = tmp_path / "only-source" / "gateway"
+    fault = "delayed_quote"
+    variant, oracle, origin, ctx, fixture = _start(db, ctx, vectors, root, fault)
+    current, reason = _changed(ctx, fault), H0[fault]
+    window = TracedWindow(db, root, fixture, origin, variant, current, reason)
+    return window, scans, (db, origin, current, reason, oracle, window)
+
+
+def _closing_scan(window, scans, stage):
+    initial, closing = scans
+    assert initial[0] == "INITIAL" and initial[1] != closing[1] and closing[1] is not None
+    assert closing[0] == stage and closing[2] == "EMPTY" and type(closing[3]) is int and closing[3] == 0
+    assert window.last.stage == stage and window.last.counts == dict(C=0, S=0, L=None)
+    assert "L" in window.last.gaps
+
+
+def test_s22_observer_busy_before_issue(db, ctx, vectors, tmp_path):
+    window, scans, args = _control(db, ctx, vectors, tmp_path)
+    entries = []
+
+    def existing(frame, event, value):
+        if event == "call" and frame.f_code in (q.issue.__code__, q.commit_intent.__code__):
+            entries.append(frame.f_code.co_name)
+
+    assert sys.getprofile() is None
+    sys.setprofile(existing)
+    try:
+        with pytest.raises(RuntimeError) as stopped, window.after("H0_REFUSED", 1):
+            _refuse(*args)
+        assert sys.getprofile() is existing
+    finally:
+        sys.setprofile(None)
+    assert stopped.value.args[0] == "BLOCKED:S22_CSL"
+    first = stopped.value.__cause__
+    assert isinstance(first, AssertionError) and "THREAD_OBSERVER_BUSY" in str(first)
+    assert not entries and window.xid is window.decision is None and not window.last.failures
+    _closing_scan(window, scans, "H0_UNCONFIRMED")
+
+
+def test_s22_refused_intake_after_read_loss(db, ctx, vectors, tmp_path, monkeypatch):
+    window, scans, args = _control(db, ctx, vectors, tmp_path)
+    original = q.plan_t1
+    writes, reads = [], []
+    lost = ConnectionError("S22_FIRST_READ_LOST")
+
+    def anomalous(raw, current, intake, keys):
+        # Negative control only. Persist the actual denied pair under the
+        # original lock, without a second plan, grant, gateway call or T4 row.
+        plan = original(raw, current, intake, keys)
+        assert plan.verdict == Verdict((window.reason,)) and plan.issuance is None
+        xid, owner = db.execute("""
+            INSERT INTO data01.intake (environment, account_id, intent, decision)
+            VALUES (%s, %s, %s::jsonb, %s::jsonb)
+            RETURNING pg_current_xact_id_if_assigned()::text, xmin::text
+        """, (*SCOPE, raw.decode(), plan.decision.decode())).fetchone()
+        assert xid == window.xid
+        writes.append(owner)
+        return plan
+
+    def unavailable(schema):
+        reads.append(schema)
+        raise lost
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q, "plan_t1", anomalous)
+        with pytest.raises(AssertionError) as stopped, window.after("H0_REFUSED", 1):
+            _refuse(*args, readback=unavailable)
+    assert stopped.value.args[0] == "FAIL:S22_CSL" and stopped.value.__cause__ is lost
+    assert reads == [window.origin.schema] and writes == [prior._owner(window.xid)]
+    assert window.last.failures == ["S22_REFUSED_INTAKE"]
+    assert window.last.gaps == ["L", f"attempt: {lost!r}"]
+    row, = window.intakes
+    assert (row["stage"], row["xid"], row["xmin"]) == ("independent", window.xid, writes[0])
+    assert row["decision"] == window.origin.keys.event_id
+    _closing_scan(window, scans, "H0_REFUSED")
 
 
 def test_s22_h2_unknown_broker_health(db, ctx, vectors, tmp_path):
@@ -180,15 +280,16 @@ def _deny_claim(db, root, origin, ctx, pair, variant, oracle, window):
         except q.ClaimDenied as error:
             denied = error
         else:
-            raise AssertionError("S22_UNEXPECTED_CLAIM")
+            _expect(False, "S22_UNEXPECTED_CLAIM")
     assert [name for name, _ in returns] == ["recheck"] and returns[0][1] is denied.verdict
-    assert denied.verdict == Verdict(("HEALTH_UNKNOWN",))
+    _expect(denied.verdict == Verdict(("HEALTH_UNKNOWN",)), "S22_H2_VERDICT")
     assert denied.current.connected == "UNKNOWN" and denied.current.healthy is denied.current.reconciled is True
     # The health refusal precedes the dispatch ownership checks. Exclude a
     # second blocker on that same captured fence without performing a new claim.
     assert dispatch._original(decode(origin.raw, "OrderIntent"), denied.current, plan, denied.fence)
     assert dispatch._owner("T2", denied.current, denied.fence, q.LEASE, ctx.now)
-    assert denied.fence.unattempted is True and denied.fence.consumed_by is denied.fence.attempt is None
+    _expect(denied.fence.unattempted is True and denied.fence.consumed_by is denied.fence.attempt is None,
+            "S22_AUTH_CONSUMED")
     ready, = locked
     xid = window.xid
     with connect(origin.schema) as reader, reader.transaction():
