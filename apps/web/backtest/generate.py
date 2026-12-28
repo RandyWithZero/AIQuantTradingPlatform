@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from datetime import timedelta
+from html import escape
 from pathlib import Path
 
 from backend.backtest.__main__ import money
@@ -65,6 +66,7 @@ def market(route):
 
 
 def document(routes):
+    zh = json.loads(Path(__file__).with_name("messages.json").read_text(encoding="utf-8"))
     data = dict(source="micro-129-v1", digest=SAMPLE_SHA256, strategy=STRATEGY,
                 markets={key: market(key) for key in routes})
     payload = json.dumps(data, ensure_ascii=True, allow_nan=False).replace("<", "\\u003c")
@@ -74,11 +76,11 @@ def document(routes):
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantLab · 股票回测</title>
+<title>QuantLab · {escape(zh["Stock backtest"])}</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<div id="app">报告尚未加载 / Report not loaded</div>
+<div id="app">{escape(zh["Report not loaded"])}</div>
 <script id="report" type="application/json">{payload}</script>
 <script defer src="app.js"></script>
 </body>

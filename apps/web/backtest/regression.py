@@ -12,6 +12,12 @@ def payload(*routes):
 
 
 class ReportTests(unittest.TestCase):
+    def test_default_document_copy(self):
+        html = document(())
+        self.assertIn('<html lang="zh-CN">', html)
+        self.assertIn('<title>QuantLab · 股票回测</title>', html)
+        self.assertIn('<div id="app">报告尚未加载</div>', html)
+
     def test_original(self):
         report = payload("US-S", "HK-S")
         self.assertEqual(report["digest"], "a876ffa091c40ae4b65671626c022a8359b2fee79f548aa0a496a29db8e4cfd2")
@@ -39,7 +45,10 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(base["hold"]["fills"], result["fills"][:1])
 
     def test_revision_boundary(self):
-        for route, prefix, shares in (("US-S", "U", 10), ("HK-S", "H", 100)):
+        for route, prefix, shares, close, end, net, drawdown in (
+            ("US-S", "U", 10, "9978.80", "10018.80", "18.80", "0.212%"),
+            ("HK-S", "H", 100, "9984.00", "10089.00", "89.00", "0.160%"),
+        ):
             market = payload(route)["markets"][route]
             cases = market["scenarios"]
             self.assertEqual(cases["at-cutoff"]["available"], market["cutoff"])
@@ -51,6 +60,9 @@ class ReportTests(unittest.TestCase):
                 result = cases[key]["strategy"]
                 self.assertEqual(result["fills"], cases["original"]["strategy"]["fills"][:1])
                 self.assertEqual((result["shares"], result["fees"]), (shares, "1.00"))
+                self.assertEqual(result["marks"], ["10000.00", close, end])
+                self.assertEqual((result["net"], result["drawdown"]), (net, drawdown))
+                self.assertEqual(result, cases[key]["hold"])
 
     def test_no_fabricated_markets(self):
         self.assertEqual(payload()["markets"], {})

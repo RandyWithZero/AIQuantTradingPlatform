@@ -30,6 +30,7 @@ case "$1" in
     python -B -m apps.web.backtest.generate
     ;;
   unit)
+    node --test apps/web/backtest/locale.test.mjs
     python -B -m unittest -v apps.web.backtest.regression
     ;;
   browser)
