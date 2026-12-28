@@ -140,6 +140,26 @@ def check_writes(db):
     assert len({audit[name] for name in ("T1", "RECEIVE", "T2", "CALL")}) == 4
 
 
+def _entry_quote(db, ctx):
+    """Only lookup may supply an eligible quote. Keep rejected input for diagnosis."""
+    try:
+        return quotes.lookup(db, SCOPE, "SYNTH", sim.START), None
+    except ValueError as lookup_error:
+        # A future tick is invisible at the cutoff. Require the exact raw sample
+        # and its own screen failure before letting risk diagnose either case.
+        from tests.acceptance.simulator.qa03_s15 import _sample
+
+        _, sample = _sample(db, ctx, "H0_REJECTED_QUOTE")
+        try:
+            quotes.screen(sample, sim.START)
+        except ValueError as screen_error:
+            if (lookup_error.args, screen_error.args) in (
+                    (("SNAPSHOT_MISSING",), ("QUOTE_FUTURE",)),
+                    (("QUOTE_DELAYED",), ("QUOTE_DELAYED",))):
+                return sample, screen_error.args[0]
+        raise
+
+
 def commit_intent(db, raw, ctx, keys, *, locked_check=None):
     with store.locked(db, "T1") as tx:
         if locked_check is not None:
@@ -148,13 +168,20 @@ def commit_intent(db, raw, ctx, keys, *, locked_check=None):
         assert ctx.portfolio.reserved_cents == tx.state["reserved"] == 0
         assert not outbox.pending(db, SCOPE)
         quotes.store(db, SCOPE, ctx.quote)
-        quote = quotes.lookup(db, SCOPE, "SYNTH", sim.START)
+        quote, rejected = _entry_quote(db, ctx)
         assert quote == ctx.quote
         plan = propose(db, raw, replace(ctx, quote=quote), keys)
         if plan.verdict.primary in ("ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "AUTH_SCOPE_MISMATCH"):
             # H0 scope refusals have no RiskDecision. Commit only the quote and
             # the locked T1 audit, never an intake, authorization or reservation.
             assert plan.decision is plan.issuance is plan.reservation is None
+            assert plan.binding_hash is plan.replay_id is None
+            tx.outcome(plan.verdict.primary)
+            return plan
+        if rejected is not None and plan.verdict.reasons != (rejected,):
+            raise ValueError("REJECTED_QUOTE_VERDICT_MISMATCH")
+        if plan.verdict.primary in ("QUOTE_DELAYED", "QUOTE_FUTURE", "POSITIONS_STALE", "ENTITLEMENT_MISSING"):
+            assert plan.decision is not None and plan.issuance is plan.reservation is None
             assert plan.binding_hash is plan.replay_id is None
             tx.outcome(plan.verdict.primary)
             return plan
@@ -243,6 +270,14 @@ def verify_work(tx, ctx, raw, plan, *, frozen=False):
     return work[0]
 
 
+class ClaimDenied(AssertionError):
+    """Carry the actual locked T2 refusal out of the rolled-back transaction."""
+
+    def __init__(self, verdict, current, fence):
+        super().__init__(verdict)
+        self.verdict, self.current, self.fence = verdict, current, fence
+
+
 def check(tx, stage, ctx, raw, plan, presented):
     work = verify_work(tx, ctx, raw, plan)
     expected = {"originals", "reserve", "binding", "work"}
@@ -266,6 +301,8 @@ def check(tx, stage, ctx, raw, plan, presented):
     verdict = recheck(stage, raw, current, plan, fence, presented)
     emit(stage, session=asdict(session), fence=asdict(fence), verdict=asdict(verdict),
          portfolio=asdict(portfolio), quote=asdict(quote))
+    if stage == "T2" and not verdict.passed:
+        raise ClaimDenied(verdict, current, fence)
     assert verdict.passed, verdict
     return current, fence, verdict
 
