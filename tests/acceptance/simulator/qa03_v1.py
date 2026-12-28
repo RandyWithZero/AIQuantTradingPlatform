@@ -108,7 +108,7 @@ def project(qa, ctx, vectors):
     return wire(intent), replace(ctx, signal=wire(signal), mandate=mandate)
 
 
-def propose(db, raw, ctx, keys):
+def read_intake(db, raw):
     order = json.loads(raw)["payload"]
 
     def read(column, key):
@@ -116,9 +116,20 @@ def propose(db, raw, ctx, keys):
                           f"AND account_id=%s AND {column}=%s", (*SCOPE, key))
         return tuple(wire(row[0]) for row in rows)
 
-    seen = Intake(SCOPE, read("idempotency_key", order["idempotency_key"]),
+    return Intake(SCOPE, read("idempotency_key", order["idempotency_key"]),
                   read("intent_id", order["intent_id"]), True)
-    return plan_t1(raw, ctx, seen, keys)
+
+
+def admit_intent(db, raw):
+    outbox.require_transaction(db)
+    seen = read_intake(db, raw)
+    if not seen.by_key and not seen.by_id:
+        store.committed(db).require_new_intent()
+    return seen
+
+
+def propose(db, raw, ctx, keys):
+    return plan_t1(raw, ctx, admit_intent(db, raw), keys)
 
 
 def originals(ctx, raw, plan):
@@ -144,13 +155,14 @@ def commit_intent(db, raw, ctx, keys, *, locked_check=None):
     with store.locked(db, "T1") as tx:
         if locked_check is not None:
             locked_check(tx)
+        seen = admit_intent(db, raw)
         assert tx.revision == 0 and not tx.facts and tx.state["status"] == "EMPTY"
         assert ctx.portfolio.reserved_cents == tx.state["reserved"] == 0
         assert not outbox.pending(db, SCOPE)
         quotes.store(db, SCOPE, ctx.quote)
         quote = quotes.lookup(db, SCOPE, "SYNTH", sim.START)
         assert quote == ctx.quote
-        plan = propose(db, raw, replace(ctx, quote=quote), keys)
+        plan = plan_t1(raw, replace(ctx, quote=quote), seen, keys)
         assert plan.verdict.passed, plan.verdict
         decision = decode(plan.decision, "RiskDecision")
         grant = json.loads(plan.issuance)
@@ -228,7 +240,8 @@ def check(tx, stage, ctx, raw, plan, presented):
     session = replace(ctx.session, operation=stage, principal=principal, role=role)
     portfolio = replace(ctx.portfolio, reserved_cents=tx.state["reserved"],
                         outstanding=(replace(plan.reservation, state=tx.state["status"]),))
-    quote = quotes.lookup(tx.db, SCOPE, "SYNTH", sim.START)
+    quote = quotes.lookup(tx.db, SCOPE, "SYNTH", datetime.fromisoformat(ctx.now))
+    assert quote == ctx.quote
     current = replace(ctx, session=session, portfolio=portfolio, quote=quote)
     verdict = recheck(stage, raw, current, plan, fence, presented)
     emit(stage, session=asdict(session), fence=asdict(fence), verdict=asdict(verdict),
@@ -418,10 +431,14 @@ def submission(tx, ctx, raw, plan, attempt):
                         digest(asdict(ticket)), sim.GENERATION)
     local = sim.Local(sim.GENERATION, (ticket,), fence.consumed_by, grant, fence.work[3],
                       risk["reserved_amount"], (), (fence.work[1],), (), (), fence.history_verified)
-    assert current.quote.as_of == sim.START
+    # The live book can differ from the signal's evidence and the opening tick.
+    quote_at = ms(current.quote.as_of.isoformat())
+    assert current.quote.as_of == sim.START + timedelta(milliseconds=quote_at)
+    if current.now == sim.timestamp(0):
+        assert quote_at == 0
     review = sim.Review(ms(current.now), lease.holder, lease.epoch, ticket.lease_end,
                         current.risk_version, current.mandate.policy_hash, origin.attempt_digest,
-                        0, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
+                        quote_at, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
                         current.healthy, current.entitled, current.quote.delayed, current.revoked,
                         current.kill_switch, current.frozen, tx.state["since"], verdict.passed)
     config = sim.Config(*SCOPE, "synthetic", "in_process", False, False,

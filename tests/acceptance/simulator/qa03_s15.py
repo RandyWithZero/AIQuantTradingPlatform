@@ -1,0 +1,399 @@
+"""S15/S16. One fresh QA-03 database, source directory and original I per node."""
+
+import json
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from backend.core.contracts import SCOPE, amount, decode, digest
+from backend.data import outbox, quotes
+from backend.oms import store
+from backend.oms.qa03_terminal import FreezeUnavailable, confirm_expired
+from backend.risk import dispatch, gate
+from backend.risk.model import Keys, Verdict
+from backend.simulator import evidence as sim
+from backend.simulator.proof import project
+from tests.acceptance.simulator import qa03_s05 as recovery
+from tests.acceptance.simulator import qa03_s06 as workers
+from tests.acceptance.simulator import qa03_s07_s08 as ack
+from tests.acceptance.simulator import qa03_v1 as q
+from tests.acceptance.simulator.qa03_s13_s14 import _anchor, _fixture
+from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
+from tests.oms.conftest import connect
+from tests.risk.conftest import ctx, vectors  # noqa: F401
+
+
+def _start(db, ctx, vectors, root, case):
+    fixture, scenario = _fixture(case)
+    assert fixture["policy"]["quote_age_ms_limit"] == 5000
+    raw, ctx = q.project(fixture, ctx, vectors)
+    order = outbox.canonical_intent(decode(raw, "OrderIntent"))
+    assert order["expires_at"] == ctx.mandate.expires_at == sim.timestamp(60000)
+    assert (order["qty"], order["limit_price"], order["side"]) == ("10", "10.00", "BUY")
+    assert ctx.portfolio.complete is True and not ctx.portfolio.outstanding
+    assert (ctx.portfolio.cash_cents, ctx.portfolio.shares, ctx.portfolio.reserved_cents) == (100000, 0, 0)
+    assert ctx.frozen is ctx.revoked is ctx.kill_switch is False
+    database = recovery._database(db)
+    origin = recovery.Origin(database[3], database, recovery._empty(db, root), raw,
+                             Keys(*(str(uuid4()) for _ in range(4))))
+    q.emit("INITIAL", case=case, database=database, control=origin.control, fixture=q.CHECKSUM,
+           intent=digest(json.loads(raw)), keys=asdict(origin.keys), portfolio=asdict(ctx.portfolio))
+    return fixture, scenario, origin, ctx
+
+
+def _tick(ctx, now, at, name):
+    stamp = datetime.fromisoformat(at)
+    quote = replace(ctx.quote, snapshot_id=name, as_of=stamp, received_at=stamp, available_at=stamp)
+    return replace(ctx, now=now, quote=quote, portfolio=replace(ctx.portfolio, as_of=now))
+
+
+def _sample(db, ctx, stage):
+    # Inspect the single raw intake sample before visible() excludes a future tick.
+    # This read may reject. Only lookup() supplies an eligible dispatch quote.
+    row, = db.execute("""
+        SELECT xmin::text, instrument_id,snapshot_id,as_of,received_at,available_at,
+               calendar_version,adjustment_version,license,delayed,bid_cents,ask_cents
+        FROM data01.quote WHERE environment=%s AND account_id=%s
+    """, SCOPE).fetchall()
+    quote = quotes.Quote(*row[1:])
+    assert quote == ctx.quote and quote is not ctx.quote
+    q.emit(stage, clock=ctx.now, quote=asdict(quote), quote_xmin=row[0], backend=workers._session(db).pid)
+    return row[0], quote
+
+
+def _snapshot(tx, origin):
+    db = tx.db
+    assert recovery._database(db) == origin.database
+    assert tx.state["frozen"] is False and not tx.pending
+    assert db.execute("""
+        SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
+               to_regclass('t4_batch'), to_regclass('t4_ack_slot')
+    """).fetchone() == (None,) * 5
+    assert not set(tx.facts).intersection(("qa03_spend", "fill", "delivery"))
+    audit = db.execute("SELECT xmin::text,* FROM oms_audit ORDER BY seq").fetchall()
+    assert all(row[-1]["state"]["frozen"] is False for row in audit)
+    owners = db.execute("SELECT kind,identity,xmin::text FROM oms_fact ORDER BY kind,identity").fetchall()
+    data = [db.execute(f"SELECT xmin::text,to_jsonb(t) FROM data01.{table} t ORDER BY to_jsonb(t)").fetchall()
+            for table in ("intake", "event_key", "delivery", "quote")]
+    return q.wire((_anchor(db), tx.state, tx.facts, audit, owners, data))
+
+
+def _result(tx, oracle, opening, counters=None):
+    # Only the original T2 attempt can start this lab's sole source writer.
+    if counters is None:
+        assert not set(tx.facts).intersection(("attempt", "consumed_by", "mapping"))
+        assert tx.state["deliveries"] == tx.state["watermark"] == 0
+        counters = dict(C=0, S=0)
+    observed = dict(calls=counters["C"], submissions=counters["S"],
+                    ledger_business_events=len(tx.facts.get("qa03_spend", {})),
+                    cash=amount(opening.cash_cents), position=str(opening.shares), reserved=amount(tx.state["reserved"]),
+                    releases=len(tx.facts.get("release", {})))
+    assert observed == oracle
+    q.emit("ECONOMICS", observed=observed, control=_anchor(tx.db))
+
+
+class _Denied(Exception):
+    """Exit without recording T1 success on an audit-only rejection."""
+
+
+def _entry(db, origin, ctx, reason, lease, first, initial):
+    raw, keys = origin.raw, origin.keys
+    with store.locked(db, "T1") as tx:
+        assert tx.revision == 0 and tx.state == origin.control[3] and not tx.facts
+        assert _anchor(db) == (origin.control[0], 0, origin.control[5])
+        assert _snapshot(tx, origin) == initial
+        owner, book = _sample(db, ctx, "SUBMIT_CHECK")
+        assert owner == first[0] and book is not first[1] and book == first[1]
+        current = replace(ctx, quote=book)
+        intent, target = gate._validate(raw, current, "T1")
+        assert current.mandate.valid_from <= current.now < intent["payload"]["expires_at"]
+        assert gate._limits(current, intent["payload"], target, None)
+        assert current.mandate.tick_cents == 1 and (book.bid_cents, book.ask_cents) == (999, 1000)
+        assert quotes._session("SYNTH", book.as_of) == quotes._session("SYNTH", datetime.fromisoformat(ctx.now))
+        plan = q.propose(db, raw, current, keys)
+        assert plan.verdict == Verdict((reason,) if reason else ()) and plan.replay_id is None
+        event = decode(plan.decision, "RiskDecision")
+        risk = event["payload"]
+        assert (event["event_id"], risk["decision_id"]) == (keys.event_id, keys.decision_id)
+        assert risk["intent_id"] == intent["payload"]["intent_id"] and risk["intent_hash"] == intent["payload"]["intent_hash"]
+        assert risk["evaluated_at"] == current.now and risk["expires_at"] == current.mandate.expires_at
+        q.emit("T1_DECISION", session=asdict(current.session), intent=intent, decision=event)
+        if reason:
+            assert risk["allowed"] is False and risk["reason_codes"] == [reason]
+            assert plan.binding_hash is plan.issuance is plan.reservation is None
+            assert _snapshot(tx, origin) == initial
+            raise _Denied(reason)
+        assert quotes.lookup(db, SCOPE, "SYNTH", datetime.fromisoformat(ctx.now)) == book
+        assert risk["allowed"] is True and plan.reservation.reserved_cents == 10000
+        assert json.loads(plan.issuance)["authorization_id"] == keys.authorization_id
+        assert outbox.record(db, SCOPE, intent, event, json.loads(plan.issuance), ctx.now) == (True, event)
+        tx.add("originals", q.originals(ctx, raw, plan))
+        tx.add("binding", plan.binding_hash)
+        tx.add("reserve", asdict(plan.reservation))
+        tx.state.update(status="PENDING", reserved=10000, lease=asdict(lease))
+        t1 = workers._xid(db)
+    return plan, t1
+
+
+def _intake(db, root, origin, ctx, reason, oracle, lease):
+    with db.transaction():
+        quotes.store(db, SCOPE, ctx.quote)
+    with connect(origin.schema) as reader, reader.transaction():
+        initial = _snapshot(store.committed(reader), origin)
+        first = _sample(reader, ctx, "H0_QUOTE")
+        try:
+            assert quotes.screen(first[1], datetime.fromisoformat(ctx.now)) == first[1]
+        except ValueError as err:
+            assert reason in ("QUOTE_STALE", "QUOTE_FUTURE") and err.args == (reason,)
+        else:
+            assert reason in (None, "AUTH_EXPIRED")
+        preview = replace(ctx, quote=first[1], session=replace(ctx.session, operation="PREVIEW"))
+        assert gate.preview(origin.raw, preview) == Verdict((reason,) if reason else ())
+    try:
+        plan, t1 = _entry(db, origin, ctx, reason, lease, first, initial)
+    except _Denied as err:
+        assert reason and err.args == (reason,)
+        with connect(origin.schema) as reader, reader.transaction():
+            tx = store.committed(reader)
+            assert _snapshot(tx, origin) == initial
+            assert not tx.facts and tx.revision == 0 and not outbox.pending(reader, SCOPE)
+            recovery._no_dispatch(reader, root)
+            _result(tx, oracle, ctx.portfolio)
+        return None
+    assert reason is None
+    ref = plan.reservation.intent_id
+    assert list(map(str, outbox.pending(db, SCOPE))) == [ref]
+    with store.locked(db, "RECEIVE") as tx:
+        assert tx.revision == 1 and tx.state["lease"] == asdict(lease)
+        assert recovery._status(db, t1) == "committed"
+        assert _anchor(db)[:2] == (_owner(t1), 1)
+        assert tx.state["frozen"] is False and tx.get("binding") == plan.binding_hash
+        assert tx.get("originals") == q.originals(ctx, origin.raw, plan)
+        assert q.wire(tx.get("reserve")) == q.wire(asdict(plan.reservation))
+        result = q.receive_work(tx, origin.raw, ctx, origin.keys, plan)
+        assert tuple(map(q.wire, result)) == (origin.raw, plan.decision, plan.issuance)
+        received = workers._xid(db)
+    return plan, t1, received
+
+
+def _age(db, ctx, vectors, root, age, reason):
+    fixture, case, origin, ctx = _start(db, ctx, vectors, root, "S15")
+    assert case["actions"] == ["check_age_H0", "attempt_submit_with_freshness_check"]
+    variants = {v["quote_age_seconds"]: v["oracle"] for v in case["variants"]}
+    assert variants == {"4.999": "pending", "5.000": "unchanged", "5.001": "unchanged"}
+    key = "unchanged" if age == -1 else variants[f"{age // 1000}.{age % 1000:03}"]
+    oracle = fixture["oracles"][key]
+    ctx = _tick(ctx, sim.timestamp(6000), sim.timestamp(6000 - age), "s15")
+    assert datetime.fromisoformat(ctx.now) - ctx.quote.as_of == timedelta(milliseconds=age)
+    pair = _intake(db, root, origin, ctx, reason, oracle, q.LEASE)
+    if reason:
+        assert pair is None
+        return
+    plan, _, _ = pair
+    assert age == 4999
+    with ExitStack() as stack:
+        source, ticket = q.dispatch(db, origin.raw, ctx, plan, stack, root)
+        cut = source.cut
+        assert source.counters == dict(C=1, S=1, calls=("ACCEPTED",))
+    # The original writer has exited. Read back by the T2 reference and original head.
+    assert source.read((cut.checkpoint,)) == cut and cut.checkpoint.revision == 1
+    cb, = cut.callbacks
+    event = decode(cb.raw, "ExecutionReport")
+    assert cb == cut.outcome.response and event["payload"]["status"] == "ACK" and event["occurred_at"] == ctx.now
+    assert cut.outcome.ref == ticket.ref and cut.outcome.position == len(cut.records) == 7
+    streams = project(cut.records, 10)
+    assert streams["orders"] == [dict(ref=ticket.ref, order="O1", status="OPEN", status_at=None,
+                                      cumulative=0, leaves=10)]
+    assert streams["fills"] == [] and streams["balances"] == [["USD", "1000.00"]]
+    assert streams["positions"] == [["SYNTH", 0]]
+    with connect(origin.schema) as reader, reader.transaction():
+        tx = store.committed(reader)
+        _snapshot(tx, origin)
+        q.verify_work(tx, ctx, origin.raw, plan)
+        q.check_writes(reader)
+        assert tx.revision == 4 and tx.state["status"] == "OPEN"
+        assert tx.get("consumed_by") == tx.get("attempt")["attempt_id"] == ticket.attempt_id
+        assert tx.get("mapping") == ack._mapping(cut.outcome)
+        _result(tx, oracle, ctx.portfolio, source.counters)
+
+
+def test_s15_age_4999_pending(db, ctx, vectors, tmp_path):
+    _age(db, ctx, vectors, tmp_path / "gateway", 4999, None)
+
+
+def test_s15_age_5000_stale(db, ctx, vectors, tmp_path):
+    _age(db, ctx, vectors, tmp_path / "gateway", 5000, "QUOTE_STALE")
+
+
+def test_s15_age_5001_stale(db, ctx, vectors, tmp_path):
+    _age(db, ctx, vectors, tmp_path / "gateway", 5001, "QUOTE_STALE")
+
+
+def test_s15_future_1ms(db, ctx, vectors, tmp_path):
+    _age(db, ctx, vectors, tmp_path / "gateway", -1, "QUOTE_FUTURE")
+
+
+def test_s16_expired_at_entry(db, ctx, vectors, tmp_path):
+    fixture, case, origin, ctx = _start(db, ctx, vectors, tmp_path / "gateway", "S16")
+    entry = case["variants"][0]
+    assert case["actions"] == ["attempt_submit"] and entry["expires_at"] == "2026-01-05T14:29:59.999Z"
+    ctx = replace(ctx, mandate=replace(ctx.mandate, expires_at=entry["expires_at"]))
+    assert _intake(db, tmp_path / "gateway", origin, ctx, "AUTH_EXPIRED",
+                   fixture["oracles"][entry["oracle"]], q.LEASE) is None
+
+
+def _owner(xid):
+    return str(int(xid) & 0xffffffff)
+
+
+def _unused(root, directory):
+    current = root.parent.stat()
+    assert (current.st_dev, current.st_ino) == (directory.st_dev, directory.st_ino)
+    assert not root.parent.is_symlink() and not list(root.parent.iterdir())
+
+
+def _ready(tx, origin, ctx, pair, lease, root, directory):
+    """The one v1 writer can only start after committed T2. Prove the entire prior prefix."""
+    plan, t1, received = pair
+    db = tx.db
+    _unused(root, directory)
+    recovery._no_dispatch(db, root)
+    snapshot = _snapshot(tx, origin)
+    expected = dict(origin.control[3], status="READY", lease=asdict(lease), reserved=10000)
+    assert tx.revision == 2 and q.wire(tx.state) == q.wire(expected)
+    assert set(tx.facts) == {"originals", "binding", "reserve", "work"}
+    assert all(list(items) == ["one"] for items in tx.facts.values())
+    assert tx.get("reserve")["reservation_id"] == origin.keys.reservation_id
+    q.verify_work(tx, ctx, origin.raw, plan)
+    assert recovery._status(db, t1) == recovery._status(db, received) == "committed"
+    a, b = _owner(t1), _owner(received)
+    assert a != b and _anchor(db)[:2] == (b, 2)
+    audit = db.execute("SELECT action,result,xmin::text,before_hash,snapshot FROM oms_audit ORDER BY seq").fetchall()
+    assert [row[:3] for row in audit] == [("T1", "OK", a), ("RECEIVE", "OK", b)]
+    assert audit[0][3] == origin.control[5]
+    assert q.wire(audit[0][4]["state"]) == q.wire(dict(expected, status="PENDING"))
+    assert q.wire(audit[1][4]["state"]) == q.wire(expected)
+    assert audit[0][4]["additions"] == [["originals", "one"], ["binding", "one"], ["reserve", "one"]]
+    assert audit[1][4]["additions"] == [["work", "one"]]
+    assert db.execute("SELECT xmin::text FROM data01.intake").fetchall() == [(a,)]
+    assert db.execute("SELECT xmin::text FROM data01.delivery").fetchall() == [(b,)]
+    assert db.execute("SELECT xmin::text FROM data01.event_key").fetchall() == [(a,), (a,)]
+    assert dict(ack._owners(db)) == dict(originals=a, reserve=a, binding=a, work=b)
+    return snapshot
+
+
+def _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed):
+    plan, t1, received = pair
+    try:
+        with store.locked(db, "T2") as tx:
+            db.execute("LOCK TABLE oms_fact,oms_audit,data01.intake,data01.delivery,"
+                       "data01.event_key,data01.quote IN SHARE MODE")
+            unit = (workers._session(db), workers._xid(db))
+            unit[0].verify(origin.database, db.info.backend_pid)
+            assert unit[1] not in (t1, received)
+            assert _ready(tx, origin, ctx, pair, lease, root, directory) == before
+            current_quote = quotes.lookup(db, SCOPE, "SYNTH", datetime.fromisoformat(observed.now))
+            assert current_quote == observed.quote and current_quote.as_of == datetime.fromisoformat(observed.now)
+            live = replace(observed, quote=current_quote, session=replace(
+                ctx.session, operation="T2", principal=lease.holder, role="EXECUTOR"),
+                portfolio=replace(observed.portfolio, outstanding=(plan.reservation,),
+                                  reserved_cents=tx.state["reserved"]))
+            assert live.now == live.portfolio.as_of == sim.timestamp(60001)
+            assert live.mandate == ctx.mandate and live.revoked is False
+            assert live.mandate.expires_at == json.loads(plan.issuance)["expires_at"] == sim.timestamp(60000)
+            assert live.risk_version == ctx.risk_version and live.signal == ctx.signal and live.evidence == ctx.evidence
+            fence = dispatch.Fence(SCOPE, "RISK", tx.get("binding"), tuple(tx.get("work")),
+                                   dispatch.Lease(**tx.state["lease"]), True, True, True,
+                                   tx.state["status"], None, None, None, True)
+            assert _ready(store.committed(db), origin, ctx, pair, lease, root, directory) == before
+            assert _snapshot(tx, origin) == before and (workers._session(db), workers._xid(db)) == unit
+            verdict = confirm_expired(tx, origin.raw, ctx, plan, live, fence, lease)
+            assert (workers._session(db), workers._xid(db)) == unit
+            assert live.frozen is tx.state["frozen"] is False and tx.result == "CLOSED"
+            assert verdict == Verdict(("AUTH_EXPIRED",))
+    except FreezeUnavailable as err:
+        assert live.frozen is None and tx.state["frozen"] is False and not tx.pending
+        verdict, = err.args
+        assert verdict == Verdict(("ACCOUNT_FROZEN", "AUTH_EXPIRED"))
+        assert recovery._status(db, unit[1]) == "aborted"
+    q.emit("S16_T2", now=live.now, session=asdict(live.session), fence=asdict(fence),
+           live_freeze=live.frozen, stored_freeze=tx.state["frozen"], verdict=asdict(verdict),
+           transaction=unit[1], t1=t1, received=received)
+    return unit[1]
+
+
+def _after(origin, ctx, pair, lease, root, directory, before, xid, missing, oracle, stage):
+    with connect(origin.schema) as reader, reader.transaction():
+        tx = store.committed(reader)
+        assert recovery._database(reader) == origin.database
+        if missing:
+            assert recovery._status(reader, xid) == "aborted"
+            snapshot = _ready(tx, origin, ctx, pair, lease, root, directory)
+            assert snapshot == before
+        else:
+            assert recovery._status(reader, xid) == "committed"
+            _unused(root, directory)
+            recovery._no_dispatch(reader, root)
+            snapshot = _snapshot(tx, origin)
+            anchor, state, facts, audit, owners, data = json.loads(before)
+            state.update(status="CLOSED", reserved=0, last_time=sim.timestamp(60001))
+            facts["release"] = {"one": dict(reservation_id=origin.keys.reservation_id,
+                                            amount_minor=10000, reason="UNATTEMPTED", watermark=0)}
+            control, actual, rows, history, writes, current_data = json.loads(snapshot)
+            assert control[:2] == [_owner(xid), 3] and _owner(xid) not in (anchor[0], _owner(pair[1]))
+            assert q.wire((actual, rows, current_data)) == q.wire((state, facts, data))
+            assert q.wire(history[:-1]) == q.wire(audit)
+            assert history[-1][:5] == [_owner(xid), 3, "T2", "CLOSED", anchor[2]]
+            assert q.wire(history[-1][6]["state"]) == q.wire(actual)
+            assert history[-1][5] == control[2] and history[-1][6]["additions"] == [["release", "one"]]
+            assert writes == sorted(owners + [["release", "one", _owner(xid)]])
+            assert not outbox.pending(reader, SCOPE)
+        _result(tx, oracle, ctx.portfolio)
+        session = workers._session(reader)
+        session.verify(origin.database, reader.info.backend_pid)
+        q.emit(stage, anchor=_anchor(reader), observed_xid=xid, state=tx.state,
+               release=tx.get("release"), reader=asdict(session))
+        return snapshot, session
+
+
+def _expiry(db, ctx, vectors, tmp_path, missing):
+    root = tmp_path / "only-source" / "gateway"
+    root.parent.mkdir()
+    directory = root.parent.stat()
+    fixture, case, origin, ctx = _start(db, ctx, vectors, root, "S16")
+    evidence = "missing_freeze_state" if missing else "complete_unclaimed_ready"
+    variant, = (v for v in case["variants"] if v.get("evidence") == evidence)
+    assert variant["advance_clock_at"] == "H2" and variant["after"] == ["cleanup", "reread"]
+    assert q.ms(variant["now"]) == 60001 and q.ms(q.LEASE.expires_at) == 30000
+    # An original 90s synthetic lease on T1, never a renewal of the default 30s lease.
+    lease = replace(q.LEASE, expires_at=sim.timestamp(90000))
+    oracle = fixture["oracles"][variant["oracle"]]
+    pair = _intake(db, root, origin, ctx, None, oracle, lease)
+    now = variant["now"]
+    observed = _tick(ctx, now, now, "s16-h2")
+    if missing:
+        observed = replace(observed, frozen=None)
+    with db.transaction():
+        quotes.store(db, SCOPE, observed.quote)
+    with connect(origin.schema) as reader, reader.transaction():
+        before = _ready(store.committed(reader), origin, ctx, pair, lease, root, directory)
+        q.emit("H2_READY", anchor=_anchor(reader), clock=now, original_lease=asdict(lease),
+               t1=pair[1], received=pair[2], reservation=asdict(pair[0].reservation))
+    xid = _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed)
+    args = (origin, ctx, pair, lease, root, directory, before, xid, missing, oracle)
+    closed, first = _after(*args, "cleanup")
+    reread, second = _after(*args, "reread")
+    assert first != second and reread == closed
+    if missing:
+        # T418: an aborted local xid and equal endpoints do not define the
+        # independent producer's no-write cleanup.transaction or its write set.
+        raise RuntimeError("BLOCKED:S16_NO_WRITE_TRANSACTION_UNDEFINED")
+
+
+def test_s16_expired_ready_release_once(db, ctx, vectors, tmp_path):
+    _expiry(db, ctx, vectors, tmp_path, False)
+
+
+def test_s16_expired_ready_missing_freeze(db, ctx, vectors, tmp_path):
+    _expiry(db, ctx, vectors, tmp_path, True)

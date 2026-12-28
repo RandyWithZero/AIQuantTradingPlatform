@@ -77,6 +77,16 @@ class Locked:
         self.result = code
         return code
 
+    def require_new_intent(self):
+        """Single-order v1 admission under the account lock, after both key misses."""
+        if self.state["frozen"] is not False:
+            raise ValueError("ACCOUNT_FROZEN")
+        # CALL may roll back after the venue accepted. T2 survives even if
+        # RECOVER never starts. Do not wait for an UNKNOWN audit to block risk.
+        if self.state["status"] == "ATTEMPTED" or (
+                "mapping" not in self.facts and ("attempt" in self.facts or "consumed_by" in self.facts)):
+            raise ValueError("ACCOUNT_BUSY")
+
     def hold(self, code, now):
         s = self.state
         s["frozen"] = True

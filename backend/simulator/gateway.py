@@ -41,11 +41,20 @@ class _Journal:
                        self.cancelling])
 
 
+def _authorize(resolve, session, action, owner=None):
+    access = resolve(session)
+    if not (type(access) is tuple and len(access) == 3 and access[0] == DOMAIN
+            and type(access[1]) is frozenset and action in access[1]
+            and type(access[2]) is str and access[2].strip()
+            and (action != "submit" or access[2] == owner)):
+        raise PermissionError("FORBIDDEN")
+
+
 class Gateway:
     """The resolver returns (domain, frozenset of actions, principal) or None."""
 
     def __init__(self, config: Config, origin: Origin, local: Local, review: Review,
-                 resolve, *, fault=None):
+                 resolve, *, fault=None, source_dir=None):
         require(type(config) is Config, "CONFIG_UNSAFE")
         config.check()
         require(type(origin) is Origin and callable(resolve))
@@ -64,14 +73,14 @@ class Gateway:
         self._fence_reason = None
         self._high = {}
         self._install(local, review)
+        self._source = None
+        if source_dir is not None:
+            from .source import _Writer
+            self._check_local()
+            self._source = _Writer(source_dir, origin)
 
     def _authorize(self, session, action):
-        access = self._resolve(session)
-        if not (type(access) is tuple and len(access) == 3 and access[0] == DOMAIN
-                and type(access[1]) is frozenset and action in access[1]
-                and type(access[2]) is str and access[2].strip()
-                and (action != "submit" or access[2] == self._ticket.owner)):
-            raise PermissionError("FORBIDDEN")
+        _authorize(self._resolve, session, action, self._ticket.owner)
 
     def _fence(self, reason):
         # One consumed attempt per instance. Recovery cannot clear its first refusal.
@@ -126,6 +135,8 @@ class Gateway:
 
     def _check(self):
         j = self._journal
+        if self._source is not None:
+            self._source.check(j)
         require(j.fingerprint() == self._anchor)
         if not j.outcome:
             require(not j.records and not j.events and not j.cancelling)
@@ -140,7 +151,11 @@ class Gateway:
                         dict(state=o.state, binding=asdict(self._ticket))))
 
     def _commit(self, journal):
-        self._anchor = journal.fingerprint()
+        anchor = journal.fingerprint()
+        if self._source is not None:
+            # Still under the instance lock. Never expose an uncommitted ACK or fill.
+            self._source.append(self._journal, journal)
+        self._anchor = anchor
         self._journal = journal
 
     def _bound(self, ticket):
@@ -210,6 +225,9 @@ class Gateway:
         self._commit(replace(j, outcome=outcome))
         return outcome
 
+    def _record_pending(self):
+        """Only the opt-in S14 gateway persists a pending attempt."""
+
     def submit(self, session, ticket):
         with self._lock:
             self._calls.append("ENTERED")
@@ -224,6 +242,7 @@ class Gateway:
                 self._eligible()
                 if self._fault == "BEFORE_ACCEPT":
                     self._fence("UNKNOWN")
+                    self._record_pending()
                     raise TimeoutError("UNKNOWN")
                 result = self._decide("ACCEPTED")
                 if self._fault == "LOSE_ACK":

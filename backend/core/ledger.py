@@ -201,6 +201,16 @@ class Ledger:
         self._journal += (receipt,)
         self._committed += 1
 
+    def _restore_receipt(self, raw, callback_id, audit):
+        """Replay a persisted prefix on a private new instance without another intake."""
+        self._order.report(raw)
+        item = _Delivery.capture(self._committed + 1, callback_id, raw, self._binding)
+        receipt = self._stage(self._rebuild(), item)
+        if receipt.audit != json.dumps(audit, sort_keys=True).encode():
+            raise HistoryError("T4_AUDIT")
+        self._inbox.append(item)
+        self._commit(receipt)
+
     def _drain(self):
         if self._mismatch:
             raise HistoryError("HOLD")
@@ -213,6 +223,9 @@ class Ledger:
             self._commit(receipt)
             results.append(json.loads(receipt.audit)["result"])
         return results
+
+    def _next_delivery(self, raw, callback_id):
+        return _Delivery.capture(len(self._inbox) + 1, callback_id, raw, self._binding)
 
     def consume(self, raw: bytes, *, source: str, callback_id: str) -> str:
         """Internal trusted adapter only. HTTP never exposes this method."""
@@ -229,9 +242,7 @@ class Ledger:
                 # Unbound input never creates a key, audit row or hold under A.
                 self._quarantine.append((sha256(raw).hexdigest(), str(error)))
                 return "QUARANTINE"
-            self._inbox.append(_Delivery.capture(
-                len(self._inbox) + 1, callback_id, raw, self._binding
-            ))
+            self._inbox.append(self._next_delivery(raw, callback_id))
             return self._drain()[-1]
 
     def recover(self) -> list[str]:
