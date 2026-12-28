@@ -6,6 +6,8 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+import pytest
+
 from backend.core.contracts import SCOPE, amount, decode, digest
 from backend.data import outbox, quotes
 from backend.oms import store
@@ -19,6 +21,7 @@ from tests.acceptance.simulator import qa03_s06 as workers
 from tests.acceptance.simulator import qa03_s07_s08 as ack
 from tests.acceptance.simulator import qa03_v1 as q
 from tests.acceptance.simulator.qa03_s13_s14 import _anchor, _fixture
+from tests.acceptance.simulator.qa03_s16_evidence import Evidence, STEPS
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
 from tests.oms.conftest import connect
 from tests.risk.conftest import ctx, vectors  # noqa: F401
@@ -62,14 +65,17 @@ def _sample(db, ctx, stage):
     return row[0], quote
 
 
-def _snapshot(tx, origin):
+def _snapshot(tx, origin, window=None):
     db = tx.db
     assert recovery._database(db) == origin.database
     assert tx.state["frozen"] is False and not tx.pending
-    assert db.execute("""
-        SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
-               to_regclass('t4_batch'), to_regclass('t4_ack_slot')
-    """).fetchone() == (None,) * 5
+    if window is None:
+        assert db.execute("""
+            SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
+                   to_regclass('t4_batch'), to_regclass('t4_ack_slot')
+        """).fetchone() == (None,) * 5
+    else:
+        window.check_local(tx, origin)
     assert not set(tx.facts).intersection(("qa03_spend", "fill", "delivery"))
     audit = db.execute("SELECT xmin::text,* FROM oms_audit ORDER BY seq").fetchall()
     assert all(row[-1]["state"]["frozen"] is False for row in audit)
@@ -97,12 +103,12 @@ class _Denied(Exception):
     """Exit without recording T1 success on an audit-only rejection."""
 
 
-def _entry(db, origin, ctx, reason, lease, first, initial):
+def _entry(db, origin, ctx, reason, lease, first, initial, window=None):
     raw, keys = origin.raw, origin.keys
     with store.locked(db, "T1") as tx:
         assert tx.revision == 0 and tx.state == origin.control[3] and not tx.facts
         assert _anchor(db) == (origin.control[0], 0, origin.control[5])
-        assert _snapshot(tx, origin) == initial
+        assert _snapshot(tx, origin, window) == initial
         owner, book = _sample(db, ctx, "SUBMIT_CHECK")
         assert owner == first[0] and book is not first[1] and book == first[1]
         current = replace(ctx, quote=book)
@@ -136,11 +142,11 @@ def _entry(db, origin, ctx, reason, lease, first, initial):
     return plan, t1
 
 
-def _intake(db, root, origin, ctx, reason, oracle, lease):
+def _intake(db, root, origin, ctx, reason, oracle, lease, *, window=None, source=None):
     with db.transaction():
         quotes.store(db, SCOPE, ctx.quote)
     with connect(origin.schema) as reader, reader.transaction():
-        initial = _snapshot(store.committed(reader), origin)
+        initial = _snapshot(store.committed(reader), origin, window)
         first = _sample(reader, ctx, "H0_QUOTE")
         try:
             assert quotes.screen(first[1], datetime.fromisoformat(ctx.now)) == first[1]
@@ -151,7 +157,7 @@ def _intake(db, root, origin, ctx, reason, oracle, lease):
         preview = replace(ctx, quote=first[1], session=replace(ctx.session, operation="PREVIEW"))
         assert gate.preview(origin.raw, preview) == Verdict((reason,) if reason else ())
     try:
-        plan, t1 = _entry(db, origin, ctx, reason, lease, first, initial)
+        plan, t1 = _entry(db, origin, ctx, reason, lease, first, initial, window)
     except _Denied as err:
         assert reason and err.args == (reason,)
         with connect(origin.schema) as reader, reader.transaction():
@@ -162,6 +168,10 @@ def _intake(db, root, origin, ctx, reason, oracle, lease):
             _result(tx, oracle, ctx.portfolio)
         return None
     assert reason is None
+    if window is not None:
+        source.observe(origin, "T1_PENDING")
+        batches = window.observe(origin, "T1_PENDING", revision=1)
+        assert type(batches) is int and batches == 0
     ref = plan.reservation.intent_id
     assert list(map(str, outbox.pending(db, SCOPE))) == [ref]
     with store.locked(db, "RECEIVE") as tx:
@@ -253,13 +263,14 @@ def _unused(root, directory):
     assert not root.parent.is_symlink() and not list(root.parent.iterdir())
 
 
-def _ready(tx, origin, ctx, pair, lease, root, directory):
+def _ready(tx, origin, ctx, pair, lease, root, directory, window=None):
     """The one v1 writer can only start after committed T2. Prove the entire prior prefix."""
     plan, t1, received = pair
     db = tx.db
-    _unused(root, directory)
-    recovery._no_dispatch(db, root)
-    snapshot = _snapshot(tx, origin)
+    if window is None:
+        _unused(root, directory)
+        recovery._no_dispatch(db, root)
+    snapshot = _snapshot(tx, origin, window)
     expected = dict(origin.control[3], status="READY", lease=asdict(lease), reserved=10000)
     assert tx.revision == 2 and q.wire(tx.state) == q.wire(expected)
     assert set(tx.facts) == {"originals", "binding", "reserve", "work"}
@@ -283,16 +294,24 @@ def _ready(tx, origin, ctx, pair, lease, root, directory):
     return snapshot
 
 
-def _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed):
+def _terminal(db, xid, expected):
+    actual = recovery._status(db, xid)
+    if actual not in ("committed", "aborted"):
+        raise RuntimeError("BLOCKED:S16_TRANSACTION_OUTCOME", xid)
+    assert actual == expected, (xid, actual, expected)
+
+
+def _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed, proof, window, source):
     plan, t1, received = pair
     try:
         with store.locked(db, "T2") as tx:
             db.execute("LOCK TABLE oms_fact,oms_audit,data01.intake,data01.delivery,"
                        "data01.event_key,data01.quote IN SHARE MODE")
+            db.execute("LOCK TABLE t4_control,t4_inbox,t4_receipt,t4_ack_slot,t4_batch IN SHARE MODE")
             unit = (workers._session(db), workers._xid(db))
             unit[0].verify(origin.database, db.info.backend_pid)
             assert unit[1] not in (t1, received)
-            assert _ready(tx, origin, ctx, pair, lease, root, directory) == before
+            assert _ready(tx, origin, ctx, pair, lease, root, directory, window) == before
             current_quote = quotes.lookup(db, SCOPE, "SYNTH", datetime.fromisoformat(observed.now))
             assert current_quote == observed.quote and current_quote.as_of == datetime.fromisoformat(observed.now)
             live = replace(observed, quote=current_quote, session=replace(
@@ -306,36 +325,70 @@ def _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed):
             fence = dispatch.Fence(SCOPE, "RISK", tx.get("binding"), tuple(tx.get("work")),
                                    dispatch.Lease(**tx.state["lease"]), True, True, True,
                                    tx.state["status"], None, None, None, True)
-            assert _ready(store.committed(db), origin, ctx, pair, lease, root, directory) == before
-            assert _snapshot(tx, origin) == before and (workers._session(db), workers._xid(db)) == unit
-            verdict = confirm_expired(tx, origin.raw, ctx, plan, live, fence, lease)
+            assert _ready(store.committed(db), origin, ctx, pair, lease, root, directory, window) == before
+            assert _snapshot(tx, origin, window) == before and (workers._session(db), workers._xid(db)) == unit
+            # READY is the committed cut at refusal. Keep its tables locked
+            # through T2 while Core observes revision 2 on a fresh connection.
+            proof.ledger("denied", window, origin, 2, ctx.portfolio)
+            source.observe(origin, "BEFORE_CONFIRM")
             assert (workers._session(db), workers._xid(db)) == unit
+
+            # Inspect the original READY under the same lock after refusal,
+            # before store.locked flushes any pending release or audit.
+            def denied(verdict):
+                expected = ("ACCOUNT_FROZEN", "AUTH_EXPIRED") if observed.frozen is None else ("AUTH_EXPIRED",)
+                assert verdict == Verdict(expected)
+                stored = store.committed(db)
+                proof.oms("denied", stored)
+                proof.source("denied", source, origin)
+                if proof.gaps or proof.failures:
+                    proof.require()
+                assert _ready(stored, origin, ctx, pair, lease, root, directory, window) == before
+                assert (workers._session(db), workers._xid(db)) == unit
+
+            try:
+                verdict = confirm_expired(tx, origin.raw, ctx, plan, live, fence, lease)
+            except FreezeUnavailable as err:
+                denied(err.args[0])
+                assert _ready(tx, origin, ctx, pair, lease, root, directory, window) == before
+                raise
+            denied(verdict)
             assert live.frozen is tx.state["frozen"] is False and tx.result == "CLOSED"
-            assert verdict == Verdict(("AUTH_EXPIRED",))
+            assert tx.state["status"] == "CLOSED" and tx.state["reserved"] == 0
+            assert [(kind, key) for kind, key, _ in tx.pending] == [("release", "one")]
+            assert tx.get("release") == dict(reservation_id=origin.keys.reservation_id,
+                                             amount_minor=10000, reason="UNATTEMPTED", watermark=0)
+            assert not set(tx.facts).intersection(("attempt", "attempt_hash", "consumed_by", "qa03_spend"))
+            assert (workers._session(db), workers._xid(db)) == unit
     except FreezeUnavailable as err:
         assert live.frozen is None and tx.state["frozen"] is False and not tx.pending
         verdict, = err.args
         assert verdict == Verdict(("ACCOUNT_FROZEN", "AUTH_EXPIRED"))
-        assert recovery._status(db, unit[1]) == "aborted"
+        _terminal(db, unit[1], "aborted")
     q.emit("S16_T2", now=live.now, session=asdict(live.session), fence=asdict(fence),
            live_freeze=live.frozen, stored_freeze=tx.state["frozen"], verdict=asdict(verdict),
            transaction=unit[1], t1=t1, received=received)
     return unit[1]
 
 
-def _after(origin, ctx, pair, lease, root, directory, before, xid, missing, oracle, stage):
+def _after(origin, ctx, pair, lease, root, directory, before, xid, missing, proof, window, source, stage):
     with connect(origin.schema) as reader, reader.transaction():
+        if recovery._database(reader) != origin.database:
+            raise RuntimeError("BLOCKED:S16_DATABASE_IDENTITY")
+        session = workers._session(reader)
+        session.verify(origin.database, reader.info.backend_pid)
         tx = store.committed(reader)
-        assert recovery._database(reader) == origin.database
+        proof.oms(stage, tx)
+        proof.readback(stage, source, window, origin, 2 if missing else 3, ctx.portfolio)
+        if proof.gaps or proof.failures:
+            proof.require()
         if missing:
-            assert recovery._status(reader, xid) == "aborted"
-            snapshot = _ready(tx, origin, ctx, pair, lease, root, directory)
+            _terminal(reader, xid, "aborted")
+            snapshot = _ready(tx, origin, ctx, pair, lease, root, directory, window)
             assert snapshot == before
         else:
-            assert recovery._status(reader, xid) == "committed"
-            _unused(root, directory)
-            recovery._no_dispatch(reader, root)
-            snapshot = _snapshot(tx, origin)
+            _terminal(reader, xid, "committed")
+            snapshot = _snapshot(tx, origin, window)
             anchor, state, facts, audit, owners, data = json.loads(before)
             state.update(status="CLOSED", reserved=0, last_time=sim.timestamp(60001))
             facts["release"] = {"one": dict(reservation_id=origin.keys.reservation_id,
@@ -349,27 +402,34 @@ def _after(origin, ctx, pair, lease, root, directory, before, xid, missing, orac
             assert history[-1][5] == control[2] and history[-1][6]["additions"] == [["release", "one"]]
             assert writes == sorted(owners + [["release", "one", _owner(xid)]])
             assert not outbox.pending(reader, SCOPE)
-        _result(tx, oracle, ctx.portfolio)
-        session = workers._session(reader)
-        session.verify(origin.database, reader.info.backend_pid)
         q.emit(stage, anchor=_anchor(reader), observed_xid=xid, state=tx.state,
                release=tx.get("release"), reader=asdict(session))
         return snapshot, session
 
 
 def _expiry(db, ctx, vectors, tmp_path, missing):
+    from tests.core.qa03_unclaimed import BatchWindow
+    from tests.simulator.qa03_unclaimed import SourceWindow
+
     root = tmp_path / "only-source" / "gateway"
     root.parent.mkdir()
     directory = root.parent.stat()
     fixture, case, origin, ctx = _start(db, ctx, vectors, root, "S16")
     evidence = "missing_freeze_state" if missing else "complete_unclaimed_ready"
     variant, = (v for v in case["variants"] if v.get("evidence") == evidence)
+    assert case["actions"] == ["attempt_submit"]
+    assert variant["oracle"] == ("held_ready" if missing else "expired_ready")
     assert variant["advance_clock_at"] == "H2" and variant["after"] == ["cleanup", "reread"]
     assert q.ms(variant["now"]) == 60001 and q.ms(q.LEASE.expires_at) == 30000
     # An original 90s synthetic lease on T1, never a renewal of the default 30s lease.
     lease = replace(q.LEASE, expires_at=sim.timestamp(90000))
     oracle = fixture["oracles"][variant["oracle"]]
-    pair = _intake(db, root, origin, ctx, None, oracle, lease)
+    source = SourceWindow(db, origin, root, fixture)
+    window = BatchWindow(db, origin)
+    batches = window.observe(origin, "INITIAL", revision=0)
+    assert type(batches) is int and batches == 0
+    pair = _intake(db, root, origin, ctx, None, oracle, lease, window=window, source=source)
+    source.observe(origin, "H2")
     now = variant["now"]
     observed = _tick(ctx, now, now, "s16-h2")
     if missing:
@@ -377,18 +437,38 @@ def _expiry(db, ctx, vectors, tmp_path, missing):
     with db.transaction():
         quotes.store(db, SCOPE, observed.quote)
     with connect(origin.schema) as reader, reader.transaction():
-        before = _ready(store.committed(reader), origin, ctx, pair, lease, root, directory)
+        before = _ready(store.committed(reader), origin, ctx, pair, lease, root, directory, window)
         q.emit("H2_READY", anchor=_anchor(reader), clock=now, original_lease=asdict(lease),
                t1=pair[1], received=pair[2], reservation=asdict(pair[0].reservation))
-    xid = _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed)
-    args = (origin, ctx, pair, lease, root, directory, before, xid, missing, oracle)
-    closed, first = _after(*args, "cleanup")
-    reread, second = _after(*args, "reread")
-    assert first != second and reread == closed
-    if missing:
-        # T418: an aborted local xid and equal endpoints do not define the
-        # independent producer's no-write cleanup.transaction or its write set.
-        raise RuntimeError("BLOCKED:S16_NO_WRITE_TRANSACTION_UNDEFINED")
+    proof = Evidence(fixture["oracles"]["held_ready"], oracle, origin.keys.reservation_id)
+    stage = "denied"
+    try:
+        xid = _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed, proof, window, source)
+        proof.retain(stage, "verified", True)
+        args = (origin, ctx, pair, lease, root, directory, before, xid, missing, proof, window, source)
+        stage = "cleanup"
+        closed, first = _after(*args, stage)
+        proof.retain(stage, "verified", True)
+        stage = "reread"
+        reread, second = _after(*args, stage)
+        assert first != second and reread == closed
+        assert [name for name, _ in source.history] == ["INITIAL", "T1_PENDING", "H2", "BEFORE_CONFIRM", *STEPS]
+        proof.retain(stage, "verified", True)
+    except Exception as error:
+        if isinstance(error, AssertionError) or error.args == ("HISTORY_DAMAGED",):
+            proof.failures.append(stage + ".invariant")
+        proof.gaps.append(f"{stage}.{type(error).__name__}")
+        result = proof.report()
+        error.add_note(str(result))
+        try:
+            q.emit("S16_H2", **result)
+        except Exception as output_error:
+            error.add_note(f"S16_H2 output: {output_error!r}")
+        if proof.failures:
+            raise AssertionError("FAIL:S16_H2", result) from error
+        raise RuntimeError("BLOCKED:S16_H2", result) from error
+    q.emit("S16_H2", **proof.report())
+    proof.require()
 
 
 def test_s16_expired_ready_release_once(db, ctx, vectors, tmp_path):
@@ -397,3 +477,57 @@ def test_s16_expired_ready_release_once(db, ctx, vectors, tmp_path):
 
 def test_s16_expired_ready_missing_freeze(db, ctx, vectors, tmp_path):
     _expiry(db, ctx, vectors, tmp_path, True)
+
+
+def _grade_example(*, released=False, omit=(), changes=None):
+    """Pure decision table. These values never enter the two database nodes."""
+    fixture, _ = _fixture("S16")
+    held = fixture["oracles"]["held_ready"]
+    final = fixture["oracles"]["expired_ready"] if released else held
+    proof = Evidence(held, final, "example-reserve")
+    for step in STEPS:
+        closed = released and step != "denied"
+        row = dict(C=0, S=0, L=0, cash_cents=100000, shares=0, reserved=0 if closed else 10000,
+                   releases=int(closed), status="CLOSED" if closed else "READY",
+                   reservation_id="example-reserve", spent=0, consumed=False, verified=True)
+        for key, value in row.items():
+            name = f"{step}.{key}"
+            if name not in omit:
+                proof.retain(step, key, (changes or {}).get(name, value))
+    return proof
+
+
+def test_s16_h2_complete_business_evidence():
+    proof = _grade_example()
+    proof.require()
+    result = proof.report()
+    assert result["business"] == "PASS" and not result["missing"]
+    assert result["optional"] == {"cleanup.transaction": "UNKNOWN", "physical_no_write": "UNKNOWN"}
+    assert not any(delta for row in result["deltas"].values() for delta in row.values())
+    released = _grade_example(released=True)
+    released.require()
+    changes = released.report()["deltas"]
+    assert (changes["cleanup"]["reserved"], changes["cleanup"]["releases"]) == (-10000, 1)
+    assert not any(changes["reread"].values())
+
+
+@pytest.mark.parametrize("absent", ["denied.C", "cleanup.S", "reread.L", "cleanup.reservation_id",
+                                    "reread.cash_cents", "denied.shares", "reread.verified"])
+def test_s16_h2_missing_required(absent):
+    proof = _grade_example(omit=(absent,))
+    with pytest.raises(RuntimeError) as error:
+        proof.require()
+    code, result = error.value.args
+    assert code == "BLOCKED:S16_H2" and result["missing"] == [absent] and not result["violations"]
+
+
+@pytest.mark.parametrize("bad", ["denied.C", "cleanup.S", "reread.L", "cleanup.reserved",
+                                 "cleanup.releases", "denied.consumed"])
+def test_s16_h2_fail_survives_gap(bad):
+    changed = True if bad == "denied.consumed" else 1
+    proof = _grade_example(changes={bad: changed, "reread.C": False}, omit=("reread.verified",))
+    with pytest.raises(AssertionError) as error:
+        proof.require()
+    code, result = error.value.args
+    assert code == "FAIL:S16_H2" and result["violations"] == [bad]
+    assert result["missing"] == ["reread.C", "reread.verified"]
