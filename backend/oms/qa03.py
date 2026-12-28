@@ -1,8 +1,8 @@
-"""Atomic OMS spend for the isolated S01/S02 single-order simulator only."""
+"""Atomic OMS spend for the isolated QA-03 single-order simulator only."""
 
-from dataclasses import asdict, astuple
+from dataclasses import asdict, astuple, replace
 
-from backend.core.contracts import SCOPE, digest
+from backend.core.contracts import SCOPE, cents, digest
 from backend.core.ledger import HistoryError
 from backend.core.t4 import Cursor, T4
 from backend.oms import store
@@ -66,11 +66,57 @@ def _posting(t4, view):
     return asdict(view.posting)
 
 
+def _settle_parts(tx, t4, pending):
+    """Only stage this head's spend, in the same outer transaction as its batch."""
+    n = pending.received
+    _require(t4.ledger_only is False and t4.recovery is None and t4.parts in ("S11", "S12")
+             and n == pending.applied + 1 and 1 <= n <= 5)
+    # Core locks and verifies the entire joint prefix before its first write.
+    # It returns the staged decision while the OMS snapshot is still at n-1.
+    view = t4.settle(tx.db, pending)
+    locked = store.committed(tx.db)
+    _require(locked.revision == tx.revision == t4.oms_anchor[0] + n - 1
+             and digest([locked.state, locked.facts]) == digest([tx.state, tx.facts])
+             and view.cursor == replace(pending, applied=n) and len(view.receipts) == n)
+    ticket, receipt = t4.origin.attempt, view.receipts[-1]
+    _require(tx.get("consumed_by") == receipt["attempt_id"] == ticket.attempt_id
+             and tx.get("reserve")["reservation_id"] == receipt["reservation_id"] == ticket.reservation_id
+             and receipt["transaction_id"] == pending.operation_id
+             and tx.state["reserved"] == cents(receipt["before"]["reserved_usd"])
+             and "release" not in tx.facts)
+    if n in (1, 3):
+        p1, p2 = ("qa-p1", 4), ("qa-p2", 6)
+        first, second = (p1, p2) if t4.parts == "S11" else (p2, p1)
+        key, shares = first if n == 1 else second
+        cost = shares * 1000
+        expected = dict(execution_id=key, n=n, ref=ticket.ref, attempt_id=ticket.attempt_id,
+                        reservation_id=ticket.reservation_id, transaction_id=pending.operation_id,
+                        shares=shares, debit_cents=cost, credit_cents=cost, consumed_cents=cost)
+        _require(receipt["result"] == "BOOKED" and receipt["execution_id"] == key
+                 and view.posting is not None and digest(asdict(view.posting)) == digest(expected)
+                 and tx.state["status"] == ("OPEN" if n == 1 else "PARTIAL"))
+        tx.add("qa03_spend", asdict(view.posting), key)
+        tx.state["reserved"] -= cost
+        tx.state["status"] = "PARTIAL" if n == 1 else "FILLED"
+    else:
+        _require(receipt["result"] == ("DUPLICATE" if t4.parts == "S11" else "STATUS")
+                 and view.posting is None and receipt["batch"] is None
+                 and digest(receipt["before"]) == digest(receipt["after"]))
+    _require(len(view.postings) == (1 if n < 3 else 2)
+             and digest(tx.facts["qa03_spend"]) == digest({p.execution_id: asdict(p) for p in view.postings})
+             and tx.state["reserved"] == cents(view.account["reserved_usd"])
+             and tx.state["status"] == view.account["status"])
+    tx.outcome(receipt["result"])
+    return view
+
+
 def settle(db, t4, pending):
     """One committed queue head. Exceptions escape the outer transaction. No retries."""
     _require(type(t4) is T4 and type(pending) is Cursor)
     with store.locked(db, "T4") as tx:
         if tx is not None:
+            if getattr(t4, "parts", None) is not None:
+                return _settle_parts(tx, t4, pending)
             _check_prefix(tx, t4, pending.applied)
             # Core reacquires this account on the same connection and protects
             # history, intake and the batch tables until store.locked commits.
@@ -101,6 +147,11 @@ def settle(db, t4, pending):
 
 def observe(db, t4, expected, *, final_checkpoint=None):
     """Read only. Match Core's restored prefix to the actual OMS audit and insert xids."""
+    if getattr(t4, "parts", None) is not None:
+        # Core's parts.verify_prefix includes the physical OMS audit and
+        # spend owners in this same repeatable-read snapshot.
+        _require(type(t4) is T4 and t4.ledger_only is False)
+        return t4.observe(db, expected, final_checkpoint=final_checkpoint)
     view = t4.observe(db, expected, final_checkpoint=final_checkpoint)
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
