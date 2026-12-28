@@ -247,6 +247,7 @@ def write_source(pipe, root, config, origin, local, review):
         assert gateway.lookup("oms", ref) is None
         pipe.send(gateway.counters("oms"))
         accepted = fill = None
+        parts = 0
         while True:
             try:
                 action, arg = pipe.recv()
@@ -260,14 +261,22 @@ def write_source(pipe, root, config, origin, local, review):
                 result = gateway.query("oms", ref, arg)
                 assert gateway.complete("oms", ref, result, arg)
                 assert gateway.reread("oms", ref, result.watermark) == result
-            elif action == "match" and accepted is not None and fill is None:
+            elif action == "match_part" and accepted is not None and fill is None and parts < 2:
+                result = gateway.match("venue", ref, *arg)
+                parts += 1
+                callbacks = gateway.replay("oms", ref)
+                assert len(callbacks) == 1 + 2 * parts and result == callbacks[-2]
+            elif action == "replay_part" and parts == 2:
+                result, = gateway.replay("oms", ref, (arg,))
+                gateway.verify_callback("oms", ref, result)
+            elif action == "match" and accepted is not None and fill is None and not parts:
                 fill = gateway.match("venue", ref, *arg)
                 done, = gateway.replay("oms", ref, (3,))
                 callbacks = (accepted.response, fill, done)
                 result = fill
             elif action == "replay" and fill is not None:
                 result, = gateway.replay("oms", ref, (arg,))
-            elif action == "finish" and fill is not None:
+            elif action == "finish" and (fill is not None or parts == 2):
                 pipe.send(gateway.counters("oms"))
                 return
             else:
@@ -361,8 +370,9 @@ class Source:
             assert current.callbacks == (result.response,)
         else:
             assert current.outcome == prior.outcome
-            assert current.checkpoint.revision == prior.checkpoint.revision + int(action != "replay")
-            if action == "replay":
+            replay = action in ("replay", "replay_part")
+            assert current.checkpoint.revision == prior.checkpoint.revision + int(not replay)
+            if replay:
                 assert current == prior
         assert current.callbacks == callbacks
         if action == "query":
@@ -370,6 +380,10 @@ class Source:
         if action in ("match", "replay"):
             filled_streams(current)
             assert current.callbacks[1] == result
+        if action == "match_part":
+            assert current.callbacks[:-2] == prior.callbacks and current.callbacks[-2] == result
+        if action == "replay_part":
+            assert len(current.callbacks) == 5 and current.callbacks[arg - 1] == result
         self.cut = current
         return result
 
@@ -450,12 +464,22 @@ def source_cut(source, ticket, revision):
     return streams
 
 
-def open_book(db, source, ticket, ctx, raw, plan, opening):
+def open_book(db, source, ticket, ctx, raw, plan, opening, *, parts=False):
     """Translate only verified source and committed local facts into Core's input."""
     with store.locked(db, "READ_MAPPING") as tx:
         work = verify_work(tx, ctx, raw, plan)
         assert tx.state["status"] == "OPEN"
-        streams = source_cut(source, ticket, tx.revision)
+        if parts:
+            # A query inserts a barrier. Keep the two-match fixture positions
+            # by reading the committed mapping prefix without advancing it.
+            cut = source.read((source.cut.checkpoint,))
+            assert cut == source.cut and cut.checkpoint.revision == 1 and len(cut.records) == 7
+            streams = project_source(cut.records, 10)
+            outcome, = streams["outcomes"]
+            assert outcome["state"] == "ACCEPTED" and outcome["binding"] == asdict(ticket)
+            assert streams["orders"][0]["ref"] == ticket.ref
+        else:
+            streams = source_cut(source, ticket, tx.revision)
         assert streams["fills"] == [] and streams["orders"][0]["status"] == "OPEN"
         assert streams["positions"] == [["SYNTH", 0]] and streams["balances"] == [["USD", opening]]
         original = source.cut.outcome
