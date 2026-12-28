@@ -5,6 +5,7 @@ export const products = {
   backtest:'Single-day stocks',
   overnight:'Overnight stocks',
   option_replay:'Option replay',
+  half_day:'Half-day stocks',
 }
 export const markets = {US:'USD', HK:'HKD'}
 
@@ -45,6 +46,46 @@ function validOvernight(report) {
   return true
 }
 
+export function casesFor(product,route) {
+  const cases = {before:'Before close (−1 ms)',at:'At close',after:'After close (+1 ms)',
+    'new-at':'New quote at close','new-after':'New quote after close','no-slot':'No closing quote'}
+  if (route === 'HK-S') cases.afternoon = 'Afternoon quote'
+  return cases
+}
+
+const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+const amount = value => typeof value === 'string' && /^-?\d+\.\d\d$/.test(value)
+const optional = value => value === 'NA' || amount(value)
+
+function validSession(report,product) {
+  if (report.source !== product || !exactKeys(report.markets,['US-S','HK-S'])) return false
+  for (const [market,currency] of Object.entries(markets)) {
+    const route = market+'-S'
+    const stock = report.markets[route]
+    const modes = Object.keys(casesFor(product,route))
+    if (stock?.currency !== currency || !exactKeys(stock.scenarios,modes) || !utc(stock.close)) return false
+    for (const mode of modes) {
+      const pair = stock.scenarios[mode]
+      if (!exactKeys(pair,['strategy','hold'])) return false
+      const ids = mode === 'no-slot' ? '125' : '1235'
+      for (const book of Object.values(pair)) {
+        if (!optional(book.net) || !Number.isInteger(book.fills) ||
+            !Array.isArray(book.points) || book.points.length !== ids.length) return false
+        for (const [i,p] of book.points.entries()) {
+          const ref = pair.strategy.points[i]
+          if (p.id !== market[0]+ids[i] || !utc(p.source) || !utc(p.at) ||
+              p.at !== ref.at || p.source !== ref.source || !amount(p.cash) || !amount(p.fees) ||
+              !optional(p.equity) || !Number.isInteger(p.shares) ||
+              !(p.target === null || Number.isInteger(p.target)) ||
+              !(p.fill === null || typeof p.fill === 'string' && /^[+-]\d+@\d+\.\d\d$/.test(p.fill)) ||
+              p.reason !== ref.reason || ![null,'SESSION_CLOSED'].includes(p.reason)) return false
+        }
+      }
+    }
+  }
+  return true
+}
+
 export async function openReport(market, product) {
   const missing = {state:'missing'}
   try {
@@ -65,6 +106,9 @@ export async function openReport(market, product) {
       return contracts?.length === 2 ? {state:'ready', contracts, current} : missing
     }
     const report = JSON.parse(raw)
+    if (product === 'half_day') {
+      return validSession(report,product) ? {state:'ready', report, current} : missing
+    }
     if (report.source !== (product === 'backtest' ? 'micro-129-v1' : 'overnight-v1')) return missing
     const stock = report.markets[market+'-S']
     if (stock?.currency !== markets[market]) return missing

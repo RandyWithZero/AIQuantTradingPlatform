@@ -16,6 +16,7 @@ else
 864ff39afe8dab8a928a92a494cc955ac458462e0f7151775e5ea8e9d2d6c4c1  overnight/apps/web/overnight/generate.py
 CLASSIC
 fi
+sha256sum -c apps/web/report_hub/sessions.sha256
 sha256sum -c - <<'SUMS'
 62fe2e919044d2c96739f86a4476eb2b0cad8b793ee84d6786f3ecee7fc7fbd5  /check.sh
 f89fa7e091c96bd33194a612892225cc99b7f12ea6ce4920087527b392050bfd  apps/web/package.json
@@ -54,6 +55,7 @@ case "$action" in
       node --test overnight/apps/web/overnight/results.test.mjs
     fi
     python -B -m unittest -v apps.web.report_hub.regression
+    (cd half_day && python -I -B ../apps/web/report_hub/session_test.py)
     ;;
   browser)
     test "$#" = 0

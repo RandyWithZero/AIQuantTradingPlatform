@@ -1,4 +1,4 @@
-"""Build a fresh, local index from the three pinned report entry points."""
+"""Build a fresh, local index from pinned views and isolated replays."""
 
 import argparse
 import json
@@ -18,6 +18,9 @@ VIEWS = {
     "overnight": "ac90b44a0ecc126dd9e3337be347b2e91ba68eec33c7dab830e195ab1c3bd35e",
     "option_replay": "12213daa4cfd739a01c3c3e333d3b01a1dbbe5898925de7e02ed38becd5db14e",
 }
+
+
+REPORTS = (*VIEWS, "half_day")
 
 
 def cost_body(body):
@@ -96,6 +99,10 @@ def prepare(name):
 def generate(name):
     # A distinct interpreter and working directory per backend version.
     job = ROOT / name
+    if name not in VIEWS:
+        subprocess.run([sys.executable, "-I", "-B", WEB / "report_hub/session_report.py"],
+                       cwd=job, check=True)
+        return (job / "report.json").read_text(encoding="utf-8")
     subprocess.run([sys.executable, "-B", "-m", f"apps.web.{name}.generate"], cwd=job, check=True)
     path = job / "apps/web/dist" / name / "index.html"
     key = "replay" if name == "option_replay" else "report"
@@ -110,7 +117,7 @@ def generate(name):
 def document(results):
     # Only an explicit skip can yield null. A failed child aborts publication.
     plan, slots = {}, []
-    for name in VIEWS:
+    for name in REPORTS:
         raw = results[name]
         plan[name] = None if raw is None else sha256(raw.encode()).hexdigest()
         if raw is not None:
@@ -135,12 +142,12 @@ def document(results):
 
 
 def collect(skipped):
-    return document({name: None if name in skipped else generate(name) for name in VIEWS})
+    return document({name: None if name in skipped else generate(name) for name in REPORTS})
 
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--skip", choices=VIEWS, action="append", default=[])
+    parser.add_argument("--skip", choices=REPORTS, action="append", default=[])
     args = parser.parse_args()
     for name in VIEWS:
         prepare(name)

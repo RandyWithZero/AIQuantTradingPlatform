@@ -5,7 +5,7 @@ import re
 import unittest
 from hashlib import sha256
 
-from .assemble import COSTS, ROOT, VIEWS, WEB, collect, component, document
+from .assemble import COSTS, REPORTS, ROOT, VIEWS, WEB, collect, component, document
 
 
 def slots(page):
@@ -31,14 +31,17 @@ class Navigation(unittest.TestCase):
     def test_exact_originals_and_separate_grids(self):
         data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
         plan = json.loads(data.pop("plan"))
-        self.assertEqual(set(plan), set(VIEWS))
-        self.assertEqual(set(data), set(VIEWS))
+        self.assertEqual(set(plan), set(REPORTS))
+        self.assertEqual(set(data), set(REPORTS))
         for name, payload in data.items():
+            self.assertEqual(sha256(payload.encode()).hexdigest(), plan[name])
+            if name not in VIEWS:
+                self.assertEqual(payload, (ROOT / name / "report.json").read_text(encoding="utf-8"))
+                continue
             path = ROOT / name / "apps/web/dist" / name / "index.html"
             html = path.read_text(encoding="utf-8")
             [original] = re.findall(r'<script id="(?:report|replay)" type="application/json">([^<]*)</script>', html)
             self.assertEqual(payload, original, name)
-            self.assertEqual(sha256(payload.encode()).hexdigest(), plan[name])
         day, night = [json.loads(data[key])["markets"] for key in ("backtest", "overnight")]
         for route, currency in (("US-S", "USD"), ("HK-S", "HKD")):
             self.assertEqual((day[route]["currency"], night[route]["currency"]), (currency, currency))
@@ -75,8 +78,8 @@ class Navigation(unittest.TestCase):
             yield pair[leg]
 
     def test_skip_never_picks_up_existing_results(self):
-        page = collect(set(VIEWS))
-        self.assertEqual(slots(page), {"plan": json.dumps(dict.fromkeys(VIEWS))})
+        page = collect(set(REPORTS))
+        self.assertEqual(slots(page), {"plan": json.dumps(dict.fromkeys(REPORTS))})
         with self.assertRaises(KeyError):
             document({})
 
@@ -123,7 +126,7 @@ def invalid_grids(raw):
 if __name__ == "__main__":
     # Browser negative control. Exercise the real skip path with no new inputs.
     with (WEB / "dist/skipped.html").open("x", encoding="utf-8") as out:
-        out.write(collect(set(VIEWS)))
+        out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
     for name, report in invalid_grids(data["overnight"]):

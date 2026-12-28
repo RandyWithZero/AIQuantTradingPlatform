@@ -22,6 +22,10 @@ const titles = {
   option_replay:['期权事件回放','Option event replay'],
 }
 const originals = {}
+const sessions = {half_day:['股票半日市','Half-day stocks']}
+for (const kind of Object.keys(sessions)) {
+  originals[kind] = JSON.parse(readFileSync(new URL('../../../'+kind+'/report.json',import.meta.url),'utf8'))
+}
 for (const name of Object.keys(titles)) {
   const file = new URL('../../../'+name+'/apps/web/dist/'+name+'/index.html',import.meta.url)
   originals[name] = JSON.parse(readFileSync(file,'utf8').split('type="application/json">')[1].split('</script>')[0])
@@ -77,8 +81,9 @@ async function suite(browser,width) {
       'Single-day stocksRevisions, fills and fees',
       costs ? 'Overnight stocksThree cost levels, equity and drawdown' : 'Overnight stocksNine observations and drawdown',
       'Option replayCall and put event histories',
+      'Half-day stocksEarly close and later fills',
     ] : ['单日股票修订时点、逐笔成交与费用',costs ? '跨日股票三档成本、权益与最大回撤' : '跨日股票九点权益与最大回撤',
-      '期权回放看涨、看跌合约的事件明细'])
+      '期权回放看涨、看跌合约的事件明细','股票半日市提前收市与后续成交'])
     assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer').count(),0)
     assert.doesNotMatch(await text('#app'),/\d/)
@@ -175,6 +180,70 @@ async function suite(browser,width) {
       }
     }
     await layout()
+  }
+
+  async function sessionSwitches(market,kind,en) {
+    const route = market+'-S'
+    const stock = originals[kind].markets[route]
+    const cases = Object.keys(stock.scenarios)
+    async function inspect(mode,english) {
+      const pair = stock.scenarios[mode]
+      const legs = [pair.strategy,pair.hold]
+      const points = legs[0].points
+      assert.equal(await text('h1'),sessions[kind][Number(english)])
+      assert.equal(await find('section').getAttribute('id'),route)
+      assert.equal(await text('h2 span'),stock.currency)
+      assert.doesNotMatch(await text('#app'),market === 'US' ? /HKD|HK-S/ : /USD|US-S/)
+      assert.equal(await find(costDetail).count(),0)
+      assert.deepEqual(await find('[data-case]').evaluateAll(list => list.map(n => n.dataset.case)),cases)
+      assert.equal(await find('[data-case][aria-pressed=true]').getAttribute('data-case'),mode)
+      assert.deepEqual(await cells('section > table thead th'),english ?
+        ['Metric','Strategy','Buy & hold'] : ['指标','策略','买入持有'])
+      for (const key of ['net','fills'])
+        assert.deepEqual(await cells('[data-metric="'+key+'"] td'),legs.map(l => String(l[key])))
+      assert.deepEqual(await find('[data-event]').evaluateAll(list => list.map(n => n.dataset.event)),
+        points.map(p => p.id))
+      assert.deepEqual(await cells('section time'),points.flatMap(p => [p.at,p.source]))
+      for (const key of ['cash','shares','fees','equity','target','fill']) {
+        assert.deepEqual(await cells('[data-metric="'+key+'"] td'),
+          points.flatMap((_,i) => legs.map(l => String(l.points[i][key] ?? '—'))))
+      }
+      assert.equal(await text('.scope time'),stock.close)
+      const closed = !['before','no-slot'].includes(mode)
+      assert.deepEqual(await cells('.observation .status'),closed ?
+        [(english ? 'Session closed' : '已收市')+' · SESSION_CLOSED'] : [])
+      for (const leg of legs) {
+        if (closed) assert.equal(leg.points[2].equity,'NA')
+        assert.equal(leg.points.at(-1).fill,null)
+        if (mode !== 'before') assert.equal(leg.points.at(-1).fees,'0.00')
+      }
+      await layout()
+    }
+    const choose = mode => click('[data-case="'+mode+'"]')
+    await open(market,kind,'ready')
+    await inspect(cases[0],en)
+    for (const mode of cases.slice(1)) {
+      await choose(mode)
+      await inspect(mode,en)
+      await language(!en)
+      await inspect(mode,!en)
+      await language(en)
+      await inspect(mode,en)
+    }
+    await back(market,kind,en)
+    await open(market,kind,'ready')
+    await inspect(cases[0],en)
+    const raw = await text('script#'+kind)
+    await find('script#'+kind).evaluate(node => { node.textContent = '' })
+    await choose(cases[1])
+    await empty(en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await language(!en)
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await find('script#'+kind).evaluate((node,value) => { node.textContent = value },raw)
+    await language(en)
+    await back(market,kind,en)
   }
 
   async function overnightSwitches(market,en,id) {
@@ -305,6 +374,7 @@ async function suite(browser,width) {
     await menu(en)
     await capture(en ? 'en-menu' : 'zh-menu')
     for (const market of ['US','HK']) {
+      for (const kind of Object.keys(sessions)) await sessionSwitches(market,kind,en)
       for (const kind of Object.keys(titles)) {
         const id = (en ? 'en-' : 'zh-')+market+'-'+kind
         await open(market,kind,'ready')
@@ -345,7 +415,7 @@ async function suite(browser,width) {
   await page.goto(new URL('skipped.html',dist).href)
   await find('.picker').waitFor()
   const skipped = requests
-  for (const kind of Object.keys(titles)) {
+  for (const kind of [...Object.keys(titles),...Object.keys(sessions)]) {
     await language(false)
     await open('HK',kind,'skipped')
     await empty(false,'skipped')

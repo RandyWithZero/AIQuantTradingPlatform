@@ -6,6 +6,7 @@ import {App as Night, selectCost} from '../overnight/view.jsx'
 import {App as Options} from '../option_replay/view.jsx'
 import {reportText} from '../backtest/locale.mjs'
 import {markets, products, openReport} from './catalog.mjs'
+import {Session} from './session.jsx'
 import zh from './messages.json'
 import '../src/status.css'
 import '../backtest/style.css'
@@ -15,11 +16,12 @@ import './style.css'
 
 const root = createRoot(document.getElementById('app'))
 const preference = languagePreference(() => window.localStorage)
-const views = {backtest:Day,overnight:Night,option_replay:Options}
+const views = {backtest:Day,overnight:Night,option_replay:Options,half_day:Session}
 const descriptions = {
   backtest:'Revisions, fills and fees',
   overnight:selectCost ? 'Three cost levels, equity and drawdown' : 'Nine observations and drawdown',
   option_replay:'Call and put event histories',
+  half_day:'Early close and later fills',
 }
 const marketNames = {US:'US market',HK:'Hong Kong market'}
 const status = {loading:'Checking report',missing:'Report missing or invalid',skipped:'Not run'}
@@ -60,7 +62,7 @@ function Viewer({t,locale,market,product,result}) {
       <span>{t(marketNames[market])} · {markets[market]} · {t(products[product])}</span>
     </div>
     {result.state === 'ready'
-      ? <View locale={locale} market={market} report={result.report} contracts={result.contracts}
+      ? <View locale={locale} market={market} report={result.report} contracts={result.contracts} t={t}
           canSelectScenario={() => canSelectScenario(result)}/>
       : <main><h1>{t(products[product])}</h1><p className="notice" role="status">{t(status[result.state])}</p></main>}
   </div>
