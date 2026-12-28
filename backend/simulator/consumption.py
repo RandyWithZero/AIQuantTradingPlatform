@@ -45,6 +45,8 @@ def _observe(reader, t4, cursor, final_checkpoint=None):
 def enroll(connect, t4, initial):
     """Only immediately after T4.initialize, before the first intake."""
     root = _root(t4)
+    if getattr(t4, "parts", None) == "S24":
+        require(t4.s24_extensions == (), "ACK_INITIAL")
     require(type(initial) is Cursor and integer(initial.received) and integer(initial.applied)
             and initial == Cursor(initial.binding, 0, 0),
             "ACK_INITIAL")
@@ -157,6 +159,14 @@ class Receiver:
     def deliver(self, message: ConsumptionAck) -> Receipt:
         """Local AckSender callback. A duplicate can only return its original receipt."""
         root = _root(self.t4)
+        if getattr(self.t4, "parts", None) == "S24":
+            # D1 must already have been confirmed before cancellation. Never
+            # backfill an old slot at a later cut, including the W11 barrier.
+            require(type(self.pending) is Cursor and integer(self.pending.received, 1)
+                    and self.pending.received <= 4 and self.final_checkpoint is None
+                    and type(self.t4.s24_extensions) is tuple
+                    and len(self.t4.s24_extensions) == (0 if self.pending.received == 1 else 2),
+                    "ACK_S24_PHASE")
         with _transaction(root, "rw") as db:
             expected = _evidence(self.connect, self.t4, self.pending, self.final_checkpoint)
             original, claim = expected[-1]
@@ -178,6 +188,11 @@ class Receiver:
         """Fresh read-only lookup after either a return or uncertainty. Never fill gaps."""
         root = _root(self.t4)
         expected = _evidence(self.connect, self.t4, self.pending, self.final_checkpoint)
+        if getattr(self.t4, "parts", None) == "S24":
+            # The last row may be unknown after a lost return at the sending cut.
+            # Past it, keep the whole previously confirmed prefix outside both stores.
+            if self.final_checkpoint is not None or (self.t4.s24_extensions and len(expected) == 1):
+                require(type(self.retained) is tuple and len(self.retained) == len(expected), "ACK_PREFIX")
         with _transaction(root, "ro") as db:
             receipts = _load(db, self.pending.binding, expected, self.retained)
         require(len(receipts) == self.pending.received, "ACK_UNCONFIRMED")
