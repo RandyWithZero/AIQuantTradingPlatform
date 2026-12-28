@@ -9,6 +9,7 @@ from psycopg.errors import CheckViolation
 
 from backend.core.ledger import HistoryError
 from backend.oms.qa03 import observe, settle
+from backend.simulator.source import _transaction
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_s11_s12 as parts
 from tests.acceptance.simulator import qa03_v1 as q
@@ -60,14 +61,67 @@ def _inspect(flow, cursor, database, prior, *, tip=None):
         return view, rows
 
 
-def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False):
+def _receiver_files(flow):
+    with _transaction(flow.t4.root / "consumption", "ro") as reader:
+        rows = reader.execute("SELECT n,operation,receipt_id,claim,body FROM receipts ORDER BY n").fetchall()
+        head, = reader.execute("SELECT binding,n,tip FROM guard.head").fetchall()
+    return rows, head
+
+
+def _original_prefix(flow, size):
+    assert len(flow.kept) == size
+    rows, head = _receiver_files(flow)
+    assert rows == [(n, r.message.operation_id, r.receipt_id, str(r.claim_xid), q.wire(asdict(r.message)))
+                    for n, r in enumerate(flow.kept, 1)]
+    tip = sha256(q.wire([asdict(r) for r in flow.kept])).hexdigest()
+    assert head == (flow.pending[0].binding, size, tip)
+    return rows, head
+
+
+def _lose_last(flow, first, reason):
+    # Only after both real return/readback pairs have been accepted.
+    flow.require_prefix(2)
+    rows, head = _original_prefix(flow, 2)
+    first_rows, first_head = first
+    assert rows[:1] == first_rows and first_head[0] == head[0]
+    with _transaction(flow.t4.root / "consumption", "rw") as writer:
+        deleted = writer.execute("DELETE FROM receipts WHERE n=2 AND receipt_id=?", (rows[1][2],))
+        assert deleted.rowcount == 1
+        if reason == "ACK_PREFIX":
+            changed = writer.execute("UPDATE guard.head SET n=?,tip=? WHERE binding=? AND n=? AND tip=?",
+                                     (*first_head[1:], *head))
+            assert changed.rowcount == 1
+    expected = (first_rows, first_head if reason == "ACK_PREFIX" else head)
+    assert _receiver_files(flow) == expected
+    return expected
+
+
+def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, loss=None):
     case = flow.t4.parts
     physical = []
+    calls = []
+
+    def request_and_receive(cursor, sequence):
+        calls.append(("replay", sequence))
+        callback = source.request("replay_part", sequence)
+        assert source.cut == cut and callback == cut.callbacks[sequence - 1]
+        calls.append(("receive", sequence))
+        return callback, flow.t4.receive(db, cursor, callback)
+
     for n, seq in enumerate(parts.ORDER[case], 1):
-        flow.before_replay(n - 1)
-        actual = source.request("replay_part", seq)
-        assert source.cut == cut and actual == cut.callbacks[seq - 1]
-        pending = flow.t4.receive(db, view.cursor, actual)
+        try:
+            flow.before_replay(n - 1)
+        except ValueError as first:
+            if not loss or n != 3:
+                raise
+            assert first.args == (loss,)
+            assert calls == [(op, i) for i in parts.ORDER[case][:2] for op in ("replay", "receive")]
+            flow.require_prefix(2)
+            assert _receiver_files(flow) == damaged
+            assert (financial_rows(db), slots(db)) == retained
+            return view, physical
+        assert not (loss and n == 3), "lost receiver prefix admitted D3"
+        actual, pending = request_and_receive(view.cursor, seq)
         assert pending.intake_xids[:-1] == view.cursor.intake_xids
         flow.retain(pending)
         intake, rows = _inspect(flow, pending, database, prior)
@@ -81,8 +135,15 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False):
             with pytest.raises(CheckViolation) as caught:
                 settle(db, flow.t4, pending)
             assert caught.value.diag.constraint_name == "stop_d3"
-            assert _inspect(flow, pending, database, prior) == (intake, rows)
-            assert (financial_rows(db), slots(db)) == before and len(slots(db)) == 2
+            try:
+                assert _inspect(flow, pending, database, prior) == (intake, rows)
+                assert (financial_rows(db), slots(db)) == before and len(slots(db)) == 2
+                # The live T4 cursor is 3/2. A 2/2 Receiver.read would fail
+                # before opening either receiver file. Read both in one fresh snapshot.
+                assert _original_prefix(flow, 2) == confirmed
+            except Exception as lookup:
+                caught.value.add_note(f"Post-rollback evidence failed: {type(lookup).__name__}")
+                raise caught.value from lookup
             return intake, rows
         # Only the original cursor crosses this boundary. No result is returned by the writer.
         committed = q.read_after_exit(flow.schema, flow.t4, pending)
@@ -105,6 +166,13 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False):
         flow.require_prefix(n)
         assert financial_rows(db) == before
         assert slots(db)[-1][:3] == (n, pending.operation_id, str(flow.kept[-1].claim_xid))
+        if rollback and n == 2:
+            confirmed = _original_prefix(flow, 2)
+        if loss and n == 1:
+            d1 = _original_prefix(flow, 1)
+        if loss and n == 2:
+            retained = financial_rows(db), slots(db)
+            damaged = _lose_last(flow, d1, loss)
     return view, physical
 
 
@@ -145,6 +213,10 @@ def _run(db, ctx, vectors, root, case, fault=None):
             view, physical = _deliver(db, flow, source, cut, database, prior, initial, rollback=True)
             assert calls == [1, 2] and len(flow.kept) == len(flow.attempts) == 2
             assert view.cursor == flow.pending[2] and (view.cursor.received, view.cursor.applied) == (3, 2)
+        elif fault in ("ACK_HEAD", "ACK_PREFIX"):
+            view, physical = _deliver(db, flow, source, cut, database, prior, initial, loss=fault)
+            assert calls == [1, 2] and source.cut == cut
+            assert (view.cursor.received, view.cursor.applied) == (2, 2)
         elif fault:
             with pytest.raises(TimeoutError if fault == "lost" else ValueError) as caught:
                 _deliver(db, flow, source, cut, database, prior, initial)
@@ -166,7 +238,7 @@ def _run(db, ctx, vectors, root, case, fault=None):
             streams = parts._terminal(source, cut, anchor[0] + 5)
     tip = None if fault else source.cut.checkpoint
     assert _inspect(flow, view.cursor, database, prior, tip=tip) == (view, physical)
-    if fault == "rollback":
+    if fault in ("rollback", "ACK_HEAD", "ACK_PREFIX"):
         assert q.counts(db) == (1, 1, 0) and len(slots(db)) == 2
         return
     if fault:
@@ -194,6 +266,14 @@ def test_parts_durable(db, ctx, vectors, tmp_path, case):
 @pytest.mark.parametrize("case,fault", [("S11", "prior"), ("S12", "lost")])
 def test_parts_ack_stops_d3(db, ctx, vectors, tmp_path, case, fault):
     _run(db, ctx, vectors, tmp_path / case, case, fault)
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("S11", "ACK_HEAD"), ("S11", "ACK_PREFIX"),
+    ("S12", "ACK_HEAD"), ("S12", "ACK_PREFIX"),
+])
+def test_parts_prefix_loss_before_d3(db, ctx, vectors, tmp_path, case, reason):
+    _run(db, ctx, vectors, tmp_path / case, case, reason)
 
 
 @pytest.mark.parametrize("case", ["S11", "S12"])
