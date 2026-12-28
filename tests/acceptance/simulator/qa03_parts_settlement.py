@@ -33,8 +33,8 @@ def _economic_rows(db):
     """).fetchall()
 
 
-def _inspect(flow, cursor, database, prior, *, tip=None):
-    with connect(flow.schema) as reader:
+def _inspect(flow, cursor, database, prior, *, tip=None, open_reader=connect):
+    with open_reader(flow.schema) as reader:
         assert recovery._database(reader) == database
         view = observe(reader, flow.t4, cursor, final_checkpoint=tip)
         local = q.committed(reader, flow.t4.origin.attempt)
@@ -96,7 +96,7 @@ def _lose_last(flow, first, reason):
     return expected
 
 
-def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, loss=None):
+def _deliver(db, flow, source, cut, database, prior, view, *, rollback=None, loss=None):
     case = flow.t4.parts
     physical = []
     calls = []
@@ -126,7 +126,7 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, lo
         flow.retain(pending)
         intake, rows = _inspect(flow, pending, database, prior)
         assert rows == physical and intake.account == view.account and intake.receipts == view.receipts
-        if rollback and n == 3:
+        if rollback is not None and n == 3:
             # Same isolated-schema control as qa03_v1.reject_delivery. Refuse
             # the next OMS audit insert after the new posting and spend.
             db.execute(f"""ALTER TABLE oms_audit ADD CONSTRAINT stop_d3
@@ -144,6 +144,7 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, lo
             except Exception as lookup:
                 caught.value.add_note(f"Post-rollback evidence failed: {type(lookup).__name__}")
                 raise caught.value from lookup
+            rollback.append(caught.value)
             return intake, rows
         # Only the original cursor crosses this boundary. No result is returned by the writer.
         committed = q.read_after_exit(flow.schema, flow.t4, pending)
@@ -166,7 +167,7 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, lo
         flow.require_prefix(n)
         assert financial_rows(db) == before
         assert slots(db)[-1][:3] == (n, pending.operation_id, str(flow.kept[-1].claim_xid))
-        if rollback and n == 2:
+        if rollback is not None and n == 2:
             confirmed = _original_prefix(flow, 2)
         if loss and n == 1:
             d1 = _original_prefix(flow, 1)
@@ -176,7 +177,23 @@ def _deliver(db, flow, source, cut, database, prior, view, *, rollback=False, lo
     return view, physical
 
 
-def _run(db, ctx, vectors, root, case, fault=None):
+def _run(db, ctx, vectors, root, case, fault=None, *, final_connect=connect, stopped=None):
+    # Arm only after the immediate rollback checks. Keep the original across
+    # source teardown, the final connection and the remaining assertions.
+    if stopped is None:
+        stopped = []
+    assert not stopped
+    try:
+        _exercise(db, ctx, vectors, root, case, fault, final_connect, stopped)
+    except Exception as lookup:
+        if not stopped:
+            raise
+        first, = stopped
+        first.add_note(f"Post-rollback final evidence failed: {type(lookup).__name__}")
+        raise first from lookup
+
+
+def _exercise(db, ctx, vectors, root, case, fault, final_connect, stopped):
     raw = q.INPUT.read_bytes()
     assert sha256(raw).hexdigest() == q.CHECKSUM
     qa = json.loads(raw)
@@ -210,7 +227,8 @@ def _run(db, ctx, vectors, root, case, fault=None):
         flow.start(t4, initial.cursor, originals=cut.callbacks)
         assert _inspect(flow, initial.cursor, database, prior) == (initial, [])
         if fault == "rollback":
-            view, physical = _deliver(db, flow, source, cut, database, prior, initial, rollback=True)
+            view, physical = _deliver(db, flow, source, cut, database, prior, initial, rollback=stopped)
+            assert len(stopped) == 1
             assert calls == [1, 2] and len(flow.kept) == len(flow.attempts) == 2
             assert view.cursor == flow.pending[2] and (view.cursor.received, view.cursor.applied) == (3, 2)
         elif fault in ("ACK_HEAD", "ACK_PREFIX"):
@@ -237,7 +255,9 @@ def _run(db, ctx, vectors, root, case, fault=None):
             assert calls == [1, 2, 3, 4, 5]
             streams = parts._terminal(source, cut, anchor[0] + 5)
     tip = None if fault else source.cut.checkpoint
-    assert _inspect(flow, view.cursor, database, prior, tip=tip) == (view, physical)
+    if fault == "rollback":
+        assert source.pipe.closed
+    assert _inspect(flow, view.cursor, database, prior, tip=tip, open_reader=final_connect) == (view, physical)
     if fault in ("rollback", "ACK_HEAD", "ACK_PREFIX"):
         assert q.counts(db) == (1, 1, 0) and len(slots(db)) == 2
         return
@@ -279,6 +299,24 @@ def test_parts_prefix_loss_before_d3(db, ctx, vectors, tmp_path, case, reason):
 @pytest.mark.parametrize("case", ["S11", "S12"])
 def test_parts_d3_joint_rollback(db, ctx, vectors, tmp_path, case):
     _run(db, ctx, vectors, tmp_path / case, case, "rollback")
+
+
+def test_parts_d3_rollback_final_read_lost(db, ctx, vectors, tmp_path):
+    stopped, opens = [], []
+    lost = ConnectionError("FINAL_READ_LOST")
+    schema = recovery._database(db)[3]
+
+    def unavailable(name):
+        opens.append(name)
+        raise lost
+
+    with pytest.raises(CheckViolation) as caught:
+        _run(db, ctx, vectors, tmp_path / "S11", "S11", "rollback",
+             final_connect=unavailable, stopped=stopped)
+    first, = stopped
+    assert opens == [schema] and first.diag.constraint_name == "stop_d3"
+    assert caught.value is first and first.__cause__ is lost
+    assert first.__notes__[-1] == "Post-rollback final evidence failed: ConnectionError"
 
 
 def test_parts_ledger_only_rejected(db, ctx, vectors, tmp_path):
