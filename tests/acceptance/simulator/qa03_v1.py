@@ -151,6 +151,13 @@ def commit_intent(db, raw, ctx, keys, *, locked_check=None):
         quote = quotes.lookup(db, SCOPE, "SYNTH", sim.START)
         assert quote == ctx.quote
         plan = propose(db, raw, replace(ctx, quote=quote), keys)
+        if plan.verdict.primary in ("ACCOUNT_MISMATCH", "ENVIRONMENT_MISMATCH", "AUTH_SCOPE_MISMATCH"):
+            # H0 scope refusals have no RiskDecision. Commit only the quote and
+            # the locked T1 audit, never an intake, authorization or reservation.
+            assert plan.decision is plan.issuance is plan.reservation is None
+            assert plan.binding_hash is plan.replay_id is None
+            tx.outcome(plan.verdict.primary)
+            return plan
         assert plan.verdict.passed, plan.verdict
         decision = decode(plan.decision, "RiskDecision")
         grant = json.loads(plan.issuance)
@@ -203,6 +210,8 @@ def issue(db, raw, ctx, keys, *, locked_check=None):
         return plan
 
     plan = commit_intent(db, raw, ctx, keys, locked_check=locked_check)
+    if not plan.verdict.passed:
+        return plan
     ref = plan.reservation.intent_id
     assert list(map(str, outbox.pending(db, SCOPE))) == [ref]
     with store.locked(db, "RECEIVE") as tx:
