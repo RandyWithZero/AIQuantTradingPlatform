@@ -45,7 +45,7 @@ def _start(db, ctx, vectors, root, fault):
 
 
 @contextmanager
-def _observe(*, h0):
+def _observe(*, h0, case="S22"):
     """Retain actual risk returns and local entries, never infer durable counts."""
     from backend.core.t4 import T4
     from backend.simulator.source import _Writer
@@ -69,7 +69,7 @@ def _observe(*, h0):
     sys.setprofile(observe)
     try:
         yield returns
-        q.emit("S22_THREAD_ENTRIES", counts=calls)
+        q.emit(f"{case}_THREAD_ENTRIES", counts=calls)
         assert sys.getprofile() is observe and not any(calls.values()), calls
     finally:
         if sys.getprofile() is observe:
