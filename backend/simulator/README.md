@@ -62,6 +62,27 @@ checked = Receiver(connect, t4, pending, kept, final_checkpoint=tip).read()
 | `test_return_is_not_confirmation` | `lost`、`return-only` |
 | `test_second_stops_without_proof` | `prior`、`head`、`row`、`slot`、`swapped-op` |
 
+## S11/S12 同单五投的消费 ACK
+
+联接 #67 的输入、#68 的分笔 T4 和 OMS 联合结算。入口沿用上节 `enroll`、`Receiver.deliver` 与 `Receiver.read`。只接受显式 `parts="S11"` 或 `parts="S12"`，不得带 recovery。保留无 parts 时的单成交限制。必须使用同一实验的原输入、完整撮合检查点、首次投递前的空游标和逐投原 pending。
+
+| 案例 | 到达投次 D1–D5 对应源序 | 消息 execution_id | 裁定 |
+|---|---|---|---|
+| S11 | 2、2、4、4、2 | qa-p1、qa-p1、qa-p2、qa-p2、qa-p1 | BOOKED、DUPLICATE、BOOKED、DUPLICATE、DUPLICATE |
+| S12 | 4、1、2、5、3 | qa-p2、None、qa-p1、None、None | BOOKED、STATUS、BOOKED、STATUS、STATUS |
+
+接收端从原源库按 R 和撮合检查点独读，逐件核 `t4.part_callbacks(final_checkpoint=tip)`。位置 8 同时对应 P1 和 PARTIAL，须比回调 ID、位置和原字节。逐投以实际到达号、账本绑定、原回调号和字节摘要重算操作号，核原收件 xid、审计、累计账批、资格和前驱回执。D1、D3 分别有新批，其余投仍各有独立回执。状态消息的成交键严格为 None。
+
+每投联合提交后仅发送一次，发送实返和新连独读整段回执均匹配才留存。续投前以原 pending 重读前缀。末屏障后带独留的 `final_checkpoint` 重读。丢返回时可读回已提交回执，保留首错并停止续投。缺证不重发、不重结、不另释。
+
+仅在指定隔离监护齐备后逐节点独占新库。前缀为 `tests/simulator/qa03_parts_receipts.py::`，每个参数单独选择。
+
+| 节点 | 参数 ID |
+|---|---|
+| `test_original_plan_before_intake` | `[S11]`、`[S12]`，仅核原件与实例账，不建收件库 |
+| `test_five_confirmations_after_exit` | `[S11]`、`[S12]`，依赖联合路径 |
+| `test_stop_before_next` | `[same-fill-old-op]`、`[ack-with-fill-key]`、`[ack-return-lost]`、`[partial-for-p1]`、`[filled-with-fill-key]`、`[p1-for-partial]`、`[partial-return-lost]`，依赖联合路径 |
+
 ## 可注入故障及限制
 
 - 通过鉴权的 `refresh` 若抛错，在释放 H3 锁前永久阻止本次 T2 新增接受，并向调用方原样抛出异常。`fence_reason(session)` 需 read 权限，返回首次持续拒因或 None。时钟缺失记为 CLOCK_UNTRUSTED。即使恢复同版输入，原尝试仍报 FENCED。时钟、租约世代与风险版本各自保留已读整数高水位，任一回退报 FENCE_REGRESSED。上游仍须在失效时推进版本。此标记不代表封存，不能用于释放预留。先接受则原终局和回报保持不变。

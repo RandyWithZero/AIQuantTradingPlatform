@@ -1,4 +1,4 @@
-"""Local S01/S02 consumption ACK inbox. No transport, settlement or retry."""
+"""Local simulator consumption ACK inbox. No transport, settlement or retry."""
 
 import json
 import os
@@ -13,6 +13,7 @@ from backend.core.t4 import Cursor, T4
 from backend.oms.qa03 import observe
 
 from .evidence import Config, integer, require
+from .parts_receipts import check_parts, deliveries, verify_postings
 from .source import Checkpoint, _transaction
 
 
@@ -26,8 +27,11 @@ class Receipt:
 def _root(t4):
     require(type(t4) is T4 and type(t4.config) is Config, "ACK_CONTEXT")
     t4.config.check()
-    require(t4.execution_id == "qa-e1" and type(t4.checkpoint) is Checkpoint,
-            "ACK_CONTEXT")
+    require(type(t4.checkpoint) is Checkpoint, "ACK_CONTEXT")
+    if getattr(t4, "parts", None) is None:
+        require(t4.execution_id == "qa-e1", "ACK_CONTEXT")
+    else:
+        check_parts(t4)
     return t4.root.absolute() / "consumption"
 
 
@@ -40,6 +44,8 @@ def enroll(connect, t4, initial):
     with closing(connect()) as db:
         require(db.autocommit and not observe(db, t4, initial).receipts
                 and not db.execute("SELECT n FROM t4_ack_slot").fetchall(), "ACK_INITIAL")
+    if getattr(t4, "parts", None) is not None:
+        deliveries(t4)
     root.mkdir(mode=0o700)
     # Reuse the gateway's atomic local two-file transaction in a separate
     # directory. No writes to the source log, OMS or T4.
@@ -77,7 +83,12 @@ def _evidence(connect, t4, pending, final_checkpoint):
         slots = reader.execute("""SELECT n,operation_id,claimed_xid::text,xmin::text
                                   FROM t4_ack_slot ORDER BY n""").fetchall()
     require(len(slots) == len(view.receipts) == current.received, "ACK_SLOTS")
-    _, fill = t4._source(final_checkpoint)
+    if getattr(t4, "parts", None) is None:
+        plan = None
+        _, fill = t4._source(final_checkpoint)
+    else:
+        plan = deliveries(t4, final_checkpoint)
+        verify_postings(plan, view)
     t = t4.origin.attempt
     expected = []
     for n, (audit, slot) in enumerate(zip(view.receipts, slots, strict=True), 1):
@@ -85,9 +96,15 @@ def _evidence(connect, t4, pending, final_checkpoint):
         xid = slot[2]
         require(slot[:2] == (n, op) and xid is not None and 0 < int(xid) < 2**64
                 and slot[3] == str(int(xid) & 0xffffffff), "ACK_CLAIM")
+        if plan is None:
+            callback, execution_id = fill, t4.execution_id
+        else:
+            delivery = plan[n - 1]
+            callback = delivery.callback
+            execution_id = delivery.verify_audit(audit)
         message = ConsumptionAck(t.scope, t4.origin.generation, current.binding, t.ref,
-                                 t.attempt_id, t.reservation_id, t4.execution_id, fill.callback_id,
-                                 fill.position, sha256(fill.raw).hexdigest(), n,
+                                 t.attempt_id, t.reservation_id, execution_id, callback.callback_id,
+                                 callback.position, sha256(callback.raw).hexdigest(), n,
                                  current.intake_xids[n - 1], op, audit["result"])
         expected.append((message, int(xid)))
     return expected
