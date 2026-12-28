@@ -29,6 +29,39 @@ cut = read_committed(root, config, origin, resolve, "oms", ticket.ref, retained=
 
 两文件同退只能借助独立保留的较新水位识别。没有可信外部上界时，读到的前缀不能证明其后无提交。该入口不提供跨进程写者恢复、独立监护、持久调用计数或账本证明。专项见 `tests/simulator/test_source.py`。
 
+## S01/S02 消费 ACK 接收
+
+限 #50、#53（含 #51）和 #54（含 #52）的联合版本，独占本地合成库，双开关关闭。入口在 `backend.simulator.consumption`。沿用 #54 的 `connect`，每次给同一实验提供全新、限时、空闲的自动提交连接。
+
+1. `view = t4.initialize(db)` 后、首次收件前仅一次调用 `enroll(connect, t4, view.cursor)`。确认空裁定和空资格后独占创建 `t4.root / "consumption"`。源端目录与该子目录分开保留。原网关退出后禁止重建任一写者来补记录。
+2. 父进程独留每投结算前的原 `pending`（含完整收件 xid 序列、操作号）及上投独读的整段 `kept`，首投用 `()`。联合裁定确交后，按下例仅一次交本投。未作末屏障时 `tip=None`，否则传独立保留的末水位。
+
+```python
+inbox = Receiver(connect, t4, pending, kept, final_checkpoint=tip)
+sender = AckSender(connect, inbox.deliver)
+attempt = sender.send(t4, pending, final_checkpoint=tip)
+```
+
+3. 保留发送首错和 `sender.attempt`，无论是否收到返回，都可另进程用原件新建只读调用。读口不接收发送结果，不依赖活网关、原接收对象或 ACK 消息。
+
+```python
+checked = Receiver(connect, t4, pending, kept, final_checkpoint=tip).read()
+```
+
+独读返回按投次排列的 `tuple[Receipt, ...]`，末项含接收方原号、资格原 xid 和持久消息。发送成功本身仍为 UNKNOWN。复比本投原件和已有返回，全部相符才保留 `kept = checked`。异常时只读查证，缺证、冲突或结果不明即停，不续投、不重发、不重结、不另释。复读须使用当前已裁队尾的原 pending。后续投已裁时，连同当前投核整段历史。
+
+接收端在发送者持锁期间仅以普通只读查询核联合裁定、资格与 E1，另在接收方 SQLite 事务内核前缀及双唯一键，提交回执和水位。同投同件返回原回执，操作号冲突或缺件拒绝。接收方无权更新源、账或 OMS。无跨库原子性或共同回退保证，依赖独立保留的游标、水位及前驱回执。
+
+专项仅在原监护和隔离前置齐备后逐节点运行，每节点独立新库与目录。例如 `python -m pytest 'tests/simulator/qa03_consumption.py::test_read_after_writers_exit' -vv -s -rs -p no:cacheprovider`。
+
+| 同文件节点 | 各参数 ID 独立选择 |
+|---|---|
+| `test_distinct_deliveries_and_same_delivery_duplicate` | 无 |
+| `test_conflict_keeps_original_receipt` | 无 |
+| `test_wrong_binding` | `scope`、`generation`、`binding`、`ref`、`attempt_id`、`reservation_id`、`execution_id`、`callback_id`、`position`、`raw_sha256`、`n`、`intake_xid`、`operation_id`、`verdict` |
+| `test_return_is_not_confirmation` | `lost`、`return-only` |
+| `test_second_stops_without_proof` | `prior`、`head`、`row`、`slot`、`swapped-op` |
+
 ## 可注入故障及限制
 
 - 通过鉴权的 `refresh` 若抛错，在释放 H3 锁前永久阻止本次 T2 新增接受，并向调用方原样抛出异常。`fence_reason(session)` 需 read 权限，返回首次持续拒因或 None。时钟缺失记为 CLOCK_UNTRUSTED。即使恢复同版输入，原尝试仍报 FENCED。时钟、租约世代与风险版本各自保留已读整数高水位，任一回退报 FENCE_REGRESSED。上游仍须在失效时推进版本。此标记不代表封存，不能用于释放预留。先接受则原终局和回报保持不变。
