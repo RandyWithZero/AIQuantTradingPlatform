@@ -690,7 +690,7 @@ def check_uncertain(schema, t4, expected):
 
 
 def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ordinal, schema,
-            *, confirmations=None):
+            *, confirmations=None, first_settlement=read_after_exit):
     from psycopg import Error
     from backend.core.t4 import T4
     from backend.oms.qa03 import observe, settle
@@ -755,7 +755,7 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
             confirmations.retain(pending)
         expected = replace(pending, applied=n + 1, intake_xids=intake_xids)
         if n == 0:
-            posted = read_after_exit(schema, t4, pending)
+            posted = first_settlement(schema, t4, pending)
         else:
             try:
                 result = settle(db, t4, pending)
@@ -839,17 +839,19 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None, c
 
 
 def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=None, ordinal=None,
-             before_claim=None):
+             before_claim=None, restart=None):
     """Continue from the original committed T1/RECEIVE without projecting another I."""
     from backend.oms.qa03 import observe
 
     schema = confirmations.schema
     opening = qa["initial_state"]["cash"]
+    # H5/H6 repeat the original callback, never the order.
+    intent_count = count if restart is None else 1
     with ExitStack() as stack:
         source, ticket = dispatch(db, raw, ctx, plan, stack, root, before_claim=before_claim)
         book = open_book(db, source, ticket, ctx, raw, plan, opening)
         baseline = committed(db, ticket)
-        for n in range(count):
+        for n in range(intent_count):
             if n:
                 replay_intent(db, ctx, raw, keys, plan)
             current = committed(db, ticket)
@@ -862,7 +864,8 @@ def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=
             emit("I", ordinal=n + 1, owner=current.get("consumed_by"), account=book.account())
 
         delivery = deliver(db, source, ticket, book, ctx, plan, qa, count, current, fault, ordinal, schema,
-                           confirmations=confirmations)
+                           confirmations=confirmations,
+                           first_settlement=read_after_exit if restart is None else restart)
         if fault is None:
             fill, payload, t4, view = delivery
             live = source_cut(source, ticket, committed(db, ticket).revision)
@@ -876,11 +879,11 @@ def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=
     assert recovered == source.cut
     if fault is not None:
         # No final barrier, rematch or resubmission after losing OMS history.
-        assert recovered.checkpoint.revision == 3 + count
+        assert recovered.checkpoint.revision == 3 + intent_count
         assert len(filled_streams(recovered)["outcomes"]) == 1
         return
     # One acceptance, one match, and a barrier for mapping, each I and final.
-    assert recovered.checkpoint.revision == 4 + count
+    assert recovered.checkpoint.revision == 4 + intent_count
     ack, trade, _ = recovered.callbacks
     assert trade == fill and int(qa["intent"]["quantity"]) == 10
     streams = filled_streams(recovered)
