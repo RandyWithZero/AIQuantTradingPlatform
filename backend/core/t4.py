@@ -5,7 +5,7 @@ whether a delivery books a batch. No OMS writes, ACK, retries or release here.
 """
 
 import json
-from dataclasses import asdict, astuple, dataclass
+from dataclasses import asdict, astuple, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Callable
@@ -62,6 +62,8 @@ class Cursor:
     binding: str
     received: int
     applied: int
+    # Full top-level IDs retained by the caller, never reconstructed from inbox rows.
+    intake_xids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,27 @@ def _account(db, readonly):
     _check(damaged is False and store._intact(db, revision, anchor, state, facts),
            "HISTORY_DAMAGED")
     return store.Locked(db, state, facts, revision)
+
+
+def _original_transactions(db):
+    """Physical provenance for the four fixed commits in this disposable schema."""
+    audits = db.execute("""SELECT seq,action,xmin::text FROM oms_audit
+                           WHERE seq <= 4 ORDER BY seq""").fetchall()
+    _check([(seq, action) for seq, action, _ in audits] ==
+           [(1, "T1"), (2, "RECEIVE"), (3, "T2"), (4, "CALL")], "T4_ORIGINAL_TRANSACTION")
+    xids = tuple(xid for _, _, xid in audits)
+    _check(len(set(xids)) == 4, "T4_ORIGINAL_TRANSACTION")
+    t1, receive, t2, call = xids
+    facts = dict(db.execute("SELECT kind,xmin::text FROM oms_fact WHERE identity='one'").fetchall())
+    _check(db.execute("SELECT xmin::text FROM data01.intake").fetchall() == [(t1,)]
+           and all(facts.get(k) == t1 for k in ("originals", "binding", "reserve")),
+           "T4_RESERVATION_TRANSACTION")
+    _check(db.execute("SELECT xmin::text FROM data01.delivery").fetchall() == [(receive,)]
+           and facts.get("work") == receive, "T4_HANDOFF_TRANSACTION")
+    _check(all(facts.get(k) == t2 for k in ("attempt", "attempt_hash", "consumed_by")),
+           "T4_ATTEMPT_TRANSACTION")
+    _check(facts.get("mapping") == call, "T4_MAPPING_TRANSACTION")
+    return xids
 
 
 def _acceptance(tx, origin, binding, outcome, posting):
@@ -248,6 +271,7 @@ class T4:
                 db.execute("""LOCK TABLE t4_control, t4_inbox, t4_receipt, t4_batch
                               IN SHARE ROW EXCLUSIVE MODE""")
         tx = _account(db, readonly)
+        original_xids = _original_transactions(db)
         seq, tip = self.oms_anchor
         _check(type(seq) is int and 4 <= seq <= tx.revision and type(tip) is str,
                "T4_OMS_ANCHOR")
@@ -268,7 +292,7 @@ class T4:
                       cash={"USD": self.opening_usd}, live_enabled=self.config.live_enabled,
                       allow_options=self.config.allow_options)
         scope = db.execute("SELECT current_database(),current_schema()").fetchone()
-        key = digest([scope, self.oms_anchor, self.origin.generation, self.origin.attempt_digest,
+        key = digest([scope, self.oms_anchor, original_xids, self.origin.generation, self.origin.attempt_digest,
                       self.binding_hash, self.execution_id, asdict(self.checkpoint),
                       asdict(accepted), self.opening_usd, fill.callback_id, fill.position,
                       sha256(fill.raw).hexdigest()])
@@ -280,11 +304,18 @@ class T4:
         _check(type(expected) is Cursor and expected.binding == key and type(expected.received) is int
                and type(expected.applied) is int and controls == [(key, expected.received, expected.applied)],
                "T4_CURSOR")
-        inbox = db.execute("SELECT n,callback,source_position,raw FROM t4_inbox ORDER BY n").fetchall()
+        xids = expected.intake_xids
+        _check(type(xids) is tuple and len(xids) == expected.received
+               and all(type(x) is int and 0 < x < 2**64 for x in xids)
+               and len(set(xids)) == len(xids), "T4_INTAKE_TRANSACTION")
+        inbox = db.execute("""SELECT n,callback,source_position,raw,xmin::text,intake_xid::text
+                              FROM t4_inbox ORDER BY n""").fetchall()
         receipts = db.execute("SELECT n,audit FROM t4_receipt ORDER BY n").fetchall()
         _check(len(inbox) == expected.received and len(receipts) == expected.applied, "T4_PREFIX")
-        for n, row in enumerate(inbox, 1):
-            _check(row == (n, fill.callback_id, fill.position, fill.raw), "T4_ENVELOPE")
+        for n, (row, xid) in enumerate(zip(inbox, xids, strict=True), 1):
+            _check(row[:4] == (n, fill.callback_id, fill.position, fill.raw), "T4_ENVELOPE")
+            # xmin is a 32-bit xid; retain and compare the full xid8 as well.
+            _check(row[4:] == (str(xid & 0xffffffff), str(xid)), "T4_INTAKE_TRANSACTION")
         for n, (ordinal, audit) in enumerate(receipts, 1):
             _check(ordinal == n, "T4_SEQUENCE")
             book._restore_receipt(fill.raw, fill.callback_id, audit)
@@ -307,10 +338,11 @@ class T4:
             _check(type(callback) is Callback and type(callback.raw) is bytes
                    and type(callback.position) is int and callback == fill, "T4_CALLBACK")
             n = view.cursor.received + 1
+            xid = int(db.execute("SELECT pg_current_xact_id()::text").fetchone()[0])
             _one(db.execute("INSERT INTO t4_inbox(n,callback,source_position,raw) VALUES (%s,%s,%s,%s)",
                             (n, fill.callback_id, fill.position, fill.raw)))
             _one(db.execute("UPDATE t4_control SET received=%s", (n,)))
-            mark = Cursor(expected.binding, n, expected.applied)
+            mark = replace(expected, received=n, intake_xids=(*expected.intake_xids, xid))
             self._restore(db, mark)
         return mark
 
@@ -330,7 +362,7 @@ class T4:
             _one(db.execute("INSERT INTO t4_batch VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                             astuple(posting)))
         _one(db.execute("UPDATE t4_control SET applied=%s", (n,)))
-        return self._restore(db, Cursor(expected.binding, n, n))[2]
+        return self._restore(db, replace(expected, applied=n))[2]
 
     def observe(self, db, expected: Cursor, *, final_checkpoint=None) -> View:
         """Independent consistent snapshot, with no write or re-delivery."""

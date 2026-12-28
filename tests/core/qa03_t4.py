@@ -80,8 +80,11 @@ def verify(db, t4, fill, view, n):
                                         attempt_id=t.attempt_id, reservation_id=t.reservation_id,
                                         transaction_id=view.receipts[0]["transaction_id"], shares=10,
                                         debit_cents=10000, credit_cents=10000, consumed_cents=10000)
-    assert db.execute("SELECT n,raw FROM t4_inbox ORDER BY n").fetchall() == [
-        (i, fill.raw) for i in range(1, n + 1)]
+    assert len(set(view.cursor.intake_xids)) == n
+    assert db.execute("""SELECT n,raw,xmin::text,intake_xid::text
+                         FROM t4_inbox ORDER BY n""").fetchall() == [
+        (i, fill.raw, str(xid % (1 << 32)), str(xid))
+        for i, xid in enumerate(view.cursor.intake_xids, 1)]
     txns = db.execute("""SELECT i.xmin::text,r.xmin::text,b.xmin::text
                          FROM t4_inbox i JOIN t4_receipt r USING(n)
                          LEFT JOIN t4_batch b USING(n) ORDER BY n""").fetchall()
@@ -201,6 +204,38 @@ def unchanged_rows(db):
             db.execute("SELECT xmin::text,* FROM t4_inbox ORDER BY n").fetchall(),
             db.execute("SELECT xmin::text,* FROM t4_receipt ORDER BY n").fetchall(),
             db.execute("SELECT xmin::text,* FROM t4_batch ORDER BY n").fetchall())
+
+
+@pytest.mark.parametrize("fault", ["pending", "history", "missing", "epoch"])
+def test_intake_transaction_before_settle(db, ctx, vectors, tmp_path, fault):
+    """D2 is pending. A rewritten D1 or D2 must stop both recovery and posting."""
+    schema, = db.execute("SELECT current_schema()").fetchone()
+    with matched(db, ctx, vectors, tmp_path / "intake", 3) as (t4, before, source, fill):
+        first = settle(db, t4, t4.receive(db, before.cursor, fill))
+        mark = t4.receive(db, first.cursor, source.request("replay", 2))
+        d1, d2 = mark.intake_xids
+        assert first.cursor.intake_xids == (d1,) and d1 != d2
+        assert t4.observe(db, mark) == replace(first, cursor=mark)
+        if fault == "pending":
+            # Only the row version changes.
+            assert db.execute("UPDATE t4_inbox SET raw=raw WHERE n=2").rowcount == 1
+        elif fault == "history":
+            # The two columns now agree with each other but not with the original.
+            assert db.execute("UPDATE t4_inbox SET intake_xid=pg_current_xact_id() WHERE n=1").rowcount == 1
+        elif fault == "missing":
+            mark = replace(mark, intake_xids=(d1,))
+        else:
+            # Same low 32 bits, wrong full transaction number.
+            mark = replace(mark, intake_xids=(d1, d2 + (1 << 32)))
+        prior = unchanged_rows(db)
+        with connect(schema) as reader:
+            with pytest.raises(HistoryError, match="^T4_INTAKE_TRANSACTION$"):
+                t4.observe(reader, mark)
+        with pytest.raises(HistoryError, match="^T4_INTAKE_TRANSACTION$"):
+            settle(db, t4, mark)
+        assert unchanged_rows(db) == prior
+        assert db.execute("SELECT received,applied FROM t4_control").fetchall() == [(2, 1)]
+        assert q.committed(db, t4.origin.attempt).state["reserved"] == 10000
 
 
 def test_wrong_delivery_stops_before_intake(db, ctx, vectors, tmp_path):
