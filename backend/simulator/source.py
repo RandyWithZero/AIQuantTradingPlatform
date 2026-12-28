@@ -118,7 +118,7 @@ def _restore(journal, raw, origin):
     return new
 
 
-def _load(db, origin, retained=()):
+def _frames(db, origin, retained=()):
     # One experiment has exactly one bound stream. Include every row so that
     # a conflicting binding or a tail with no checkpoint cannot be filtered out.
     key = _key(origin)
@@ -140,6 +140,11 @@ def _load(db, origin, retained=()):
         frames.append(raw)
     require(head == [(*key, rev, tip)], "SOURCE_CHECKPOINT")
     require(not retained or rev >= prior.revision, "SOURCE_REGRESSED")
+    return tuple(frames), rev, tip
+
+
+def _load(db, origin, retained=()):
+    frames, rev, tip = _frames(db, origin, retained)
     journal = _Journal()
     for raw in frames:
         journal = _restore(journal, raw, origin)
@@ -182,21 +187,24 @@ class _Writer:
     def append(self, old, new):
         require(not self.stopped and self.pid == os.getpid(), "SOURCE_STOPPED")
         self.stopped = True  # Includes lost commit returns. Only a clean readback reopens this writer.
-        key, rev = _key(self.origin), self.revision + 1
         raw = _frame(old, new)
         require(_restore(old, raw, self.origin) == new, "SOURCE_FRAME")
         with _transaction(self.root, "rw") as db:
             tip = self._current(db, old)
-            db.execute("INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?)", (*key, rev, raw))
-            changed = db.execute("""UPDATE guard.head SET rev=?, tip=?
-                WHERE env=? AND account=? AND source=? AND instance=? AND generation=?
-                  AND ref=? AND binding=? AND rev=? AND tip=?""",
-                                 (rev, digest([tip, rev, raw.hex()]), *key, self.revision, tip))
-            require(changed.rowcount == 1, "SOURCE_HEAD_MOVED")
-        self.revision = rev
+            self._insert(db, tip, raw)
+        self.revision += 1
         with _transaction(self.root, "ro") as db:
             self._current(db, new)
         self.stopped = False
+
+    def _insert(self, db, tip, raw):
+        key, rev = _key(self.origin), self.revision + 1
+        db.execute("INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?)", (*key, rev, raw))
+        changed = db.execute("""UPDATE guard.head SET rev=?, tip=?
+            WHERE env=? AND account=? AND source=? AND instance=? AND generation=?
+              AND ref=? AND binding=? AND rev=? AND tip=?""",
+                             (rev, digest([tip, rev, raw.hex()]), *key, self.revision, tip))
+        require(changed.rowcount == 1, "SOURCE_HEAD_MOVED")
 
 
 def read_committed(directory, config, origin, resolve, session, ref, *, retained):

@@ -225,6 +225,9 @@ class Gateway:
         self._commit(replace(j, outcome=outcome))
         return outcome
 
+    def _record_pending(self):
+        """Only the opt-in S14 gateway persists a pending attempt."""
+
     def submit(self, session, ticket):
         with self._lock:
             self._calls.append("ENTERED")
@@ -239,6 +242,7 @@ class Gateway:
                 self._eligible()
                 if self._fault == "BEFORE_ACCEPT":
                     self._fence("UNKNOWN")
+                    self._record_pending()
                     raise TimeoutError("UNKNOWN")
                 result = self._decide("ACCEPTED")
                 if self._fault == "LOSE_ACK":
