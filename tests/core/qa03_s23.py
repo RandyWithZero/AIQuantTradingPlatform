@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
+import psycopg
 import pytest
 
 from backend.core.contracts import SCOPE
@@ -90,7 +91,7 @@ class PositionRead:
     def __init__(self, stock, option):
         self.stock, self.option = stock, option
         self.next = 0
-        self.active = self.complete = False
+        self.active = self.started = self.complete = False
         self.nonzero = []
 
     @classmethod
@@ -108,7 +109,7 @@ class PositionRead:
             raise AssertionError("FAIL:S23_POSITION", tuple(self.nonzero))
         _require(not self.active and type(ordinal) is int and ordinal == self.next < 4,
                  "POSITION_SEQUENCE")
-        self.active, self.complete = True, False
+        self.active, self.started, self.complete = True, False, False
         try:
             yield
             _require(self.complete, "POSITION_INCOMPLETE")
@@ -116,6 +117,8 @@ class PositionRead:
             self.next = None
             if self.nonzero:
                 raise AssertionError("FAIL:S23_POSITION", tuple(self.nonzero)) from error
+            if isinstance(error, (OSError, psycopg.Error)):
+                raise RuntimeError("BLOCKED:S23_POSITION_UNAVAILABLE") from error
             raise
         finally:
             self.active = False
@@ -124,11 +127,24 @@ class PositionRead:
         self.next += 1
 
     def read(self, ctx, reader, tx):
-        _require(self.active and not self.complete, "POSITION_SEQUENCE")
+        _require(self.active and not self.started, "POSITION_SEQUENCE")
+        self.started = True
         _account(ctx, self.stock)
+        _require(reader.info.backend_pid != self.option.writer_pid, "POSITION_READER")
         _require(recovery._database(reader) == self.stock.database, "POSITION_DATABASE")
         n = self.next
-        contracts = self.option.read(reader, tx, n)
+        try:
+            contracts = self.option.read(reader, tx, n)
+        except RuntimeError as gap:
+            # A missing option row does not invalidate an independently bound stock cut.
+            try:
+                shares = self.stock.read(ctx, reader, tx, n)
+            except RuntimeError as other:
+                gap.add_note(str(other))
+            else:
+                if shares:
+                    self.nonzero.append((n, "SHARE", shares))
+            raise
         if contracts:
             self.nonzero.append((n, "CONTRACT", contracts))
         shares = self.stock.read(ctx, reader, tx, n)
