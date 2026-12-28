@@ -123,3 +123,78 @@ def test_s02_ack_after_receiver_exit(db, ctx, vectors, tmp_path):
     assert len({r.message.callback_id for r in flow.kept}) == 1
     assert len({r.claim_xid for r in flow.kept}) == 3
     assert q.counts(db) == (1, 1, 0)
+
+
+def test_s02_ack_committed_then_return_and_read_lost(db, ctx, vectors, tmp_path, monkeypatch):
+    from backend.simulator import consumption
+    from tests.acceptance.simulator import qa03_confirmation
+
+    schema, = db.execute("SELECT current_schema()").fetchone()
+    root = tmp_path / "lost-after-commit"
+    directory, held = root / "consumption", tmp_path / "held-consumption"
+    first = TimeoutError("ACK_RETURN_LOST")
+    modes, reports, calls = [], [], []
+    before = original = None
+    transaction = consumption._transaction
+
+    def observe_open(path, mode):
+        assert path == directory
+        modes.append(mode)
+        return transaction(path, mode)
+
+    def observe_report(step, **fields):
+        reports.append((step, fields))
+        q.emit(step, **fields)
+
+    # Observe the real receipt store and the caller's report without supplying either.
+    monkeypatch.setattr(consumption, "_transaction", observe_open)
+    monkeypatch.setattr(qa03_confirmation, "emit", observe_report)
+
+    def snapshot(reader):
+        assert reader.execute("SELECT received,applied FROM t4_control").fetchall() == [(1, 1)]
+        assert q.counts(reader) == (1, 1, 0)
+        return financial_rows(reader), slots(reader)
+
+    def transport(inbox, message):
+        nonlocal before, original
+        calls.append(message)
+        assert message.n == 1 and len(calls) == 1
+        before = snapshot(db)
+        original = inbox.deliver(message)  # Both receipt files are committed and closed.
+        directory.rename(held)
+        raise first
+
+    flow = Confirmations(schema, transport)
+    with pytest.raises(TimeoutError) as caught:
+        q.run_case("S02", 3, db, ctx, vectors, root, confirmations=flow)
+    assert caught.value is first and str(first) == "ACK_RETURN_LOST"
+    assert first.__notes__ == ["ACK readback unavailable: OperationalError"]
+    assert modes == ["rwc", "rw", "ro"] and not directory.exists()
+    message, = calls
+    pending, = flow.pending
+    attempt, = flow.attempts
+    assert attempt.message is message and attempt.returned is False and attempt.response is None
+    assert attempt.receiver_status == "UNKNOWN" and flow.observed is None and flow.kept == ()
+    (step, report), = reports
+    assert step == "consumption_ack" and report["ordinal"] == 1
+    assert report["operation_id"] == pending.operation_id and report["response"] is None
+    assert report["attempted"] is True and report["returned"] is False
+    assert report["matched"] is False and report["receiver"] == "UNKNOWN"
+    assert snapshot(db) == before
+
+    # No final barrier. Restore the original directory, then use only the pre-send cursor.
+    held.rename(directory)
+    recovered, = consumption.Receiver(flow.connect, flow.t4, pending, ()).read()
+    assert modes == ["rwc", "rw", "ro", "ro"]
+    assert recovered is not original and recovered.message is not message
+    assert recovered == original and qa03_confirmation.same_message(recovered.message, message)
+    (n, op, claim, xmin), = before[1]
+    assert n == 1 and op == pending.operation_id == recovered.message.operation_id
+    assert recovered.claim_xid == int(claim) and int(xmin) == (int(claim) & 0xffffffff)
+    assert recovered.message.intake_xid == pending.intake_xids[0]
+    assert recovered.message.verdict == "BOOKED"
+    with flow.connect() as reader:
+        assert reader is not db and snapshot(reader) == before
+    assert len(calls) == len(flow.attempts) == 1 and flow.kept == () and flow.observed is None
+    q.emit("ack_recovered_read_only", receipt_id=recovered.receipt_id, operation_id=op,
+           claim_xid=recovered.claim_xid, continued=False)
