@@ -21,6 +21,9 @@ def _require(ok, reason):
 
 
 def verdict(case, n):
+    if case == "S24":
+        _require(type(n) is int and 1 <= n <= 4, "T4_PART_SEQUENCE")
+        return "BOOKED" if n <= 2 else "STATUS"
     _require(case in _ORDER and type(n) is int and 1 <= n <= 5, "T4_PART_SEQUENCE")
     if _ORDER[case][n - 1] in _STATUS:
         return "STATUS"
@@ -29,6 +32,9 @@ def verdict(case, n):
 
 def source(t4, final_checkpoint):
     """Use the retained two-match cut even when a later read barrier exists."""
+    if t4.parts == "S24":
+        from . import s24
+        return s24.source(t4, final_checkpoint)
     from backend.simulator.source import Checkpoint, read_committed
 
     case, ticket = t4.parts, t4.origin.attempt

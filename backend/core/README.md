@@ -136,3 +136,27 @@ python -m pytest 'tests/core/qa03_parts.py::test_five_persistent_deliveries[S11]
 |`test_second_batch_requires_original_operation`|S12 D3 误用 D2 操作号，T4_OPERATION，保留 3/2 和首批。|
 
 限短期独占合成库、父进程独留原游标和单一发送入口。未覆盖共同回退或跨库原子性。回退先停写并保全源件、原游标、预留、槽及账审，另提反向 PR。无共享迁移。
+
+## S24 原单分笔，先结 P1
+
+限定 #92 联合树、同一次 SIMULATOR/A 和同一受信串行父进程。停用双开关。沿用 #68 的 T4、Cursor、View、Posting、ConsumptionAck。只在源修订 2 时构造，保留当时的三份原回调。未交原三件仍止于 T4_PART_PLAN，保留 #92 边界对照。
+
+```python
+t4 = T4(source.origin, plan.binding_hash, report, root, source.config, SESSIONS.get,
+        source.cut.checkpoint, opening, "qa-p1", anchor, parts="S24",
+        s24_callbacks=source.cut.callbacks)
+view = t4.initialize(db)
+```
+
+|投次|源修订及回调总数|投递源序 / 位置|结果|本投核销分|账内 USD / 股 / 预留 USD|
+|---|---|---|---|---|---|
+|D1|2 / 3|2 / 8|BOOKED qa-p1|4000|960 / 4 / 60|
+|仅追加撤单待定|3 / 4|暂不投|不裁定|0|960 / 4 / 60|
+|D2|4 / 6|5 / 9|BOOKED qa-p2|6000|900 / 10 / 0|
+|D3|4 / 6|4 / 8|STATUS CANCEL_PENDING|0|900 / 10 / 0|
+|D4|4 / 6|3 / 8|STATUS PARTIAL|0|900 / 10 / 0|
+
+- Relay 逐投独立提交 `pending = t4.receive(db, view.cursor, callback)`。在原 `store.locked(db, "T4")` 内 `view = t4.settle(tx.db, pending)`，仅按本投 `view.posting` 同事务追加 qa03_spend、扣减原预留和更新状态，后两投仅审计，禁止另释。异常穿出最外层。提交后新连 `t4.observe(reader, view.cursor)` 核原批、事务归属及全前缀。
+- Bridge 按 `t4.part_callbacks()[n-1]` 对照独读原件。修订 2、3 仅返回 D1，修订 4 返回四投。沿用 `AckSender(connect, deliver).send(t4, pending)`，每投一槽，含原 n、op、收件 xid、原号和字节摘要，STATUS 的 execution_id 为 None。Relay 须另核实返及 Bridge 同投持久确收才推进，失联停步，禁重投重结。Core 仅核领槽，不能代证送达。
+- D1 完成后才由调用方请求取消。每次追加立即独读并保留原检查点，分别在取消后、P2 后调用 `t4 = t4.advance_s24(db, view.cursor, source.cut.checkpoint)`，严格 2→3→4。修订 3 先复读留资再撮 P2。原游标不变，保留返回的新 T4。D4 后仅以 `t4.observe(reader, view.cursor, final_checkpoint=tip)` 核修订 5 的末屏障。
+- 单独 Core 专项显式加 `ledger_only=True`，OMS 始终留 100 USD，槽未领，禁止发送。两批各借证券贷现金，零费、无冲正或汇兑。源库与账库之间无分布式事务，依赖独占和串行调用。缺原检查点或共同回退无法独证时停步。回退先停写保全源件、各版 T4、游标、账审与槽，再撤接线及本增量。
