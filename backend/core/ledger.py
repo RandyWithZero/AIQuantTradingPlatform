@@ -224,6 +224,9 @@ class Ledger:
             results.append(json.loads(receipt.audit)["result"])
         return results
 
+    def _next_delivery(self, raw, callback_id):
+        return _Delivery.capture(len(self._inbox) + 1, callback_id, raw, self._binding)
+
     def consume(self, raw: bytes, *, source: str, callback_id: str) -> str:
         """Internal trusted adapter only. HTTP never exposes this method."""
         if not isinstance(raw, bytes):
@@ -239,9 +242,7 @@ class Ledger:
                 # Unbound input never creates a key, audit row or hold under A.
                 self._quarantine.append((sha256(raw).hexdigest(), str(error)))
                 return "QUARANTINE"
-            self._inbox.append(_Delivery.capture(
-                len(self._inbox) + 1, callback_id, raw, self._binding
-            ))
+            self._inbox.append(self._next_delivery(raw, callback_id))
             return self._drain()[-1]
 
     def recover(self) -> list[str]:

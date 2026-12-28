@@ -161,6 +161,7 @@ def test_h5_rollback_preserves_intake(db, ctx, vectors, tmp_path):
                 raise RuntimeError("ROLLBACK_BEFORE_COMMIT")
         after = t4.observe(db, pending)
         assert after == replace(before, cursor=pending)
+        assert db.execute("SELECT * FROM t4_ack_slot").fetchall() == []
         verify(db, t4, fill, settle(db, t4, pending), 1)
 
 
@@ -203,6 +204,7 @@ def unchanged_rows(db):
     return (db.execute("SELECT xmin::text,* FROM oms_fact ORDER BY kind,identity").fetchall(),
             db.execute("SELECT xmin::text,* FROM t4_inbox ORDER BY n").fetchall(),
             db.execute("SELECT xmin::text,* FROM t4_receipt ORDER BY n").fetchall(),
+            db.execute("SELECT xmin::text,* FROM t4_ack_slot ORDER BY n").fetchall(),
             db.execute("SELECT xmin::text,* FROM t4_batch ORDER BY n").fetchall())
 
 
