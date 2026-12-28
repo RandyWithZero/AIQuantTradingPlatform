@@ -1,4 +1,4 @@
-"""Export two fixed snapshots of the synthetic overnight replay for local viewing."""
+"""Export both overnight scenarios and their three synchronized cost tiers."""
 
 import json
 import os
@@ -6,14 +6,17 @@ from html import escape
 from pathlib import Path
 
 from backend.backtest.overnight import MARKETS, STRATEGY, money, replay, schedule, stamp
+from backend.backtest.overnight_costs import summary
+
+FIELDS = ("fills", "buy", "sell", "total", "turnover", "spread", "slippage", "fees", "net")
 
 
-def project(route, tape, hold):
-    result = replay(route, tape, benchmark=hold)
+def project(route, tape, scenario, book, cost):
+    result = replay(route, tape, benchmark=book == "hold", cost=cost)
     worst = result.worst
     return {
-        "net": money(result.profit),
-        "fees": money(result.points[-1].fees),
+        "route": route, "scenario": scenario, "book": book, "cost": cost,
+        **dict(zip(FIELDS, summary(result), strict=True)),
         "shares": result.points[-1].shares,
         "drawdown": "NA" if worst is None else f"{worst.rate:.6%}",
         "peak": stamp(worst.peak if worst else None),
@@ -29,16 +32,19 @@ def market(route):
     slots = schedule(route)
     scenarios = {}
     for name, tape in (("full", slots), ("gap", slots[:4] + slots[5:])):
-        pair = {}
-        for key, hold in (("strategy", False), ("hold", True)):
-            view = project(route, tape, hold)
-            if len(view["points"]) != 9 or any(
-                (p["id"], p["at"]) != (slot.id, stamp(slot.available))
-                for p, slot in zip(view["points"], slots, strict=True)
-            ):
-                raise ValueError(f"{route}/{name}/{key}: unexpected observation grid")
-            pair[key] = view
-        scenarios[name] = pair
+        tiers = {}
+        for cost in (0, 1, 2):
+            pair = {}
+            for book in ("strategy", "hold"):
+                view = project(route, tape, name, book, cost)
+                if len(view["points"]) != 9 or any(
+                    (p["id"], p["at"]) != (slot.id, stamp(slot.available))
+                    for p, slot in zip(view["points"], slots, strict=True)
+                ):
+                    raise ValueError(f"{route}/{name}/{cost}/{book}: unexpected observation grid")
+                pair[book] = view
+            tiers[str(cost)] = pair
+        scenarios[name] = tiers
     return dict(currency=MARKETS[route].currency, scenarios=scenarios)
 
 

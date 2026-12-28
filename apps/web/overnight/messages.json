@@ -1,5 +1,12 @@
 {
   "Overnight stock backtest": "跨日股票回测",
+  "Cost multiplier": "成本倍数",
+  "Scales half-spread, slippage and fees together. Gross traded value excludes fees. Turnover compares buys plus sells with starting equity.": "半价差、滑点和手续费按同一倍数调整。双边成交额为买卖金额之和，不含手续费。双边换手率为双边成交额除以初始权益。",
+  "Fills": "成交笔数",
+  "Buy value": "买入金额",
+  "Sell value": "卖出金额",
+  "Gross traded value": "双边成交额",
+  "Two-sided turnover": "双边换手率",
   "Opening quote on day two": "次日开盘报价",
   "Complete quotes": "正常行情",
   "Missing opening quote": "缺开盘价",

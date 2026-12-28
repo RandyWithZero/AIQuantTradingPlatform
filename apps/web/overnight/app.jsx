@@ -3,15 +3,26 @@ import {createRoot} from 'react-dom/client'
 import {languagePreference} from '../src/locale.ts'
 import {languageNames} from '../backtest/locale.mjs'
 import {overnightText} from './locale.mjs'
+import {selectedPair} from './results.mjs'
 import {Icon} from '../src/Navigation.tsx'
 import '../src/status.css'
 import '../backtest/style.css'
 import './style.css'
 
-const report = JSON.parse(document.getElementById('report').textContent)
 const preference = languagePreference(() => window.localStorage)
 const root = createRoot(document.getElementById('app'))
 const routes = [['US-S', 'US stocks', 'USD'], ['HK-S', 'HK stocks', 'HKD']]
+
+function readReport() {
+  const slots = document.querySelectorAll('script#report')
+  if (slots.length !== 1 || slots[0].type !== 'application/json') return null
+  try {
+    const data = JSON.parse(slots[0].textContent)
+    return data?.source === 'overnight-v1' && data.strategy === 'trend-2-v1' ? data : null
+  } catch {
+    return null
+  }
+}
 
 function Utc({value}) {
   if (value === 'NA') return 'NA'
@@ -26,17 +37,24 @@ function Columns({t, label}) {
   </tr></thead>
 }
 
-function Market({route, name, currency, scenario, t}) {
-  const market = report.markets[route]
-  const pair = market?.currency === currency && market.scenarios?.[scenario]
+function Market({report, route, name, currency, scenario, cost, t}) {
+  const pair = selectedPair(report,route,currency,scenario,cost)
   const legs = ['strategy', 'hold']
   return <section id={route} aria-labelledby={route+'-title'}>
     <h2 id={route+'-title'}><Icon name="market"/>{t(name)} <small>{route}</small><span>{currency}</span></h2>
-    {!pair?.strategy || !pair.hold ? <p className="notice">{t('Market data missing')}</p> : <>
+    {!pair ? <p className="notice" role="status">{t('Market data missing')}</p> : <>
       <table className="summary">
+        <caption>{t('Cost multiplier')} · {cost}×</caption>
         <Columns t={t} label={t('Metric')}/>
         <tbody>{[
           ['net', t('Net P&L')],
+          ['fills', t('Fills')],
+          ['buy', t('Buy value')],
+          ['sell', t('Sell value')],
+          ['total', t('Gross traded value')],
+          ['turnover', t('Two-sided turnover')],
+          ['spread', t('Half-spread cost')],
+          ['slippage', t('Slippage cost')],
           ['fees', t('Total fees')],
           ['shares', t('Final shares')],
           ['drawdown', t('Max drawdown')],
@@ -70,7 +88,9 @@ function Market({route, name, currency, scenario, t}) {
 }
 
 function App({locale}) {
-  const [scenario, select] = useState('full')
+  const [{scenario,cost}, select] = useState({scenario:'full',cost:1})
+  // Read once per interaction for both markets, including language changes.
+  const report = readReport()
   const t = key => overnightText(locale, key)
   return <>
     <header><div className="bar">
@@ -92,15 +112,21 @@ function App({locale}) {
       <p className="scope">{t('One synthetic stock per market. Local currencies are shown separately without FX conversion. Options not covered.')}</p>
       <div className="scenarios" role="group" aria-label={t('Opening quote on day two')}>
         {[['full',t('Complete quotes')],['gap',t('Missing opening quote')]].map(([key,title]) =>
-          <button key={key} aria-pressed={scenario === key} onClick={() => select(key)}>{title}</button>)}
+          <button key={key} aria-pressed={scenario === key} onClick={() => select({scenario:key,cost})}>{title}</button>)}
       </div>
+      <div className="costs" role="group" aria-labelledby="cost-label">
+        <b id="cost-label">{t('Cost multiplier')}</b>
+        {[0,1,2].map(level => <button key={level} aria-pressed={cost === level}
+          onClick={() => select({scenario,cost:level})}>{level}×</button>)}
+      </div>
+      <p className="cost-note">{t('Scales half-spread, slippage and fees together. Gross traded value excludes fees. Turnover compares buys plus sells with starting equity.')}</p>
       <p className="explanation" role="status">{scenario === 'gap'
         ? t('Opening equity, drawdown and both extrema are unavailable. Later quotes still support net P&L.')
         : t('Nine observations across two sessions. Fees are already included in equity.')}</p>
       <div className="markets">
-        {routes.map(([route, name, currency]) => <Market key={route} {...{route, name, currency, scenario, t}}/>)}
+        {routes.map(([route, name, currency]) => <Market key={route} {...{report, route, name, currency, scenario, cost, t}}/>)}
       </div>
-      <footer>{t('Synthetic source')} · {report.source} · {report.strategy} · UTC</footer>
+      {report && <footer>{t('Synthetic source')} · {report.source} · {report.strategy} · UTC</footer>}
     </main>
   </>
 }

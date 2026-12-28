@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from backend.backtest.overnight import money, replay, schedule, stamp
+from backend.backtest.overnight_costs import summary
 
 
 class OvernightReport(unittest.TestCase):
@@ -20,29 +21,43 @@ class OvernightReport(unittest.TestCase):
             tape = schedule(route)
             self.assertEqual(markets[route]["currency"], currency)
             for key, hold in (("strategy", False), ("hold", True)):
-                for mode in ("full", "gap"):
-                    with self.subTest(route=route, leg=key, mode=mode):
-                        events = tuple(e for e in tape if mode == "full" or e.id != route[0]+"5")
-                        ref = replay(route, events, benchmark=hold)
-                        view = markets[route]["scenarios"][mode][key]
-                        self.assertEqual(len(view["points"]), 9)
-                        for row, p in zip(view["points"], ref.points, strict=True):
-                            self.assertEqual(row, dict(id=p.event, at=stamp(p.at),
-                                                       equity=money(p.equity), fees=money(p.fees)))
-                        self.assertIsNotNone(ref.profit)
-                        self.assertEqual(view["net"], money(ref.profit))
-                        self.assertEqual(view["shares"], ref.points[-1].shares)
-                        self.assertEqual(view["fees"], money(ref.points[-1].fees))
-                        extremes = (view["drawdown"], view["peak"], view["trough"])
-                        if mode == "gap":
-                            self.assertEqual(view["points"][4]["equity"], "NA")
-                            self.assertEqual(extremes, ("NA", "NA", "NA"))
-                            full = markets[route]["scenarios"]["full"][key]
-                            self.assertEqual(view["points"][5:], full["points"][5:])
-                            self.assertEqual(view["net"], full["net"])
-                        else:
-                            self.assertEqual(extremes, (f"{ref.drawdown:.6%}",
-                                                        stamp(tape[3].available), stamp(tape[4].available)))
+                for cost in (0, 1, 2):
+                    for mode in ("full", "gap"):
+                        with self.subTest(route=route, leg=key, mode=mode, cost=cost):
+                            self.check_view(markets[route], route, tape, key, hold, mode, cost)
+
+    def check_view(self, market, route, tape, key, hold, mode, cost):
+        events = tuple(e for e in tape if mode == "full" or e.id != route[0]+"5")
+        ref = replay(route, events, benchmark=hold, cost=cost)
+        view = market["scenarios"][mode][str(cost)][key]
+        self.assertEqual((view["route"], view["scenario"], view["cost"], view["book"]),
+                         (route, mode, cost, key))
+        actual = tuple(view[field] for field in (
+            "fills", "buy", "sell", "total", "turnover", "spread", "slippage", "fees", "net"
+        ))
+        self.assertEqual(actual, summary(ref))
+        if cost == 0:
+            self.assertEqual(actual[5:8], ("0.00", "0.00", "0.00"))
+        if hold:
+            self.assertEqual(view["sell"], "0.00")
+        self.assertEqual(len(view["points"]), 9)
+        for row, p in zip(view["points"], ref.points, strict=True):
+            self.assertEqual(row, dict(id=p.event, at=stamp(p.at),
+                                       equity=money(p.equity), fees=money(p.fees)))
+        self.assertIsNotNone(ref.profit)
+        self.assertEqual(view["net"], money(ref.profit))
+        self.assertEqual(view["shares"], ref.points[-1].shares)
+        self.assertEqual(view["fees"], money(ref.points[-1].fees))
+        extremes = (view["drawdown"], view["peak"], view["trough"])
+        if mode == "gap":
+            self.assertEqual(view["points"][4]["equity"], "NA")
+            self.assertEqual(extremes, ("NA", "NA", "NA"))
+            full = market["scenarios"]["full"][str(cost)][key]
+            self.assertEqual(view["points"][5:], full["points"][5:])
+            self.assertEqual(view["net"], full["net"])
+        else:
+            self.assertEqual(extremes, (f"{ref.drawdown:.6%}",
+                                        stamp(tape[3].available), stamp(tape[4].available)))
 
     def check_exit(self, reason):
         for route in ("US-S", "HK-S"):
