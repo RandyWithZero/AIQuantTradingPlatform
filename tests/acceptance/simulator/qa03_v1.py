@@ -35,6 +35,7 @@ from tests.risk.conftest import ctx, vectors  # noqa: F401
 INPUT = Path(__file__).with_name("synthetic-inputs.json")
 CHECKSUM = "8f83cadc87df459e18762c30d2f66ec742e12aed3cb8db42309e8950f6fc5390"
 LEASE = Lease("worker1", 1, "2026-01-05T14:30:30.000Z")
+SUCCESSOR = Lease("worker2", 2, "2026-01-05T14:31:00.000Z")
 SESSIONS = {
     LEASE.holder: (sim.DOMAIN, frozenset({"submit"}), LEASE.holder),
     "oms": (sim.DOMAIN, frozenset({"read"}), "oms"),
@@ -278,7 +279,7 @@ class ClaimDenied(AssertionError):
         self.verdict, self.current, self.fence = verdict, current, fence
 
 
-def check(tx, stage, ctx, raw, plan, presented):
+def check(tx, stage, ctx, raw, plan, presented, *, worker=LEASE):
     work = verify_work(tx, ctx, raw, plan)
     expected = {"originals", "reserve", "binding", "work"}
     prior = None
@@ -291,7 +292,7 @@ def check(tx, stage, ctx, raw, plan, presented):
     fence = Fence(SCOPE, "RISK", tx.get("binding"), work, Lease(**tx.state["lease"]),
                   True, True, True, tx.state["status"], prior, tx.get("attempt_hash"),
                   tx.get("consumed_by"), prior is None)
-    principal, role = ("sim1", "LOCAL_SIM") if stage == "H3" else (LEASE.holder, "EXECUTOR")
+    principal, role = ("sim1", "LOCAL_SIM") if stage == "H3" else (worker.holder, "EXECUTOR")
     session = replace(ctx.session, operation=stage, principal=principal, role=role)
     portfolio = replace(ctx.portfolio, reserved_cents=tx.state["reserved"],
                         outstanding=(replace(plan.reservation, state=tx.state["status"]),))
@@ -307,13 +308,21 @@ def check(tx, stage, ctx, raw, plan, presented):
     return current, fence, verdict
 
 
-def write_source(pipe, root, config, origin, local, review):
+def write_source(pipe, root, config, origin, local, review, worker=LEASE):
     """Single writer. Only an explicit request from the parent advances it."""
     with pipe:
         ticket = origin.attempt
         ref = ticket.ref
-        gateway = Gateway(config, origin, local, review, SESSIONS.get, source_dir=root)
-        gateway.preflight(ticket.owner, ticket)
+        # Bind the submit session to the executor retained before T2, never to
+        # an owner inferred from the incoming ticket or the latest control row.
+        assert worker in (LEASE, SUCCESSOR)
+        assert (ticket.owner, ticket.epoch, ticket.lease_end) == (
+            worker.holder, worker.epoch, ms(worker.expires_at))
+        sessions = SESSIONS.copy()
+        del sessions[LEASE.holder]
+        sessions[worker.holder] = (sim.DOMAIN, frozenset({"submit"}), worker.holder)
+        gateway = Gateway(config, origin, local, review, sessions.get, source_dir=root)
+        gateway.preflight(worker.holder, ticket)
         assert gateway.lookup("oms", ref) is None
         pipe.send(gateway.counters("oms"))
         accepted = fill = None
@@ -324,7 +333,7 @@ def write_source(pipe, root, config, origin, local, review):
             except EOFError:
                 return
             if action == "submit" and accepted is None:
-                accepted = gateway.submit(ticket.owner, ticket)
+                accepted = gateway.submit(worker.holder, ticket)
                 callbacks = (accepted.response,)
                 result = accepted
             elif action == "query" and accepted is not None:
@@ -364,10 +373,10 @@ def receive(pipe):
 
 
 @contextmanager
-def writer(root, config, origin, local, review):
+def writer(root, config, origin, local, review, *, worker=LEASE):
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=write_source, args=(child, root, config, origin, local, review))
+    process = ctx.Process(target=write_source, args=(child, root, config, origin, local, review, worker))
     process.start()
     child.close()
     try:
@@ -458,12 +467,18 @@ class Source:
         return result
 
 
-def claim(db, raw, ctx, plan, *, before_claim=None):
+class NotReady(ValueError):
+    """A state refusal before risk recheck is not proof of a stale fence."""
+
+
+def claim(db, raw, ctx, plan, *, before_claim=None, worker=LEASE):
     with store.locked(db, "T2") as tx:
         if before_claim is not None:
             before_claim(tx)
-        check(tx, "T2", ctx, raw, plan, LEASE)
-        attempt = Attempt(str(uuid4()), tx.get("binding"), LEASE, ctx.now)
+        if tx.state["status"] != "READY":
+            raise NotReady("NOT_READY")
+        check(tx, "T2", ctx, raw, plan, worker, worker=worker)
+        attempt = Attempt(str(uuid4()), tx.get("binding"), worker, ctx.now)
         tx.add("attempt", asdict(attempt))
         tx.add("attempt_hash", digest(asdict(attempt)))
         tx.add("consumed_by", attempt.attempt_id)
@@ -471,8 +486,8 @@ def claim(db, raw, ctx, plan, *, before_claim=None):
     return attempt
 
 
-def submission(tx, ctx, raw, plan, attempt):
-    current, fence, verdict = check(tx, "CALL", ctx, raw, plan, attempt)
+def submission(tx, ctx, raw, plan, attempt, *, worker=LEASE):
+    current, fence, verdict = check(tx, "CALL", ctx, raw, plan, attempt, worker=worker)
     original = tx.get("originals")
     order = json.loads(original["intent"])["payload"]
     risk = json.loads(original["decision"])["payload"]
@@ -503,12 +518,15 @@ def submission(tx, ctx, raw, plan, attempt):
     return config, origin, local, review
 
 
-def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_claim=None):
-    attempt = claim(db, raw, ctx, plan, before_claim=before_claim)
+def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_claim=None,
+             after_claim=None, worker=LEASE):
+    attempt = claim(db, raw, ctx, plan, before_claim=before_claim, worker=worker)
+    if after_claim is not None:
+        after_claim(attempt)
     with store.locked(db, "CALL") as tx:
-        config, origin, local, review = submission(tx, ctx, raw, plan, attempt)
+        config, origin, local, review = submission(tx, ctx, raw, plan, attempt, worker=worker)
         ticket = origin.attempt
-        pipe = stack.enter_context(writer(root, config, origin, local, review))
+        pipe = stack.enter_context(writer(root, config, origin, local, review, worker=worker))
         source = Source(root, config, origin, pipe)
         check(tx, "H3", ctx, raw, plan, attempt)
         emit("before_submit", ticket=asdict(ticket), config=asdict(config), review=asdict(review))
@@ -937,7 +955,7 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None, c
 
 
 def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=None, ordinal=None,
-             before_claim=None, restart=None):
+             before_claim=None, after_claim=None, worker=LEASE, restart=None):
     """Continue from the original committed T1/RECEIVE without projecting another I."""
     from backend.oms.qa03 import observe
 
@@ -946,7 +964,8 @@ def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=
     # H5/H6 repeat the original callback, never the order.
     intent_count = count if restart is None else 1
     with ExitStack() as stack:
-        source, ticket = dispatch(db, raw, ctx, plan, stack, root, before_claim=before_claim)
+        source, ticket = dispatch(db, raw, ctx, plan, stack, root, before_claim=before_claim,
+                                  after_claim=after_claim, worker=worker)
         book = open_book(db, source, ticket, ctx, raw, plan, opening)
         baseline = committed(db, ticket)
         for n in range(intent_count):
