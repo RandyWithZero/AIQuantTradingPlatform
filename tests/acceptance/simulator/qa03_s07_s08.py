@@ -3,6 +3,8 @@
 import json
 import os
 import signal
+import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
@@ -185,7 +187,26 @@ def _h7(call, case, first, snapshot, checkpoint, prior):
 
 
 def _recover(db, pipe, origin, ctx, call, case):
+    assert recovery._status(db, call.xid) == "aborted"
+    pipe.send(("BEFORE_RECOVER", os.getpid(), workers._session(db)))
     checkpoint = q.receive(pipe)
+    if checkpoint is None:
+        pipe.send(("MISSING_CHECKPOINT", None))
+        return
+    try:
+        first = _freeze(db, origin, ctx, call, checkpoint)
+    except sqlite3.OperationalError as error:
+        # Only report once the outer PostgreSQL transaction has unwound.
+        store._idle(db)
+        pipe.send(error)
+        return
+    if case == "S07":
+        _replay(db, origin, ctx, call)
+    pipe.send((os.getpid(), workers._session(db)))
+    _map(db, pipe, origin, ctx, call, case, first)
+
+
+def _freeze(db, origin, ctx, call, checkpoint):
     with store.locked(db, "RECOVER") as tx:
         _verify(tx, origin, ctx, call, 3)
         first = call.read(checkpoint)
@@ -195,13 +216,14 @@ def _recover(db, pipe, origin, ctx, call, case):
         assert decode(first.callbacks[0].raw, "ExecutionReport")["payload"]["status"] == "ACK"
         tx.state.update(status="UNKNOWN", frozen=True, since=tx.get("attempt")["claimed_at"])
         tx.outcome("UNKNOWN")
-    if case == "S07":
-        _replay(db, origin, ctx, call)
-    pipe.send((os.getpid(), workers._session(db)))
+    return first
+
+
+def _map(db, pipe, origin, ctx, call, case, first):
     bad, tip = q.receive(pipe)
     with db.transaction():
         _verify(store.committed(db), origin, ctx, call, 4)
-        reason, rejected = _h7(call, case, first, bad, tip, checkpoint)
+        reason, rejected = _h7(call, case, first, bad, tip, first.checkpoint)
         assert reason in ("MISSING_PAGE", "WRONG_DIGEST")
     pipe.send(reason)
     next_read = q.receive(pipe)
@@ -233,8 +255,16 @@ def _check_venue(gateway, call, case, cut):
 
 
 def _queries(db, pipe, process, origin, ctx, call, gateway, local, review, first, case, e1, stop):
+    _waiting(pipe, process, origin, call, case)
+    return _after_wait(db, pipe, process, origin, ctx, call, gateway, local, review, first, case, e1, stop)
+
+
+def _after_wait(db, pipe, process, origin, ctx, call, gateway, local, review, first, case, e1, stop):
     pipe.send(first.checkpoint)
-    pid, session = q.receive(pipe)
+    response = q.receive(pipe)
+    if isinstance(response, sqlite3.OperationalError):
+        raise response
+    pid, session = response
     assert pid == process.pid
     session.verify(origin.database, session.pid)
     assert (session.pid == call.backend) is (case == "S07")
@@ -285,7 +315,8 @@ def _queries(db, pipe, process, origin, ctx, call, gateway, local, review, first
     return mapped
 
 
-def _handoff(db, origin, ctx, root, case, e1, stop):
+@contextmanager
+def _before_recover(db, origin, ctx, root, case):
     with workers._worker(_submit, origin, ctx, root, case) as (pipe, writer):
         call, session, local, review = q.receive(pipe)
         assert recovery._locked_session(db, origin, call.backend, call.xid) == session
@@ -308,7 +339,7 @@ def _handoff(db, origin, ctx, root, case, e1, stop):
         pipe.send(response)
         if case == "S07":
             assert type(response) is TimeoutError
-            mapped = _queries(db, pipe, writer, origin, ctx, call, gateway, local, review, first, case, e1, stop)
+            yield pipe, writer, call, gateway, local, review, first
         else:
             assert response == first.outcome and q.receive(pipe) == ("H4", response.response)
             assert recovery._locked_session(db, origin, call.backend, call.xid) == session
@@ -323,8 +354,20 @@ def _handoff(db, origin, ctx, root, case, e1, stop):
                 _verify(store.committed(db), origin, ctx, call, 3)
             with workers._worker(_restart, origin, ctx, call) as (other, restart):
                 assert restart.pid != writer.pid
-                mapped = _queries(db, other, restart, origin, ctx, call, gateway, local, review,
-                                  first, case, e1, stop)
+                yield other, restart, call, gateway, local, review, first
+
+
+def _waiting(pipe, process, origin, call, case):
+    stage, pid, session = q.receive(pipe)
+    assert stage == "BEFORE_RECOVER" and pid == process.pid
+    session.verify(origin.database, session.pid)
+    assert (session.pid == call.backend) is (case == "S07")
+    return session
+
+
+def _handoff(db, origin, ctx, root, case, e1, stop):
+    with _before_recover(db, origin, ctx, root, case) as (pipe, process, call, gateway, local, review, first):
+        mapped = _queries(db, pipe, process, origin, ctx, call, gateway, local, review, first, case, e1, stop)
     return call, gateway, mapped
 
 
