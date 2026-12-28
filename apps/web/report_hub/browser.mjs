@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {mkdirSync, readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {chromium} from 'playwright-core'
@@ -8,7 +9,13 @@ const costs = process.env.HUB_PROFILE === 'costs'
 const costDetail = '.costs,.cost-note,.summary caption'
 const metrics = ['net','fills','buy','sell','total','turnover','spread','slippage',
   'fees','shares','drawdown','peak','trough']
-const allowed = new Set(['index.html','skipped.html','app.css','app.js'].map(path => new URL(path,dist).href))
+const invalidGrids = ['US','HK'].flatMap(market => ['full','gap'].map(mode =>
+  ({market,mode,file:'mixed-'+market+'-'+mode+'.html'})))
+if (costs) {
+  for (const tier of [0,1,2]) invalidGrids.push({market:'US',mode:'gap',tier,file:'extra-US-'+tier+'.html'})
+}
+const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file)]
+  .map(path => new URL(path,dist).href))
 const titles = {
   backtest:['股票回测','Stock backtest'],
   overnight:['跨日股票回测','Overnight stock backtest'],
@@ -246,6 +253,47 @@ async function suite(browser,width) {
     await back(market,kind,en)
   }
 
+  async function checkFirstLoad({market,mode,tier,file}) {
+    await page.goto(new URL(file+'#'+market+'/overnight',dist).href)
+    const before = requests
+    const raw = await text('script#overnight')
+    assert.equal(JSON.parse(await text('script#plan')).overnight,createHash('sha256').update(raw).digest('hex'))
+    // Prove that removing just the injected keys recovers the complete original.
+    const report = JSON.parse(raw)
+    const grid = report.markets[market+'-S'].scenarios[mode]
+    const target = tier === undefined ? grid : grid[tier]
+    const extras = tier !== undefined ? ['extra'] : costs ? ['strategy','hold'] : ['0','1','2']
+    for (const key of extras) {
+      assert.ok(Object.hasOwn(target,key))
+      delete target[key]
+    }
+    assert.deepEqual(report,originals.overnight)
+    await find('[data-state=missing],[data-state=ready]').waitFor()
+    assert.equal(await find('[data-state]').getAttribute('data-state'),'missing',file)
+    const en = await find('html').getAttribute('lang') === 'en'
+    await empty(en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await language(!en)
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    // A mixed slot also fails when the user opens the other market.
+    await back(market,'overnight',!en)
+    await open(market === 'US' ? 'HK' : 'US','overnight','missing')
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    assert.equal(requests,before)
+
+    // Same deep link, fresh document with this profile's unmodified grid.
+    await page.goto(new URL('index.html#'+market+'/overnight',dist).href)
+    await find('[data-state=ready]').waitFor()
+    const english = await find('html').getAttribute('lang') === 'en'
+    await ready(market,'overnight',english)
+    if (mode === 'gap') {
+      await page.getByRole('button',{name:english ? 'Missing opening quote' : '缺开盘价',exact:true}).click()
+      await ready(market,'overnight',english,'gap')
+    }
+  }
+
   await page.goto(new URL('index.html',dist).href)
   await menu(false)
   await language(true)
@@ -308,6 +356,7 @@ async function suite(browser,width) {
     await back('HK',kind,true)
   }
   assert.equal(requests,skipped)
+  for (const fixture of invalidGrids) await checkFirstLoad(fixture)
   await context.close()
   assert.deepEqual(errors,[])
 }

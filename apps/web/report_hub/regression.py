@@ -64,7 +64,8 @@ class Navigation(unittest.TestCase):
             if cost is not None:
                 self.assertEqual(set(pair), {"0", "1", "2"})
                 pair = pair[str(cost)]
-                self.assertEqual(set(pair), {"strategy", "hold"})
+            self.assertEqual(set(pair), {"strategy", "hold"})
+            if cost is not None:
                 row = pair[leg]
                 self.assertEqual((row["route"], row["book"], row["scenario"], row["cost"]),
                                  (route, leg, mode, cost))
@@ -98,7 +99,34 @@ class Navigation(unittest.TestCase):
                                      (ROOT / name / "apps/web" / name / "results.mjs").read_bytes())
 
 
+def invalid_grids(raw):
+    # Keep the active profile's original books intact. Add only foreign keys
+    # to one market and mode at a time, using copies of that grid's own books.
+    for market in ("US", "HK"):
+        for mode in ("full", "gap"):
+            report = json.loads(raw)
+            grid = report["markets"][market + "-S"]["scenarios"][mode]
+            if COSTS:
+                grid.update(grid["1"])
+            else:
+                books = grid.copy()
+                grid.update(dict.fromkeys(("0", "1", "2"), books))
+            yield f"mixed-{market}-{mode}", report
+    if COSTS:
+        for tier in ("0", "1", "2"):
+            report = json.loads(raw)
+            pair = report["markets"]["US-S"]["scenarios"]["gap"][tier]
+            pair["extra"] = pair["hold"]
+            yield f"extra-US-{tier}", report
+
+
 if __name__ == "__main__":
     # Browser negative control. Exercise the real skip path with no new inputs.
     with (WEB / "dist/skipped.html").open("x", encoding="utf-8") as out:
         out.write(collect(set(VIEWS)))
+    # Build the matching plan before the first navigation, never mutate a live slot.
+    data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
+    for name, report in invalid_grids(data["overnight"]):
+        payload = json.dumps(report, allow_nan=False).replace("<", "\\u003c")
+        with (WEB / "dist" / (name + ".html")).open("x", encoding="utf-8") as out:
+            out.write(document({**data, "overnight": payload}))
