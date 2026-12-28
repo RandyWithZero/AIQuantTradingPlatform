@@ -1,7 +1,8 @@
 """Deterministic, synthetic, single-stock minute replay. All money is in cents."""
 
 import csv
-from dataclasses import dataclass, replace
+import json
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -49,6 +50,11 @@ class Event:
     closed: bool = True
     depth: int = 1000
     suspended: bool = False
+    revises: str | None = None  # original bar key, distinct from immutable id
+    revision: int = 1
+
+    def visible_by(self, cutoff):
+        return max(self.source, self.received, self.available) <= cutoff
 
 
 def sample(route):
@@ -87,6 +93,8 @@ class Point:
     cash: int
     shares: int
     equity: int | None
+    fees: int
+    source_hash: str | None
 
 
 @dataclass(frozen=True)
@@ -120,12 +128,12 @@ class Replay:
         return worst
 
 
-def invalid(event, slot, tick):
+def invalid(event, slot, tick, *, at=None):
     if not event:
         return "MISSING"
     if not event.source <= event.received <= event.available:
         return "CLOCK_UNTRUSTED"
-    if event.available > slot.available:
+    if not event.visible_by(at or slot.available):
         return "NOT_VISIBLE"
     settlement = slot.id in ("U4", "H4") and event.kind == "D"
     if event.source != slot.source or (event.kind != slot.kind and not settlement):
@@ -142,6 +150,36 @@ def invalid(event, slot, tick):
     if event.price is None or event.price < minimum or event.price % tick:
         return "INVALID_PRICE"
     return None
+
+
+def bar_at(key, events, at):
+    """Resolve one bar at this decision, irrespective of input order."""
+    versions = {}
+    for e in events:
+        if (e.revises or e.id) != key or e.kind != "B":
+            continue
+        if not e.visible_by(at):
+            continue
+        if e.revision in versions and versions[e.revision] != e:
+            raise ValueError("conflicting bar revision")
+        versions[e.revision] = e
+    if not versions:
+        return None
+    if len(versions) != max(versions):
+        raise ValueError("incomplete bar history")
+    return versions[max(versions)]
+
+
+def _encode(value):
+    return json.dumps(value, default=datetime.isoformat, sort_keys=True,
+                      separators=(",", ":")).encode()
+
+
+def _source_hash(route, slot, inputs):
+    # Keep the full tape, future versions and restart count out of this digest.
+    data = [STRATEGY, route, asdict(MARKETS[route]), slot.id, slot.available,
+            [asdict(e) for e in inputs]]
+    return sha256(_encode(data)).hexdigest()
 
 
 def estimate(decision, quote, at, qty, cash, tick, cost):
@@ -162,22 +200,49 @@ def estimate(decision, quote, at, qty, cash, tick, cost):
                  abs(qty) * shift, abs(qty) * shift, fee, balance), None
 
 
+def _index(slots, events):
+    known = {s.id: s for s in slots}
+    by_id = {}
+    for e in events:
+        if e.id in by_id and by_id[e.id] != e:
+            raise ValueError("conflicting event id")
+        if e.revises is None:
+            if e.id not in known or e.revision != 1:
+                raise ValueError("unknown event")
+        elif (e.id in known or e.revises not in known or known[e.revises].kind != "B"
+              or e.kind != "B" or type(e.revision) is not int or e.revision < 2):
+            raise ValueError("invalid bar revision")
+        by_id[e.id] = e
+    return by_id
+
+
 def replay(route, events, *, benchmark=False, cost=1, initial=INITIAL):
     """One predeclared quote opportunity per decision, no carry to later slots."""
+    return _run(route, events, benchmark, cost, initial)
+
+
+def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=False):
     market = MARKETS[route]
     if type(cost) is not int or cost not in (0, 1, 2) or type(initial) is not int or initial <= 0:
         raise ValueError("invalid experiment")
     slots = sample(route)
-    by_id = {e.id: e for e in events}
-    if len(by_id) != len(events) or by_id.keys() - {s.id for s in slots}:
-        raise ValueError("duplicate or unknown event")
-    cash, shares = initial, 0
+    by_id = _index(slots, events)
+    cash, shares, fees = initial, 0, 0
     target = None
     pending = None
-    bars = []
-    points = []
-    for slot in slots:
+    previous = None
+    points = list(prefix)
+    if prefix:
+        # A successful buy has settled its target and closed the quote window.
+        buy = prefix[-1]
+        cash, shares, fees = buy.cash, buy.shares, buy.fees
+        target = shares
+        previous = slots[1]
+    stop = 3 if stop_at_buy else len(slots)
+    for slot in slots[len(prefix):stop]:
         event = by_id.get(slot.id)
+        if slot.kind == "B" and event and event.kind == "B":
+            event = bar_at(slot.id, by_id.values(), slot.available) or event
         mark_error = reason = invalid(event, slot, market.tick)
         signal = trade = None
         basis = ()
@@ -187,19 +252,25 @@ def replay(route, events, *, benchmark=False, cost=1, initial=INITIAL):
                 cash += shares * event.price
                 shares = 0
             points.append(Point(slot.id, slot.available, None, (), None, reason,
-                                cash, shares, None if reason else cash))
+                                cash, shares, None if reason else cash, fees,
+                                _source_hash(route, slot, [event])))
             break
         if slot.kind == "B":
             if reason:
-                bars.clear()
+                previous = None
             else:
-                bars = [*bars[-1:], event]
-                if len(bars) == 2:
+                basis = (event,)
+                if previous:
+                    prior = bar_at(previous.id, by_id.values(), slot.available)
+                    reason = invalid(prior, previous, market.tick, at=slot.available)
+                    if not reason:
+                        basis = (prior, event)
+                previous = slot
+                if len(basis) == 2:
                     # b > (a + b) / 2 iff b > a. No floating point.
-                    desired = market.size if benchmark or bars[1].price > bars[0].price else 0
+                    desired = market.size if benchmark or basis[1].price > basis[0].price else 0
                     if desired != target:
                         signal = target = desired
-                        basis = tuple(bars)
                         pending = slot if target != shares else None
         elif pending is not None:
             if not reason:
@@ -207,11 +278,13 @@ def replay(route, events, *, benchmark=False, cost=1, initial=INITIAL):
                                          cash, market.tick, cost)
                 if trade:
                     cash, shares = trade.cash, target
+                    fees += trade.fee
             pending = None
         # A failed execution can still have a valid mark (e.g. insufficient depth).
         equity = None if mark_error else cash + shares * event.price
+        digest = None if mark_error else _source_hash(route, slot, basis or (event,))
         points.append(Point(slot.id, slot.available, signal, basis, trade, reason,
-                            cash, shares, equity))
+                            cash, shares, equity, fees, digest))
     return Replay(initial, tuple(points))
 
 
