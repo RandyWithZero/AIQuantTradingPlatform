@@ -179,6 +179,29 @@ def receive_work(tx, raw, ctx, keys, plan):
 
 
 def issue(db, raw, ctx, keys, *, locked_check=None):
+    if json.loads(raw).get("security_type") == "OPTION":
+        # O has no stock payload or two-key lookup. Lock the same account for
+        # admission without flushing a successful stock T1 audit on rejection.
+        store._idle(db)
+        with db.transaction():
+            lock = """SELECT pg_backend_pid(),pg_current_xact_id()::text,xmin::text,revision,fingerprint
+                      FROM oms_control WHERE environment=%s AND account_id=%s FOR UPDATE"""
+            account = db.execute(lock, SCOPE).fetchone()
+            if not account:
+                raise RuntimeError("ACCOUNT_UNAVAILABLE")
+            tx = store.committed(db)
+            if locked_check is not None:
+                locked_check(tx)
+            tx.require_new_intent()
+            rows = tuple(db.execute("SELECT 1 FROM data01.intake LIMIT 1").fetchall())
+            assert not rows and not tx.facts and tx.revision == 0 and tx.state["status"] == "EMPTY"
+            assert tx.state["reserved"] == ctx.portfolio.reserved_cents == 0
+            plan = plan_t1(raw, ctx, Intake(SCOPE, rows, rows, True), keys)
+            assert plan.verdict.passed is False and plan.decision is plan.issuance is None
+            assert plan.binding_hash is plan.reservation is plan.replay_id is None
+            assert db.execute(lock, SCOPE).fetchone() == account
+        return plan
+
     plan = commit_intent(db, raw, ctx, keys, locked_check=locked_check)
     ref = plan.reservation.intent_id
     assert list(map(str, outbox.pending(db, SCOPE))) == [ref]

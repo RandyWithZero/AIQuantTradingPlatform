@@ -17,7 +17,7 @@ from backend.data import outbox
 from backend.oms import store
 from backend.options import chain
 from backend.risk import gate
-from backend.risk.model import Intake, Keys, Plan, Verdict
+from backend.risk.model import Keys, Plan, Verdict
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_s06 as workers
 from tests.acceptance.simulator import qa03_v1 as q
@@ -85,31 +85,42 @@ def _observe(raw, preview, ctx):
     from backend.simulator.source import _Writer
 
     blocked = {f.__code__ for f in (
-        outbox.record, outbox.receive, store.Locked.add, q.dispatch, q.Source.request,
+        q.commit_intent, q.receive_work, outbox.record, outbox.receive, store.Locked.add,
+        q.dispatch, q.Source.request,
         q.Gateway.__init__, q.Gateway.submit, q.Gateway.match, q.Gateway._commit,
         _Writer.__init__, _Writer.append, _Writer._insert,
         Ledger.consume, Ledger._commit, T4.initialize, T4.receive, T4.settle,
     )}
     entries = {_structure.__code__: "pure_schema_validation", gate.preview.__code__: "preview",
-               gate.plan_t1.__code__: "attempt_submit"}
+               q.issue.__code__: "attempt_submit"}
     calls, writes, options = [], [], []
+    route, returned = [], []
 
     def trace(frame, event, arg):
+        code = frame.f_code
         if event == "call":
-            code = frame.f_code
             if code in entries:
                 calls.append((entries[code], frame.f_locals["raw"] is raw))
+            if code is store.Locked.require_new_intent.__code__:
+                route.append("admit")
+            if code is gate.plan_t1.__code__:
+                args = frame.f_locals
+                route.append(("risk", frame.f_back.f_code is q.issue.__code__,
+                              args["raw"] is raw, args["ctx"] is ctx))
             if code is chain.preview_option.__code__:
                 args = frame.f_locals
                 options.append((calls[-1][0], q.wire(args["value"]), args["context"], args["as_of"]))
             if code in blocked:
                 writes.append(code.co_qualname)
+        elif event == "return" and code in (gate.plan_t1.__code__, q.issue.__code__):
+            returned.append((code.co_name, arg))
 
     assert sys.getprofile() is None
     sys.setprofile(trace)
     try:
-        yield calls, writes
+        yield calls, writes, returned
         assert sys.getprofile() is trace
+        assert route == ["admit", ("risk", True, True, True)]
         assert options == [("preview", raw, preview.session.boundary, preview.now),
                            ("attempt_submit", raw, ctx.session.boundary, ctx.now)]
     finally:
@@ -118,21 +129,19 @@ def _observe(raw, preview, ctx):
 
 
 def _submit(db, database, control, root, raw, ctx, keys):
-    # O has no stock key. Both projections are empty only if the entire intake is empty.
-    with db.transaction():
-        locked, = db.execute("SELECT xmin::text,* FROM oms_control WHERE environment=%s "
-                             "AND account_id=%s FOR UPDATE", SCOPE).fetchall()
-        assert recovery._database(db) == database and q.wire(locked) == control
-        store.committed(db).require_new_intent()
-        rows = tuple(db.execute("SELECT idempotency_key,intent_id,intent FROM data01.intake").fetchall())
-        assert not rows and q.wire(recovery._empty(db, root)) == control
-        unit = workers._session(db), workers._xid(db)
-        unit[0].verify(database, db.info.backend_pid)
-        plan = gate.plan_t1(raw, ctx, Intake(SCOPE, rows, rows, True), keys)
-        assert (workers._session(db), workers._xid(db)) == unit
+    units = []
+
+    def locked(tx):
+        assert tx.db is db and recovery._database(db) == database
         assert q.wire(recovery._empty(db, root)) == control
-    assert recovery._status(db, unit[1]) == "committed"
-    return plan, unit[1]
+        session = workers._session(db)
+        session.verify(database, db.info.backend_pid)
+        units.append(workers._xid(db))
+
+    plan = q.issue(db, raw, ctx, keys, locked_check=locked)
+    xid, = units
+    assert recovery._status(db, xid) == "committed"
+    return plan, xid
 
 
 def _exercise(db, ctx, preview, tmp_path, index):
@@ -152,6 +161,9 @@ def _exercise(db, ctx, preview, tmp_path, index):
     initial = deepcopy((ctx, preview))
     identity = (database[3], row["id"], index, sha256(original).hexdigest(), sha256(raw).hexdigest())
     history, readers = [], set()
+    expected_account = qa["oracles"][row["oracle"]].copy()
+    expected_csl = tuple(expected_account.pop(k) for k in ("calls", "submissions", "ledger_business_events"))
+    assert expected_csl == (0, 0, 0)
 
     def check(stage, result=None, xid=None):
         assert (ctx, preview) == initial
@@ -161,7 +173,6 @@ def _exercise(db, ctx, preview, tmp_path, index):
             assert actor.boundary.live_enabled is actor.boundary.allow_options is False
         for config in (policy, gate._POLICY, chain._POLICY):
             assert config["live_enabled"] is config["allow_options"] is False
-        assert not writes, (stage, writes)
         with connect(database[3]) as reader, reader.transaction():
             assert recovery._database(reader) == database
             session = workers._session(reader)
@@ -169,26 +180,29 @@ def _exercise(db, ctx, preview, tmp_path, index):
             assert session not in readers and session.pid != db.info.backend_pid
             readers.add(session)
             tx = store.committed(reader)
+            local = dict(thread_gateway_submit_calls=writes.count("Gateway.submit"),
+                         thread_writer_insert_entries=writes.count("_Writer._insert"),
+                         oms_spend_keys=len(tx.facts.get("qa03_spend", {})))
+            assert all(n == 0 for n in local.values()) and not writes, (stage, local, writes)
             assert q.wire(recovery._empty(reader, root)) == control
             assert not tx.facts and tx.revision == 0 and not outbox.pending(reader, SCOPE)
             book = ctx.portfolio
             assert book.complete is True and book.scope == SCOPE and book.currency == "USD"
             assert book.outstanding == () and book.reserved_cents == tx.state["reserved"] == 0
-            # No source writer, T4 tables or postings in this fresh single-account lab.
-            observed = dict(calls=writes.count("Gateway.submit"), submissions=writes.count("_Writer._insert"),
-                            ledger_business_events=len(tx.facts.get("qa03_spend", {})),
-                            cash=amount(book.cash_cents), position=str(book.shares),
-                            reserved=amount(tx.state["reserved"]), releases=len(tx.facts.get("release", {})))
-            assert observed == qa["oracles"][row["oracle"]]
-            current = q.wire((asdict(book), tx.state, observed))
+            account = dict(cash=amount(book.cash_cents), position=str(book.shares),
+                           reserved=amount(tx.state["reserved"]), releases=len(tx.facts.get("release", {})))
+            assert account == expected_account
+            current = q.wire((asdict(book), tx.state, account, local))
             if history:
                 assert current == history[-1]
             history.append(current)
-            q.emit(stage, identity=identity, fixture=q.CHECKSUM, reader=asdict(session), xid=xid,
-                   actors=[asdict(preview.session), asdict(ctx.session)], result=result, observed=observed,
-                   actions=list(calls), control=json.loads(control), policy=gate._POLICY_HASH, o5="UNKNOWN")
+            q.emit(stage, identity=identity, fixture=q.CHECKSUM, reader=asdict(session), t1_xid=xid,
+                   actors=[asdict(preview.session), asdict(ctx.session)], result=result, account=account,
+                   actions=list(calls), control=json.loads(control), policy=gate._POLICY_HASH, local=local,
+                   expected_csl=expected_csl, independent_csl=dict(C="UNKNOWN", S="UNKNOWN", L="UNKNOWN"),
+                   o5=dict(attempts="UNKNOWN", successes="UNKNOWN"))
 
-    with _observe(raw, preview, ctx) as (calls, writes):
+    with _observe(raw, preview, ctx) as (calls, writes, returned):
         check("INITIAL")
         defects = None
         if index:
@@ -202,11 +216,14 @@ def _exercise(db, ctx, preview, tmp_path, index):
 
     # A structural rejection must never skip either real risk entry.
     assert calls == [(action, True) for action in row["actions"]]
+    assert [name for name, _ in returned] == ["plan_t1", "issue"]
+    assert returned[0][1] is returned[1][1] is plan
     assert len(history) == len(row["actions"]) + 1
     expected, reasons = EXPECTED[index]
     assert defects == expected
     assert verdict == Verdict(reasons) and verdict.primary == reasons[0] and verdict.passed is False
-    assert plan == Plan(Verdict(reasons)) and plan.verdict.primary == reasons[0]
+    assert plan == Plan(Verdict(reasons)) and plan.verdict.passed is False
+    assert plan.verdict.reasons == reasons and plan.verdict.primary == reasons[0]
 
 
 def test_s17_complete_disabled(db, ctx, as_preview, tmp_path):
