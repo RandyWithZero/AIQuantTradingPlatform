@@ -1,10 +1,12 @@
-"""S23 stock reconstruction only. No order, PA input, second ledger or option inference."""
+"""S23 account reads. No order, PA input, second ledger or option inference."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 import pytest
 
 from backend.core.contracts import SCOPE
+from backend.core.s23 import OptionPosition
 from backend.risk.model import Portfolio
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.risk.conftest import ctx, qa, vectors  # noqa: F401
@@ -72,6 +74,68 @@ class StockRead:
               AND c.relpersistence='p' AND NOT c.relrowsecurity
         """).fetchall()
         return _shares(self.opening, self.batch_relation, rows)
+
+
+def _account(ctx, stock):
+    boundary = ctx.session.boundary
+    _require(type(stock) is StockRead and _opening(ctx) is stock.opening
+             and (boundary.environment, boundary.account_id) == SCOPE
+             and boundary.permitted is boundary.trusted_source is boundary.scope_matches is True
+             and boundary.live_enabled is boundary.allow_options is False, "POSITION_CONTEXT")
+
+
+class PositionRead:
+    """One parent-held reader for four independent snapshots, in order."""
+
+    def __init__(self, stock, option):
+        self.stock, self.option = stock, option
+        self.next = 0
+        self.active = self.complete = False
+        self.nonzero = []
+
+    @classmethod
+    def open(cls, db, ctx, stock, *, contracts):
+        _account(ctx, stock)
+        _require(recovery._database(db) == stock.database, "POSITION_DATABASE")
+        position = OptionPosition.open(db, stock.opening, contracts=contracts)
+        _require(position.origin[1][3:] == stock.batch_relation, "POSITION_BATCH")
+        return cls(stock, position)
+
+    @contextmanager
+    def cut(self, ordinal):
+        """Enter before connecting. Do not publish until both read contexts exit."""
+        if self.nonzero:
+            raise AssertionError("FAIL:S23_POSITION", tuple(self.nonzero))
+        _require(not self.active and type(ordinal) is int and ordinal == self.next < 4,
+                 "POSITION_SEQUENCE")
+        self.active, self.complete = True, False
+        try:
+            yield
+            _require(self.complete, "POSITION_INCOMPLETE")
+        except BaseException as error:
+            self.next = None
+            if self.nonzero:
+                raise AssertionError("FAIL:S23_POSITION", tuple(self.nonzero)) from error
+            raise
+        finally:
+            self.active = False
+        if self.nonzero:
+            raise AssertionError("FAIL:S23_POSITION", tuple(self.nonzero))
+        self.next += 1
+
+    def read(self, ctx, reader, tx):
+        _require(self.active and not self.complete, "POSITION_SEQUENCE")
+        _account(ctx, self.stock)
+        _require(recovery._database(reader) == self.stock.database, "POSITION_DATABASE")
+        n = self.next
+        contracts = self.option.read(reader, tx, n)
+        if contracts:
+            self.nonzero.append((n, "CONTRACT", contracts))
+        shares = self.stock.read(ctx, reader, tx, n)
+        if shares:
+            self.nonzero.append((n, "SHARE", shares))
+        self.complete = True
+        return shares, contracts
 
 
 @pytest.mark.parametrize("change", [
