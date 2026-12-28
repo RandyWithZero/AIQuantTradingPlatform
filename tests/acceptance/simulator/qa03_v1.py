@@ -530,13 +530,56 @@ def durable_rows(db):
     ))
 
 
+def rewrite_original(db, target, prior):
+    """Change one row version in a separate committed transaction, keeping its payload."""
+    mark = prior.cursor
+    if target == "inbox":
+        assert (mark.received, mark.applied) == (1, 1)
+        assert economics(prior.account) == (900, 10, 0, 1)
+        assert prior.receipts[0]["result"] == "BOOKED" and counts(db) == (1, 1, 0)
+        (original, stored, *envelope), = db.execute("""
+            SELECT xmin::text, intake_xid::text, callback, source_position, raw
+            FROM t4_inbox WHERE n=1
+        """).fetchall()
+        xid, = mark.intake_xids
+        assert (original, stored) == (str(xid & 0xffffffff), str(xid))
+        with db.transaction():
+            (changed, *after), = db.execute("""
+                UPDATE t4_inbox SET raw=raw WHERE n=1
+                RETURNING xmin::text, intake_xid::text, callback, source_position, raw
+            """).fetchall()
+        assert after == [stored, *envelope]
+        reason = "T4_INTAKE_TRANSACTION"
+    else:
+        action, reason = {"reserve": ("T1", "T4_RESERVATION_TRANSACTION"),
+                          "attempt": ("T2", "T4_ATTEMPT_TRANSACTION")}[target]
+        assert mark.applied == 0 and economics(prior.account) == (1000, 0, 100, 0)
+        assert counts(db) == (0, 0, 0)
+        (original, audit, body), = db.execute("""
+            SELECT f.xmin::text, a.xmin::text, f.body::text
+            FROM oms_fact f JOIN oms_audit a ON a.action=%s
+            WHERE f.kind=%s AND f.identity='one'
+        """, (action, target)).fetchall()
+        assert original == audit
+        with db.transaction():
+            (changed, after), = db.execute("""
+                UPDATE oms_fact SET body=body WHERE kind=%s AND identity='one'
+                RETURNING xmin::text, body::text
+            """, (target,)).fetchall()
+        assert after == body
+    assert changed != original
+    emit("rewritten", target=target, original_xmin=original, replacement_xmin=changed)
+    return reason
+
+
 def reject_delivery(db, t4, callback, view, fault, schema):
     from psycopg.errors import CheckViolation
     from backend.core.ledger import HistoryError
     from backend.oms.qa03 import observe, settle
 
     mark = view.cursor
-    if fault != "receive":
+    phase, _, target = fault.partition("-")
+    if phase != "receive":
         mark = t4.receive(db, mark, callback)
     prior = replace(view, cursor=mark)
     assert observe(db, t4, mark) == prior
@@ -544,7 +587,11 @@ def reject_delivery(db, t4, callback, view, fault, schema):
     applied = mark.applied
     assert state["reserved"] == (0 if applied else 10000)
     assert state["status"] == ("FILLED" if applied else "OPEN")
-    if fault == "rollback":
+    if target:
+        assert phase in ("receive", "settle")
+        assert mark.received == (applied if phase == "receive" else applied + 1)
+        reason = rewrite_original(db, target, prior)
+    elif fault == "rollback":
         # Only in this fresh lab. Reject the OMS audit insert after the batch
         # and spend insert, before the outer transaction can commit.
         db.execute("ALTER TABLE oms_audit ADD CONSTRAINT stop_t4 CHECK (action <> 'T4')")
@@ -554,6 +601,7 @@ def reject_delivery(db, t4, callback, view, fault, schema):
         assert changed.fetchall() == [(t4.execution_id,)]
     else:
         assert fault in ("receive", "settle")
+        reason = "HISTORY_DAMAGED"
         changed = db.execute("UPDATE oms_audit SET after_hash='lost' WHERE action='T2' RETURNING seq")
         assert changed.fetchall() == [(3,)]
     evidence = durable_rows(db)
@@ -565,14 +613,19 @@ def reject_delivery(db, t4, callback, view, fault, schema):
         with pytest.raises(HistoryError, match="^T4_SPEND_TRANSACTION$"):
             settle(db, t4, mark)
     else:
-        with pytest.raises(ValueError, match="^HISTORY_DAMAGED$"):
-            if fault == "receive":
+        failure = HistoryError if target else ValueError
+        with pytest.raises(failure, match=f"^{reason}$"):
+            if phase == "receive":
                 t4.receive(db, mark, callback)
             else:
                 settle(db, t4, mark)
 
     with connect(schema) as reader:
-        if fault == "rollback":
+        if target:
+            # A fresh reader must reject the same retained prefix independently.
+            with pytest.raises(HistoryError, match=f"^{reason}$"):
+                observe(reader, t4, mark)
+        elif fault == "rollback":
             assert observe(reader, t4, mark) == prior
         with reader.transaction():
             reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -582,6 +635,8 @@ def reject_delivery(db, t4, callback, view, fault, schema):
                 (dict(state, frozen=frozen), revision, frozen)]
             assert reader.execute("SELECT received,applied FROM t4_control").fetchall() == [
                 (mark.received, applied)]
+            assert reader.execute("SELECT count(*) FROM t4_inbox").fetchone() == (mark.received,)
+            assert reader.execute("SELECT count(*) FROM t4_receipt").fetchone() == (applied,)
             assert counts(reader) == (min(1, applied), min(1, applied), 0)
     emit("stopped", phase=fault, cursor=asdict(mark), prior_batches=min(1, applied),
          oms_reserved_cents=state["reserved"], frozen=frozen, release_count=0)
@@ -640,6 +695,9 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
             source.cut.checkpoint, qa["initial_state"]["cash"], e1["execution_id"], anchor)
     view = t4.initialize(db)
     assert view.account == book.account() and view.posting is None and not view.receipts
+    # Keep the returned full IDs in the parent, independent of subsequent reads.
+    intake_xids = ()
+    assert view.cursor.intake_xids == intake_xids
     for n in range(count):
         callback = fill
         if n:
@@ -654,12 +712,18 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
         try:
             pending = t4.receive(db, view.cursor, callback)
         except Error:
+            # No returned xid8. A count alone must leave the outcome UNKNOWN.
             check_uncertain(schema, t4, replace(view.cursor, received=n + 1))
             raise
+        assert pending.intake_xids[:-1] == intake_xids
+        assert len(pending.intake_xids) == n + 1
+        xid = pending.intake_xids[-1]
+        assert type(xid) is int and 0 < xid < 2**64 and xid not in intake_xids
+        intake_xids += (xid,)
+        expected = replace(pending, applied=n + 1, intake_xids=intake_xids)
         if n == 0:
             posted = read_after_exit(schema, t4, pending)
         else:
-            expected = replace(pending, applied=n + 1)
             try:
                 result = settle(db, t4, pending)
             except Error:
@@ -668,9 +732,10 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
             with connect(schema) as reader:
                 posted = observe(reader, t4, expected)
             assert posted == result and posted.posting == view.posting
+        assert posted.cursor == expected
         assert posted.receipts[:-1] == view.receipts
         assert len({row["transaction_id"] for row in posted.receipts}) == n + 1
-        view = posted
+        view = replace(posted, cursor=expected)
         receipt = view.receipts[-1]
         # Rebuild the reconciliation projection without another consume.
         book._restore_receipt(callback.raw, callback.callback_id, receipt)
@@ -777,7 +842,7 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
         batch_count, spend_count, release_count = counts(reader)
         assert (batch_count, spend_count, release_count) == (1, 1, 0)
         txns = reader.execute("""
-            SELECT i.n, i.xmin::text, r.xmin::text, a.xmin::text, b.xmin::text, s.xmin::text
+            SELECT i.n, i.xmin::text, i.intake_xid::text, r.xmin::text, a.xmin::text, b.xmin::text, s.xmin::text
             FROM t4_inbox i JOIN t4_receipt r ON i.n=r.n
             JOIN oms_audit a ON a.seq=%s+i.n AND a.action='T4'
             LEFT JOIN t4_batch b ON b.n=i.n
@@ -785,10 +850,12 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
             ORDER BY i.n
         """, (t4.oms_anchor[0],)).fetchall()
         assert len(txns) == count
-        for n, intake, receipt, audit, batch, spend in txns:
+        for n, intake, stored, receipt, audit, batch, spend in txns:
+            xid = view.cursor.intake_xids[n - 1]
+            assert (intake, stored) == (str(xid & 0xffffffff), str(xid))
             assert intake != receipt == audit
             assert (batch, spend) == ((receipt, receipt) if n == 1 else (None, None))
-            emit("T4", ordinal=n, intake_xid=intake, receipt_xid=receipt, audit_xid=audit,
+            emit("T4", ordinal=n, intake_xid=stored, intake_xmin=intake, receipt_xid=receipt, audit_xid=audit,
                  batch_xid=batch, spend_xid=spend)
     final = committed(db, ticket)
     assert final.facts == dict(baseline.facts, qa03_spend={payload["execution_id"]: asdict(restored.posting)})
@@ -842,6 +909,20 @@ def test_history_lost_before_booking(db, ctx, vectors, tmp_path, ordinal):
 def test_history_lost_after_intake(db, ctx, vectors, tmp_path, ordinal):
     case, count = ("S01", 1) if ordinal == 1 else ("S02", 3)
     run_case(case, count, db, ctx, vectors, tmp_path / case, fault="settle", ordinal=ordinal)
+
+
+@pytest.mark.parametrize("kind", ["reserve", "attempt"], ids=["reserve", "attempt"])
+def test_s01_rewrite_before_receive(db, ctx, vectors, tmp_path, kind):
+    run_case("S01", 1, db, ctx, vectors, tmp_path / kind, fault=f"receive-{kind}", ordinal=1)
+
+
+@pytest.mark.parametrize("kind", ["reserve", "attempt"], ids=["reserve", "attempt"])
+def test_s01_rewrite_before_settle(db, ctx, vectors, tmp_path, kind):
+    run_case("S01", 1, db, ctx, vectors, tmp_path / kind, fault=f"settle-{kind}", ordinal=1)
+
+
+def test_s02_rewritten_intake_before_replay(db, ctx, vectors, tmp_path):
+    run_case("S02", 3, db, ctx, vectors, tmp_path / "intake", fault="receive-inbox", ordinal=2)
 
 
 def test_s01_rollback_at_oms_audit(db, ctx, vectors, tmp_path):
