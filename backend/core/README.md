@@ -1,6 +1,6 @@
 # CORE-01 模拟账本
 
-每个实例仅用于独立的 SIMULATOR/A、LOCAL_SIM 实验。正常记账要求一笔已接受且已映射的订单，空账实例仅用于隔离回报。使用仓库根目录的 `contracts/v1/events.schema.json` 和 ADR 0001。入口见 `tests/core/conftest.py` 和 `tests/core/test_api.py`。只有进程内构造函数，无默认账户、授权、网络服务或发单入口。
+每个实例仅用于独立的 SIMULATOR/A、LOCAL_SIM 实验。正常记账要求一笔已接受且已映射的订单，空账实例分别用于隔离回报或验证读权限。使用仓库根目录的 `contracts/v1/events.schema.json` 和 ADR 0001。入口见 `tests/core/conftest.py` 和 `tests/core/test_api.py`。只有进程内构造函数，无默认账户、授权、网络服务或发单入口。
 
 ## 接入
 
@@ -12,6 +12,21 @@
 |---|---|---|
 |`/v1/SIMULATOR/accounts/A`|VIEWER 或 AUDITOR 且有 account:read|分币现金、USD 可用和预留、SYNTH 持仓、批数及冻结原因|
 |`/v1/SIMULATOR/accounts/A/audit`|AUDITOR 且有 audit:read|投递裁定、成交分录和首个对账差异，按提交顺序|
+
+## 空账鉴权（S19）
+
+仅限进程内。调用方先从本次独立读回核实 T1 拒绝、无签发、无预留及 A 初态。使用原库、模式、锁内保留的 T1 事务号和原组合域，不能从 URL、待拒意图或授权变体取域。示例沿用 S19 的 `database`、`units` 和 `ctx`。
+
+```python
+((writer, xid),) = units
+binding = EmptyRead(database[0], database[3], xid, ctx.portfolio.scope)
+book = Ledger(intent=None, decision=None, accepted=None, empty=binding,
+              cash={"USD": amount(ctx.portfolio.cash_cents)},
+              live_enabled=False, allow_options=False)
+app = api.create_app(book, resolve=resolve, record_access=access.append)
+```
+
+同一 A 查看者访问 B，沿用原鉴权依赖，预期 403、FORBIDDEN、no-store、单条脱敏访问记录。请求前后用同一实例和原绑定核 `book.empty_read_attempts(binding) == 0`。独立 A 对照授权后进入一次，空账无已核订单历史，返回 503 HOLD。两案均不提供余额，无回调登记、收件、核销或恢复。计数只覆盖该实例的 `account()` 入口，不能证明事务来源、独立全程监护或其他实例。见 `tests/core/test_s19_empty_read.py`。
 
 ## 空账拒收（S20.4）
 

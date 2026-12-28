@@ -1,4 +1,4 @@
-"""Single accepted simulator order, or explicit reject-only empty intake. No transport or DB."""
+"""Single accepted simulator order or explicitly bound empty ledger. No transport or DB."""
 
 import json
 import re
@@ -8,6 +8,24 @@ from threading import Lock
 from uuid import uuid4
 
 from .contracts import Acceptance, Order, SCOPE, SOURCE, amount, cents, decode, digest
+
+
+@dataclass(frozen=True)
+class EmptyRead:
+    """Trusted test adapter's rejected T1. No callback, account grant or order."""
+
+    database: str
+    schema: str
+    t1_xid: str
+    scope: tuple[str, str]
+
+    def __post_init__(self):
+        if (type(self.scope) is not tuple or not all(type(v) is str for v in self.scope)
+                or self.scope != SCOPE
+                or not all(type(v) is str and v.strip() for v in (self.database, self.schema))
+                or type(self.t1_xid) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", self.t1_xid)
+                or int(self.t1_xid) >= 2**64):
+            raise ValueError("INVALID_EMPTY_READ")
 
 
 @dataclass(frozen=True)
@@ -174,17 +192,18 @@ class HistoryError(RuntimeError):
 class Ledger:
     def __init__(self, *, intent: bytes | None, decision: bytes | None, accepted: Acceptance | None,
                  cash: dict[str, str], live_enabled: bool, allow_options: bool,
-                 empty: EmptyIntake | None = None):
+                 empty: EmptyIntake | EmptyRead | None = None):
         if live_enabled is not False or allow_options is not False:
             raise ValueError("CONFIG_UNSAFE")
         self._empty = None
         if empty is None:
             self._order = Order.bind(intent, decision, accepted)
         else:
-            if (type(empty) is not EmptyIntake or not (intent is decision is accepted is None)
+            if (type(empty) not in (EmptyIntake, EmptyRead) or not (intent is decision is accepted is None)
                     or type(cash) is not dict or cash != {"USD": "1000.00"}):
                 raise ValueError("INVALID_EMPTY_LEDGER")
             self._empty = replace(empty)
+            self._account_calls = 0
             self._attempts = 0
             self._quarantine_digest = None
             self._order = None
@@ -269,6 +288,8 @@ class Ledger:
             raise TypeError("Expected immutable event bytes")
         with self._lock:
             binding = self._empty
+            if type(binding) is EmptyRead:
+                raise HistoryError("NO_BOUND_ORDER")
             if binding is not None:
                 self._attempts += 1
                 if self._attempts != 1:
@@ -311,7 +332,7 @@ class Ledger:
         """Internal read by original call, never an account API or a custody proof."""
         with self._lock:
             binding = self._empty
-            if (binding is None or type(pin) is not tuple or not all(type(v) is str for v in pin)
+            if (type(binding) is not EmptyIntake or type(pin) is not tuple or not all(type(v) is str for v in pin)
                     or pin != binding.pin or type(call_id) is not str or call_id != binding.call_id
                     or self._binding != digest([asdict(binding), self._opening])
                     or self._quarantine_digest is None or len(self._quarantine) != 1):
@@ -327,8 +348,21 @@ class Ledger:
         with self._lock:
             return self._drain()
 
+    def empty_read_attempts(self, binding: EmptyRead) -> int:
+        """Local account entry count only. Never infer independent coverage from it."""
+        with self._lock:
+            if (type(binding) is not EmptyRead or type(self._empty) is not EmptyRead
+                    or self._empty != binding or self._binding != digest([asdict(binding), self._opening])
+                    or self._opening != {"USD": 100000} or self._order is not None
+                    or self._inbox or self._journal or self._committed or self._quarantine
+                    or self._mismatch is not None or type(self._account_calls) is not int):
+                raise HistoryError("EMPTY_READ_MISMATCH")
+            return self._account_calls
+
     def account(self) -> dict:
         with self._lock:
+            if type(self._empty) is EmptyRead:
+                self._account_calls += 1
             view = self._rebuild().snapshot()
             if self._mismatch or len(self._inbox) != len(self._journal):
                 view["hold"] = "RECONCILE_REQUIRED"
