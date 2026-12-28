@@ -7,6 +7,7 @@ from threading import Lock
 
 from backend.oms import store
 
+from .parts import verdict
 from .t4 import Cursor, T4, _check, _lock
 
 
@@ -18,7 +19,7 @@ class ConsumptionAck:
     ref: str
     attempt_id: str
     reservation_id: str
-    execution_id: str
+    execution_id: str | None
     callback_id: str
     position: int
     raw_sha256: str
@@ -35,6 +36,16 @@ class Attempt:
     response: object = None
     # A successful local call cannot establish a durable receiver commit.
     receiver_status: str = "UNKNOWN"
+
+
+def _message(t4, pending, callback, receipt):
+    """Build the wire value from the re-read head. This does not claim or send."""
+    ticket = t4.origin.attempt
+    return ConsumptionAck(
+        ticket.scope, t4.origin.generation, pending.binding, ticket.ref,
+        ticket.attempt_id, ticket.reservation_id, receipt["execution_id"], callback.callback_id,
+        callback.position, sha256(callback.raw).hexdigest(), pending.received,
+        pending.intake_xids[-1], pending.operation_id, receipt["result"])
 
 
 def _target(db):
@@ -86,6 +97,7 @@ class AckSender:
                and pending.received == pending.applied + 1 and pending.received > 0
                and type(pending.operation_id) is str and pending.operation_id, "ACK_HANDOFF")
         n, op = pending.received, pending.operation_id
+        _check(not t4.ledger_only, "ACK_LEDGER_ONLY")
         expected = replace(pending, applied=n)
         with closing(connect()) as guard:
             store._idle(guard)
@@ -98,13 +110,19 @@ class AckSender:
                     store._idle(reader)
                     _check(reader is not guard and reader.autocommit, "ACK_READER")
                     _check(_target(reader) == target, "ACK_DATABASE")
-                    view = observe(reader, t4, expected, final_checkpoint=final_checkpoint)
+                    if t4.parts is None:
+                        view = observe(reader, t4, expected, final_checkpoint=final_checkpoint)
+                    else:
+                        # The five-delivery restore verifies the complete OMS spend/audit prefix.
+                        view = t4.observe(reader, expected, final_checkpoint=final_checkpoint)
                     store._idle(reader)
                 _check(reader.closed, "ACK_READER")
                 receipt = view.receipts[n - 1]
+                required = (verdict(t4.parts, n) if t4.parts is not None
+                            else "BOOKED" if n == 1 else "DUPLICATE")
                 _check(view.cursor == expected and len(view.receipts) == n
                        and receipt["received_sequence"] == n and receipt["transaction_id"] == op
-                       and receipt["result"] == ("BOOKED" if n == 1 else "DUPLICATE"),
+                       and receipt["result"] == required,
                        "ACK_DECISION")
                 # A lost claim response must stop here. Never infer an attempt
                 # from the slot or make the slot reusable after a timeout.
@@ -115,12 +133,7 @@ class AckSender:
                 _, fill, current = t4._restore(guard, expected, readonly=True,
                                                final_checkpoint=final_checkpoint)
                 _check(current == view, "ACK_CHANGED")
-                ticket = t4.origin.attempt
-                message = ConsumptionAck(
-                    ticket.scope, t4.origin.generation, pending.binding, ticket.ref,
-                    ticket.attempt_id, ticket.reservation_id, t4.execution_id, fill.callback_id,
-                    fill.position, sha256(fill.raw).hexdigest(), n, pending.intake_xids[-1],
-                    op, receipt["result"])
+                message = _message(t4, pending, fill, receipt)
                 self.attempt = Attempt(message)
                 response = deliver(message)
                 self.attempt = Attempt(message, returned=True, response=response)

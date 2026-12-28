@@ -1,4 +1,4 @@
-"""Single full fill, one disposable PostgreSQL schema per SIMULATOR/A run.
+"""One mapped order, one disposable PostgreSQL schema per SIMULATOR/A run.
 
 The caller owns the outer T4 transaction. Only the original Ledger decides
 whether a delivery books a batch. No OMS writes, ACK, retries or release here.
@@ -20,6 +20,7 @@ from backend.simulator.evidence import Config, Origin, timestamp
 from backend.simulator.gateway import Callback
 from backend.simulator.proof import project
 
+from . import parts as partial
 from .contracts import Acceptance, SCOPE, SOURCE, cents, decode, digest
 from .ledger import HistoryError, Ledger
 from .recovery import Recovery
@@ -93,6 +94,7 @@ class View:
     account: dict
     receipts: tuple[dict, ...]
     posting: Posting | None
+    postings: tuple[Posting, ...] = ()
 
 
 def _lock(db, *, create=False):
@@ -145,7 +147,7 @@ def _original_transactions(db, recovery):
     return xids
 
 
-def _acceptance(tx, origin, binding, outcome, posting, recovery):
+def _acceptance(tx, origin, binding, outcome, posting, recovery, *, parts=False):
     db = tx.db
     t = origin.attempt
     raw, decision = origin.intent, origin.decision
@@ -197,7 +199,10 @@ def _acceptance(tx, origin, binding, outcome, posting, recovery):
            "T4_RESERVATION")
     # Until Relay joins this transaction, OMS must retain the full original
     # amount. A zero alone is never proof of consumption.
-    if tx.state["status"] == "OPEN":
+    if parts:
+        # Reconstruct every partial spend from the receipt prefix below.
+        _check(tx.state["status"] in ("OPEN", "PARTIAL", "FILLED"), "T4_RESERVATION")
+    elif tx.state["status"] == "OPEN":
         _check(tx.state["reserved"] == total and "qa03_spend" not in tx.facts, "T4_RESERVATION")
     else:
         _check(posting is not None and tx.state["status"] == "FILLED" and tx.state["reserved"] == 0
@@ -227,6 +232,14 @@ class T4:
     execution_id: str
     oms_anchor: tuple[int, str]
     recovery: Recovery | None = None
+    parts: str | None = None
+    ledger_only: bool = False
+
+    def part_callbacks(self, final_checkpoint=None):
+        """Five original callbacks in delivery order, including repeated envelopes."""
+        _check(existing_access(self.session, "REPORT", SCOPE)
+               and self.session.principal == "sim1", "T4_FORBIDDEN")
+        return partial.source(self, final_checkpoint)[1]
 
     def _source(self, final_checkpoint, *, revision=None):
         # The persistent source is supplied by the QA-03 combination (#50).
@@ -280,11 +293,16 @@ class T4:
         return cut.outcome, fill
 
     def _restore(self, db, expected, *, create=False, readonly=False, final_checkpoint=None,
-                 staged=False):
+                 staged=False, receiving=False):
         _check(existing_access(self.session, "REPORT", SCOPE)
                and self.session.principal == "sim1", "T4_FORBIDDEN")
         if not readonly:
             _lock(db, create=create)
+        multiple = self.parts is not None
+        _check(type(self.ledger_only) is bool and (multiple or not self.ledger_only)
+               and (not multiple or self.recovery is None), "T4_PART_PLAN")
+        if multiple and not readonly and not create:
+            db.execute("LOCK TABLE t4_ack_slot IN SHARE ROW EXCLUSIVE MODE")
         tx = _account(db, readonly)
         original_xids = _original_transactions(db, self.recovery)
         seq, tip = self.oms_anchor
@@ -303,11 +321,16 @@ class T4:
             # Inside settle the new receipt precedes Relay's matching OMS write.
             applied = 0 if create else expected.applied - int(staged)
             self.recovery.verify_history(tx, self.oms_anchor, applied)
-        outcome, fill = self._source(final_checkpoint, revision=tx.revision)
-        batches = [] if create else [Posting(*r) for r in db.execute("SELECT * FROM t4_batch")]
-        _check(len(batches) <= 1, "T4_BATCH")
+        if multiple:
+            outcome, deliveries = partial.source(self, final_checkpoint)
+            fill = deliveries[0]
+        else:
+            outcome, fill = self._source(final_checkpoint, revision=tx.revision)
+        batches = [] if create else [Posting(*r) for r in db.execute("SELECT * FROM t4_batch ORDER BY n")]
+        _check(len(batches) <= (2 if multiple else 1), "T4_BATCH")
         posting = batches[0] if batches else None
-        accepted = _acceptance(tx, self.origin, self.binding_hash, outcome, posting, self.recovery)
+        accepted = _acceptance(tx, self.origin, self.binding_hash, outcome, posting, self.recovery,
+                               parts=multiple)
         book = Ledger(intent=self.origin.intent, decision=self.origin.decision, accepted=accepted,
                       cash={"USD": self.opening_usd}, live_enabled=self.config.live_enabled,
                       allow_options=self.config.allow_options)
@@ -318,6 +341,9 @@ class T4:
                       sha256(fill.raw).hexdigest()])
         if self.recovery is not None:
             key = digest([key, asdict(self.recovery)])
+        if multiple:
+            key = digest([key, self.parts, self.ledger_only,
+                          [(cb.callback_id, cb.position, sha256(cb.raw).hexdigest()) for cb in deliveries]])
         if create:
             db.execute(_DDL)
             _one(db.execute("INSERT INTO t4_control VALUES (true,%s,0,0)", (key,)))
@@ -326,6 +352,12 @@ class T4:
         _check(type(expected) is Cursor and expected.binding == key and type(expected.received) is int
                and type(expected.applied) is int and controls == [(key, expected.received, expected.applied)],
                "T4_CURSOR")
+        if multiple:
+            _check(0 <= expected.applied <= expected.received <= len(deliveries), "T4_PART_SEQUENCE")
+            if receiving:
+                _check(expected.received == expected.applied, "T4_PENDING")
+                _check(expected.received < len(deliveries), "T4_PART_SEQUENCE")
+            fill = deliveries[max(0, expected.received - 1)]
         xids = expected.intake_xids
         _check(type(xids) is tuple and len(xids) == expected.received
                and all(type(x) is int and 0 < x < 2**64 for x in xids)
@@ -335,18 +367,30 @@ class T4:
         receipts = db.execute("SELECT n,audit FROM t4_receipt ORDER BY n").fetchall()
         _check(len(inbox) == expected.received and len(receipts) == expected.applied, "T4_PREFIX")
         for n, (row, xid) in enumerate(zip(inbox, xids, strict=True), 1):
-            _check(row[:4] == (n, fill.callback_id, fill.position, fill.raw), "T4_ENVELOPE")
+            cb = deliveries[n - 1] if multiple else fill
+            _check(row[:4] == (n, cb.callback_id, cb.position, cb.raw), "T4_ENVELOPE")
             # xmin is a 32-bit xid; retain and compare the full xid8 as well.
             _check(row[4:] == (str(xid & 0xffffffff), str(xid)), "T4_INTAKE_TRANSACTION")
         for n, (ordinal, audit) in enumerate(receipts, 1):
             _check(ordinal == n, "T4_SEQUENCE")
-            book._restore_receipt(fill.raw, fill.callback_id, audit)
+            cb = deliveries[n - 1] if multiple else fill
+            book._restore_receipt(cb.raw, cb.callback_id, audit)
         rows = tuple(book.audit())
         if expected.received > expected.applied:
             op = book._next_delivery(fill.raw, fill.callback_id).fingerprint
         else:
             op = rows[-1]["transaction_id"] if rows else None
         _check(expected.operation_id == op, "T4_OPERATION")
+        if multiple:
+            postings = tuple(_posting(row, accepted.mapped_ref, parts=True)
+                             for row in rows if row["result"] == "BOOKED")
+            _check(tuple(batches) == postings, "T4_BATCH")
+            partial.verify_prefix(self, tx, snapshot["state"], rows, postings, expected,
+                                  staged=staged, receiving=receiving)
+            current = postings[-1] if postings and postings[-1].n == expected.received else None
+            if receiving:
+                fill = deliveries[expected.received]
+            return book, fill, View(expected, book.account(), rows, current, postings)
         _check(posting == (_posting(rows[0], accepted.mapped_ref) if rows else None), "T4_BATCH")
         return book, fill, View(expected, book.account(), rows, posting)
 
@@ -360,7 +404,7 @@ class T4:
         """Independent intake commit. Do not receive again to repair a pending head."""
         store._idle(db)
         with db.transaction():
-            book, fill, view = self._restore(db, expected)
+            book, fill, view = self._restore(db, expected, receiving=True)
             _check(expected.received == expected.applied, "T4_PENDING")
             _check(type(callback) is Callback and type(callback.raw) is bytes
                    and type(callback.position) is int and callback == fill, "T4_CALLBACK")
@@ -382,14 +426,16 @@ class T4:
         _check(db.execute("SELECT intake_xid <> pg_current_xact_id() FROM t4_inbox WHERE n=%s",
                           (n,)).fetchone() == (True,), "T4_UNCOMMITTED_INTAKE")
         code = book.consume(fill.raw, source=SOURCE, callback_id=fill.callback_id)
-        _check(code == ("BOOKED" if view.posting is None else "DUPLICATE"), "T4_VERDICT")
+        required = (partial.verdict(self.parts, n) if self.parts is not None
+                    else "BOOKED" if view.posting is None else "DUPLICATE")
+        _check(code == required, "T4_VERDICT")
         audit = book.audit()[-1]
         _check(audit["transaction_id"] == expected.operation_id, "T4_OPERATION")
         _one(db.execute("INSERT INTO t4_receipt VALUES (%s,%s)", (n, Jsonb(audit))))
         _one(db.execute("INSERT INTO t4_ack_slot(n,operation_id) VALUES (%s,%s)",
                         (n, expected.operation_id)))
         if code == "BOOKED":
-            posting = _posting(audit, self.origin.attempt.ref)
+            posting = _posting(audit, self.origin.attempt.ref, parts=self.parts is not None)
             _one(db.execute("INSERT INTO t4_batch VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                             astuple(posting)))
         _one(db.execute("UPDATE t4_control SET applied=%s", (n,)))
@@ -403,11 +449,12 @@ class T4:
             return self._restore(db, expected, readonly=True, final_checkpoint=final_checkpoint)[2]
 
 
-def _posting(audit, ref):
+def _posting(audit, ref, *, parts=False):
     batch = audit["batch"]
-    _check(audit["result"] == "BOOKED" and batch and audit["received_sequence"] == 1
-           and audit["after"]["status"] == "FILLED", "T4_BATCH")
-    return Posting(batch["execution_id"], 1, ref, audit["attempt_id"],
+    n = audit["received_sequence"]
+    _check(audit["result"] == "BOOKED" and batch and n in ((1, 3) if parts else (1,))
+           and audit["after"]["status"] == ("PARTIAL" if parts and n == 1 else "FILLED"), "T4_BATCH")
+    return Posting(batch["execution_id"], n, ref, audit["attempt_id"],
                    audit["reservation_id"], audit["transaction_id"], batch["shares"],
                    cents(batch["securities_debit"]), cents(batch["cash_credit"]),
                    cents(audit["before"]["reserved_usd"]) - cents(audit["after"]["reserved_usd"]))

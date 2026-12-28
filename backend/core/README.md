@@ -118,3 +118,21 @@ python -m pytest 'tests/core/qa03_recovery.py::test_frozen_original[S07]' -vv -s
 - Relay 仍按 initialize、逐投 receive、原账户最外层事务内 settle、提交后新连 observe 的顺序。五投分支的 `view.postings` 按首次入账投次列全部批次。仅 BOOKED 的 `view.posting` 为本次新批，n 分别为 1 和 3。Relay 须同事务用 execution_id 作键追加 `qa03_spend`，值为 `asdict(view.posting)`，原预留减 consumed_cents，状态依次为 PARTIAL、FILLED。其余投不动状态、留资或事实。五投均追加同事务 T4 审计，结果取本投 result。禁止释放、后补或重结。原单成交分支的 posting 仍指回首批。
 - Bridge 按 `t4.part_callbacks(final_checkpoint=None)[n-1]` 取到达序对应的持久原回调，逐投独核原字节、号、位置和操作号。沿用 `ConsumptionAck` 全部字段。execution_id 取当投原成交键，重复投仍带原键，STATUS 明确为 None。源订单 ACK 在 S12 第 2 投也须独立消费确认。位置 8 不能区分 P1 与 PARTIAL。
 - Relay 与 Bridge 均须使用适配后的联合独读，核当前已交收件、裁定、累计批次及逐笔 OMS 耗用。AckSender 仅领当前一槽。前投严格实返和接收端独立确收均齐才可续投。槽本身不证明发送或确收。仅 Core 的账务专项不向外发 ACK，OMS 保持 OPEN、留 100 USD，不能据此认定已联合核销。
+
+联合用默认 `ledger_only=False`，独读用 `t4.observe(db, expected, final_checkpoint=tip)`，终检前省略 tip。它在同一截面按每次 T4 的状态、事实、审计和写入事务核完整前缀。OMS 原锚版本 5，末版 10。Relay 的旧单成交 settle、observe 和验收端 Confirmations._read 均不能直接复用于五投。Bridge 需适配 enroll、前缀独读和类型核对。原回调身份按源序、回调号、位置及原字节核验。消费确认使用该投 n、operation_id 和原收件 xid8。前槽未领时拒绝下一投。已领仍可能没有实返或确收，调用方必须另核。源件、游标、原槽或既往耗用缺失时停投保全，不重收、不重结、不另释。
+
+独立账务专项显式选 `ledger_only=True`，绑定进初始游标，不能切换模式。全部槽保持未领，发送端拒绝。D1 和 D3 按成交键各借证券、贷现金一批，零费，无冲正、无汇兑。只有 Core 的账内剩余预留降至 0，OMS 仍为原 10000 分。测试依赖 #67 组合树，每节点单选独占新库和目录，沿用原隔离和监护前置。
+
+```sh
+python -m pytest 'tests/core/qa03_parts.py::test_five_persistent_deliveries[S11]' -vv -s -rs -p no:cacheprovider
+```
+
+|函数|独立参数及预期|
+|---|---|
+|`test_five_persistent_deliveries`|[S11]、[S12] 各五投、两批、五未领槽。源写者退出后复读，预期 900 USD、10 股，禁止第六投。|
+|`test_position_eight_mismatch`|[3]、[5] 同位置 P1 与 PARTIAL 换件，收件前拒 T4_CALLBACK。|
+|`test_prefix_lost_before_d3`|[slot]、[batch]、[mode] 分别拒 T4_PART_SLOT、T4_BATCH_TRANSACTION、T4_CURSOR。保留 2/2。|
+|`test_joint_missing_spend_stops_ack`|联合模式错漏 OMS，T4_PART_REVISION 早于领槽及下投，保留已提交事实。|
+|`test_second_batch_requires_original_operation`|S12 D3 误用 D2 操作号，T4_OPERATION，保留 3/2 和首批。|
+
+限短期独占合成库、父进程独留原游标和单一发送入口。未覆盖共同回退或跨库原子性。回退先停写并保全源件、原游标、预留、槽及账审，另提反向 PR。无共享迁移。
