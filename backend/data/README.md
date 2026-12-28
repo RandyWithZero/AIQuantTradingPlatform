@@ -15,6 +15,18 @@
 
 `data01.inbox` 通过持久接收行和原始签发外键还原收件历史。按环境、账户、意图及授权 ID 与下游待办核对。回执缺待办、待办缺回执或绑定不符时冻结核查并保留预留，不能据收件历史生成新尝试。实际账户锁、审计与待办仍由调用方实现。测试中的 `probe` 表只验证跨连接事务边界。
 
+## S19 同一查看者的两次拒读
+
+仅供独占、短时、全新的合成库。原内部调用不传新参数时保持不变，不能当作查看者审计。S19 在 001 和本例 schema 就绪后，用空闲写连接调用一次 `backend.data.order_reads.initialize(db)`，在本例 schema 创建独立追加表，不改 001、原账户控制行或业务历史。仅该接线需要 Core 的 Session 与依赖。
+
+Relay 在 `_orders` 保留原账户锁、逐次实参观察与拒绝断言。把外层 `with db.transaction():` 换为 `with order_reads.denials(db, viewer, original) as pair:`。传原 A 查看者对象和规范 I 字节。用 `pair.origin` 对照原 `(session.datid, session.pid, session.backend_start, xid)`，两次方法调用均加 `viewer=viewer, audit=pair`。只允许依次拒绝 B 的 pending、replay。每次在事务内只捕获原生 `ValueError("FORBIDDEN")`，核空异常字段、无上下文和原因，保存当次 `pair.request_ids[-1]`。其余错误穿出整笔。两项原号来自各自拒绝时的 INSERT RETURNING，不放入异常。不得按后查结果补号。
+
+在捕获 replay 拒绝时另存 `pair.parent_id`。此前该值为 `None`。两次拒读均已写入后，数据库在同一事务内为 `read_orders_B` 生成父 UUID，`qa03_order_read_parent` 通过同域、同事务、同查看者的两个外键分别引用 pending 和 replay 原号。提交前按原行核对三件及其物理事务，缺件或异常整笔回滚。旧实验库不补建或回填。
+
+退出后用同库同 schema 独立连接调用 `pair.verify(reader)`，与两次留存的子号按序比对，另核 `pair.parent_id` 与留存父号一致。此调用联查三行、提交状态、xid8、xmin 低位、会话、查看者关联号、原 I 摘要及操作，返回值仍为两子号。随后余额查询沿用同一 viewer。`viewer_ref` 只关联本次已解析的同一 Session 实例，不能证明跨进程身份或代替鉴权。拒绝不查 B 数据，未授权新读能力。缺证或提交结果不明即停，保留原件，禁止补写或重试。
+
+待获准的断网隔离和独立监护齐备，使用合并依赖、独立新库执行 `python -m pytest tests/data/qa03_order_reads.py -vv -rs -p no:cacheprovider`。撤回先停接线，保留审计和原库，另提回退提交。带历史的库不得执行 001 down。
+
 ## 合成行情
 
 `backend.data.quotes.store(conn, scope, quote)` 只追加原始观察。as_of 为源端报价时刻，received_at 为首次收到时刻，available_at 为最早允许读取时刻。三者为非递减 UTC 毫秒。历史查询 `lookup(conn, scope, instrument, at)` 和单域样本回放 `visible(scope, instrument, at, snapshots)` 先排除任一时间晚于 at 的样本，再按源时间和可用时间选最新版本。相同优先级有歧义则隔离。可用时间不可回填到首次可见之前。

@@ -1,12 +1,66 @@
-"""Single-account, single-accepted-order simulator ledger. No transport or DB."""
+"""Single accepted simulator order or explicitly bound empty ledger. No transport or DB."""
 
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from threading import Lock
+from uuid import uuid4
 
-from .contracts import Acceptance, Order, SCOPE, SOURCE, amount, cents, digest
+from .contracts import Acceptance, Order, SCOPE, SOURCE, amount, cents, decode, digest
+
+
+@dataclass(frozen=True)
+class EmptyRead:
+    """Trusted test adapter's rejected T1. No callback, account grant or order."""
+
+    database: str
+    schema: str
+    t1_xid: str
+    scope: tuple[str, str]
+
+    def __post_init__(self):
+        if (type(self.scope) is not tuple or not all(type(v) is str for v in self.scope)
+                or self.scope != SCOPE
+                or not all(type(v) is str and v.strip() for v in (self.database, self.schema))
+                or type(self.t1_xid) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", self.t1_xid)
+                or int(self.t1_xid) >= 2**64):
+            raise ValueError("INVALID_EMPTY_READ")
+
+
+@dataclass(frozen=True)
+class EmptyIntake:
+    """One pre-registered call from the trusted adapter. Never derive this from the report."""
+
+    pin: tuple[str, ...]  # database, schema, run, environment, account, source, instance, generation
+    ref: str
+    caller_id: str
+    receiver_id: str
+    call_id: str
+    callback_id: str
+    raw_sha256: str
+
+    def __post_init__(self):
+        if (type(self.pin) is not tuple or len(self.pin) != 8
+                or not all(type(v) is str and v.strip() for v in (
+                    *self.pin, self.ref, self.caller_id, self.receiver_id, self.call_id,
+                    self.callback_id, self.raw_sha256))
+                or self.pin[3:6] != (*SCOPE, SOURCE)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", self.callback_id)
+                or not re.fullmatch(r"[0-9a-f]{64}", self.raw_sha256)):
+            raise ValueError("INVALID_EMPTY_INTAKE")
+
+
+@dataclass(frozen=True)
+class QuarantineAudit:
+    binding: EmptyIntake
+    ordinal: int
+    source: str
+    callback_id: str
+    raw_sha256: str
+    reason: str
+    result: str
+    audit_id: str
 
 
 @dataclass(frozen=True)
@@ -136,21 +190,33 @@ class HistoryError(RuntimeError):
 
 
 class Ledger:
-    def __init__(self, *, intent: bytes, decision: bytes, accepted: Acceptance,
-                 cash: dict[str, str], live_enabled: bool, allow_options: bool):
+    def __init__(self, *, intent: bytes | None, decision: bytes | None, accepted: Acceptance | None,
+                 cash: dict[str, str], live_enabled: bool, allow_options: bool,
+                 empty: EmptyIntake | EmptyRead | None = None):
         if live_enabled is not False or allow_options is not False:
             raise ValueError("CONFIG_UNSAFE")
-        self._order = Order.bind(intent, decision, accepted)
+        self._empty = None
+        if empty is None:
+            self._order = Order.bind(intent, decision, accepted)
+        else:
+            if (type(empty) not in (EmptyIntake, EmptyRead) or not (intent is decision is accepted is None)
+                    or type(cash) is not dict or cash != {"USD": "1000.00"}):
+                raise ValueError("INVALID_EMPTY_LEDGER")
+            self._empty = replace(empty)
+            self._account_calls = 0
+            self._attempts = 0
+            self._quarantine_digest = None
+            self._order = None
         if "USD" not in cash or any(not re.fullmatch("[A-Z]{3}", code) for code in cash):
             raise ValueError("CURRENCY_MISMATCH")
         self._opening = {code: cents(value) for code, value in cash.items()}
-        if self._opening["USD"] < cents(accepted.reserved_amount):
+        if empty is None and self._opening["USD"] < cents(accepted.reserved_amount):
             raise ValueError("INSUFFICIENT_FUNDS")
         self._lock = Lock()
         self._inbox: list[_Delivery] = []
         self._journal: tuple[_Receipt, ...] = ()
         self._committed = 0
-        self._binding = digest([asdict(self._order), self._opening])
+        self._binding = digest([asdict(self._order if empty is None else self._empty), self._opening])
         self._quarantine = []
         self._mismatch = None
 
@@ -186,6 +252,8 @@ class Ledger:
         return _Receipt(item, json.dumps(row, sort_keys=True).encode(), batch)
 
     def _rebuild(self):
+        if self._empty is not None:
+            raise HistoryError("NO_BOUND_ORDER")
         if (len(self._journal) != self._committed or self._committed > len(self._inbox)
                 or self._binding != digest([asdict(self._order), self._opening])):
             raise HistoryError("INCOMPLETE_HISTORY")
@@ -201,6 +269,16 @@ class Ledger:
         self._journal += (receipt,)
         self._committed += 1
 
+    def _restore_receipt(self, raw, callback_id, audit):
+        """Replay a persisted prefix on a private new instance without another intake."""
+        self._order.report(raw)
+        item = _Delivery.capture(self._committed + 1, callback_id, raw, self._binding)
+        receipt = self._stage(self._rebuild(), item)
+        if receipt.audit != json.dumps(audit, sort_keys=True).encode():
+            raise HistoryError("T4_AUDIT")
+        self._inbox.append(item)
+        self._commit(receipt)
+
     def _drain(self):
         if self._mismatch:
             raise HistoryError("HOLD")
@@ -214,32 +292,88 @@ class Ledger:
             results.append(json.loads(receipt.audit)["result"])
         return results
 
+    def _next_delivery(self, raw, callback_id):
+        return _Delivery.capture(len(self._inbox) + 1, callback_id, raw, self._binding)
+
     def consume(self, raw: bytes, *, source: str, callback_id: str) -> str:
         """Internal trusted adapter only. HTTP never exposes this method."""
-        if not isinstance(raw, bytes):
+        if self._empty is None and not isinstance(raw, bytes):
             raise TypeError("Expected immutable event bytes")
         with self._lock:
+            binding = self._empty
+            if type(binding) is EmptyRead:
+                raise HistoryError("NO_BOUND_ORDER")
+            if binding is not None:
+                self._attempts += 1
+                if self._attempts != 1:
+                    raise HistoryError("EMPTY_INTAKE_SPENT")
+                if (type(raw) is not bytes or type(source) is not str or type(callback_id) is not str
+                        or callback_id != binding.callback_id or sha256(raw).hexdigest() != binding.raw_sha256
+                        or self._binding != digest([asdict(binding), self._opening])
+                        or self._opening != {"USD": 100000}
+                        or self._order is not None or self._inbox or self._journal or self._quarantine
+                        or self._committed or self._mismatch is not None):
+                    raise HistoryError("EMPTY_INTAKE_MISMATCH")
             try:
                 if source != SOURCE or not isinstance(callback_id, str) or not re.fullmatch(
                     r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", callback_id
                 ):
                     raise ValueError("SOURCE_UNTRUSTED")
+                if binding is not None:
+                    decode(raw, "ExecutionReport")
+                    raise ValueError("NO_BOUND_ORDER")
                 self._order.report(raw)
             except ValueError as error:
+                if binding is not None:
+                    record = QuarantineAudit(binding, self._attempts, source, callback_id, sha256(raw).hexdigest(),
+                                             str(error), "QUARANTINE", str(uuid4()))
+                    stamp = digest(asdict(record))
+                    self._quarantine.append(record)
+                    if len(self._quarantine) != 1 or self._quarantine[0] is not record:
+                        raise HistoryError("QUARANTINE_NOT_RECORDED")
+                    self._quarantine_digest = stamp
+                    return record.result
                 # Unbound input never creates a key, audit row or hold under A.
                 self._quarantine.append((sha256(raw).hexdigest(), str(error)))
                 return "QUARANTINE"
-            self._inbox.append(_Delivery.capture(
-                len(self._inbox) + 1, callback_id, raw, self._binding
-            ))
+            self._inbox.append(self._next_delivery(raw, callback_id))
             return self._drain()[-1]
+
+    def quarantine_audit(self, *, pin: tuple[str, ...], call_id: str) -> QuarantineAudit:
+        """Internal read by original call, never an account API or a custody proof."""
+        with self._lock:
+            binding = self._empty
+            if (type(binding) is not EmptyIntake or type(pin) is not tuple or not all(type(v) is str for v in pin)
+                    or pin != binding.pin or type(call_id) is not str or call_id != binding.call_id
+                    or self._binding != digest([asdict(binding), self._opening])
+                    or self._quarantine_digest is None or len(self._quarantine) != 1):
+                raise HistoryError("NO_UNIQUE_QUARANTINE")
+            record = self._quarantine[0]
+            if (type(record) is not QuarantineAudit or type(record.binding) is not EmptyIntake
+                    or record.binding != binding or digest(asdict(record)) != self._quarantine_digest
+                    or record.callback_id != binding.callback_id or record.raw_sha256 != binding.raw_sha256):
+                raise HistoryError("QUARANTINE_MISMATCH")
+            return replace(record, binding=replace(record.binding))
 
     def recover(self) -> list[str]:
         with self._lock:
             return self._drain()
 
+    def empty_read_attempts(self, binding: EmptyRead) -> int:
+        """Local account entry count only. Never infer independent coverage from it."""
+        with self._lock:
+            if (type(binding) is not EmptyRead or type(self._empty) is not EmptyRead
+                    or self._empty != binding or self._binding != digest([asdict(binding), self._opening])
+                    or self._opening != {"USD": 100000} or self._order is not None
+                    or self._inbox or self._journal or self._committed or self._quarantine
+                    or self._mismatch is not None or type(self._account_calls) is not int):
+                raise HistoryError("EMPTY_READ_MISMATCH")
+            return self._account_calls
+
     def account(self) -> dict:
         with self._lock:
+            if type(self._empty) is EmptyRead:
+                self._account_calls += 1
             view = self._rebuild().snapshot()
             if self._mismatch or len(self._inbox) != len(self._journal):
                 view["hold"] = "RECONCILE_REQUIRED"

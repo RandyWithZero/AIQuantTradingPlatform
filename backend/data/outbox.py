@@ -113,9 +113,24 @@ def _existing(conn, scope, order):
     return rows[0][1]
 
 
-def replay(conn, scope, intent):
+_INTERNAL = object()
+
+
+def _read_scope(conn, scope, action, viewer, audit, intent=None):
+    if viewer is _INTERNAL and audit is _INTERNAL:
+        return require_scope(scope)
+    # The optional paired observer can only record a real scope denial. Never
+    # turn it into an alternate path to the internal account queries.
+    from .order_reads import Denials
+    if type(audit) is not Denials or viewer is None:
+        raise RuntimeError("ORDER_READ_BINDING")
+    audit._check(conn, viewer, scope, action, intent)
+    raise RuntimeError("ORDER_READ_TARGET")
+
+
+def replay(conn, scope, intent, *, viewer=_INTERNAL, audit=_INTERNAL):
     """Read the winner under a reacquired account lock after rolling back all of T1."""
-    require_scope(scope)
+    _read_scope(conn, scope, "replay", viewer, audit, intent)
     require_transaction(conn)
     original = _existing(conn, scope, canonical_intent(intent))
     if original is None:
@@ -144,9 +159,9 @@ def record(conn, scope, intent, decision, issuance, now):
     return True, inserted[0]
 
 
-def pending(conn, scope):
+def pending(conn, scope, *, viewer=_INTERNAL, audit=_INTERNAL):
     """Scan on a fresh snapshot after H2, never on the submitting transaction."""
-    require_scope(scope)
+    _read_scope(conn, scope, "pending", viewer, audit)
     return [row[0] for row in conn.execute("""
         SELECT o.intent_id FROM data01.outbox o
         LEFT JOIN data01.delivery d USING (environment, account_id, intent_id)
