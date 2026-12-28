@@ -91,6 +91,7 @@ class _BatchReads:
             _require(recovery._database(db) == origin.database, "S16_DATABASE")
             session = workers._session(db)
             session.verify(origin.database, db.info.backend_pid)
+            self._writer_session = session
             self._sessions.add(session)
             tx = store.committed(db)
             _require(tx.revision == 0 and tx.state["status"] == "EMPTY" and not tx.facts

@@ -16,6 +16,21 @@ from tests.acceptance.simulator import qa03_v1 as q
 from tests.core.qa03_unclaimed import _BatchReads, _require
 
 
+def _read_audit(db, origin, xid, reason):
+    """No inference from xmin. First require the caller's full locked transaction."""
+    _require(recovery._status(db, xid) == "committed", "S26_T1_COMMIT")
+    owner = prior._owner(xid)
+    state, before = origin.control[3], origin.control[5]
+    snapshot = dict(state=state, contents=before, additions=[])
+    after = digest([1, "T1", reason, before, snapshot])
+    audit = db.execute("SELECT xmin::text,* FROM oms_audit").fetchall()
+    _require(q.wire(audit) == q.wire([(owner, 1, "T1", reason, before, after, snapshot)]),
+             "S26_REFUSAL_AUDIT")
+    control = db.execute("SELECT xmin::text,* FROM oms_control").fetchall()
+    _require(q.wire(control) == q.wire([(owner, *SCOPE, state, 1, after, False)]), "S26_CONTROL")
+    return audit[0]
+
+
 class RefusalWindow(_BatchReads):
     """One INITIAL read, one actual attempt, one AFTER_ATTEMPT read. No retry."""
 
@@ -47,7 +62,7 @@ class RefusalWindow(_BatchReads):
         self._index = index
         self._acl = variant.get("attempt") == "mutate_policy"
         self._writer = db
-        self._xid = self._returned = self._audit = None
+        self._xid = self._session = self._returned = self._audit = None
         self._phase = "INITIAL"
         super().__init__(db, origin)
 
@@ -57,17 +72,21 @@ class RefusalWindow(_BatchReads):
     def _details(self):
         return dict(variant=self._index + 1, session=asdict(self._actor.session),
                     authority=sha256(self._authority).hexdigest(), t1_xid=self._xid,
+                    t1_backend=asdict(self._session) if self._session is not None else None,
                     returned=self._returned, audit=self._audit)
 
     def observe(self, origin, stage, *, revision):
         phase, self._phase = self._phase, "STOP"
-        _require(stage == phase and stage in ("INITIAL", "AFTER_ATTEMPT"), "S26_CUT_ORDER")
+        # Even a missed call needs the closing scan for positives. _verify_cut
+        # will withhold zero if the actual refusal is unavailable.
+        _require((stage == "INITIAL" and phase == stage) or
+                 (stage == "AFTER_ATTEMPT" and phase in ("ATTEMPT", stage)), "S26_CUT_ORDER")
         value = super().observe(origin, stage, revision=revision)
         if stage == "INITIAL":
             self._phase = "ATTEMPT"
         return value
 
-    def attempt(self, origin, actor):
+    def attempt(self, origin, actor, *, locked_check=None):
         """Replace (never repeat) the #100 local call. Retain its own locked xid8."""
         _require(self._phase == "ATTEMPT", "S26_ATTEMPT_ORDER")
         self._phase = "AFTER_ATTEMPT"
@@ -81,7 +100,14 @@ class RefusalWindow(_BatchReads):
             _require(tx.db is db and self._xid is None and tx.revision == 0 and not tx.facts
                      and recovery._database(db) == origin.database, "S26_LOCK")
             self._initial(db, origin)
+            self._session = workers._session(db)
+            self._session.verify(origin.database, db.info.backend_pid)
+            _require(self._session == self._writer_session, "S26_T1_SESSION")
             self._xid = workers._xid(db)
+            if locked_check is not None:
+                locked_check(tx)
+                _require(workers._session(db) == self._session and workers._xid(db) == self._xid,
+                         "S26_LOCK_CHANGED")
 
         if self._acl:
             result, xid = local._policy(origin.raw, actor)
@@ -109,8 +135,7 @@ class RefusalWindow(_BatchReads):
         _require(type(revision) is int and revision == expected, "S26_EXPECTED_REVISION")
         _require(not closing or self._returned == self._reason, "S26_NO_REFUSAL")
         tx = t4._account(db, readonly=True)
-        state, before = origin.control[3], origin.control[5]
-        _require(tx.revision == expected and not tx.facts and q.wire(tx.state) == q.wire(state),
+        _require(tx.revision == expected and not tx.facts and q.wire(tx.state) == q.wire(origin.control[3]),
                  "S26_ACCOUNT_CUT")
         for table in ("intake", "event_key", "delivery", "inbox", "outbox"):
             _require(not db.execute(f"SELECT 1 FROM data01.{table} LIMIT 1").fetchall(),
@@ -120,15 +145,7 @@ class RefusalWindow(_BatchReads):
             self._initial(db, origin)
             return
 
-        xid = self._xid
-        _require(xid != self._setup and recovery._status(db, xid) == "committed", "S26_T1_COMMIT")
-        owner = prior._owner(xid)
-        snapshot = dict(state=state, contents=before, additions=[])
-        after = digest([1, "T1", self._reason, before, snapshot])
-        audit = db.execute("SELECT xmin::text,* FROM oms_audit").fetchall()
-        _require(q.wire(audit) == q.wire([(owner, 1, "T1", self._reason, before, after, snapshot)]),
-                 "S26_REFUSAL_AUDIT")
-        self._audit = audit[0]
-        control = db.execute("SELECT xmin::text,* FROM oms_control").fetchall()
-        _require(q.wire(control) == q.wire([(owner, *SCOPE, state, 1, after, False)]), "S26_CONTROL")
-        _require(prior._sample(db, self._actor, "S26_LEDGER_QUOTE")[0] == owner, "S26_QUOTE_OWNER")
+        _require(self._xid != self._setup, "S26_T1_IS_SETUP")
+        self._audit = _read_audit(db, origin, self._xid, self._reason)
+        _require(prior._sample(db, self._actor, "S26_LEDGER_QUOTE")[0] == self._audit[0],
+                 "S26_QUOTE_OWNER")
