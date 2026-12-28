@@ -1,0 +1,13 @@
+{
+  "Overnight stock backtest": "跨日股票回测",
+  "Opening quote on day two": "次日开盘报价",
+  "Complete quotes": "正常行情",
+  "Missing opening quote": "缺开盘价",
+  "Max drawdown": "最大回撤",
+  "Peak": "峰值时点",
+  "Trough": "谷值时点",
+  "Equity and cumulative fees": "逐点权益与累计手续费",
+  "Cumulative fees": "累计费用",
+  "Nine observations across two sessions. Fees are already included in equity.": "两个交易日共九个观测点，权益已扣除手续费。",
+  "Opening equity, drawdown and both extrema are unavailable. Later quotes still support net P&L.": "开盘权益、最大回撤及峰谷时点缺失。后续报价仍可用于计算净收益。"
+}

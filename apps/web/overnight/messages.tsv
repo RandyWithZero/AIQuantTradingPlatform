@@ -1,0 +1,28 @@
+pages	component	state	shot	en-key	zh-CN
+shared	header	default	all	Language	语言
+shared	header	storage-disabled	all	Language preference cannot be saved	无法保存语言偏好
+shared	header	default	all	Read only	只读
+shared	header	default	all	LOCAL_SIM · Synthetic sample	LOCAL_SIM · 合成样例
+shared	market	default	all	US stocks	美股
+shared	market	default	all	HK stocks	港股
+report	document	loading	initial	Report not loaded	报告尚未加载
+report	header	default	all	One synthetic stock per market. Local currencies are shown separately without FX conversion. Options not covered.	每个市场一只合成股票。金额按本币列示，不折算、不合并。期权未覆盖。
+report	market	partial	single	Market data missing	本市场缺数据
+report	metrics	present	filled	Metric	指标
+report	metrics	present	filled	Strategy	策略
+report	metrics	present	filled	Buy & hold	买入持有
+report	metrics	present	filled	Net P&L	净收益
+report	metrics	present	filled	Total fees	总手续费
+report	metrics	present	filled	Final shares	期末股数
+report	footer	default	all	Synthetic source	合成来源
+overnight	document	default	all	Overnight stock backtest	跨日股票回测
+overnight	scenarios	default	all	Opening quote on day two	次日开盘报价
+overnight	scenarios	full	all	Complete quotes	正常行情
+overnight	scenarios	gap	all	Missing opening quote	缺开盘价
+overnight	metrics	default	all	Max drawdown	最大回撤
+overnight	metrics	default	all	Peak	峰值时点
+overnight	metrics	default	all	Trough	谷值时点
+overnight	points	default	all	Equity and cumulative fees	逐点权益与累计手续费
+overnight	points	default	all	Cumulative fees	累计费用
+overnight	scenarios	full	full	Nine observations across two sessions. Fees are already included in equity.	两个交易日共九个观测点，权益已扣除手续费。
+overnight	scenarios	gap	gap	Opening equity, drawdown and both extrema are unavailable. Later quotes still support net P&L.	开盘权益、最大回撤及峰谷时点缺失。后续报价仍可用于计算净收益。
