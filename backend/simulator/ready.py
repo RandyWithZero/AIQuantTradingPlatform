@@ -26,7 +26,7 @@ class Registration:
         return (*DOMAIN, GENERATION, ref, digest([self.run, binding, lane]))
 
 
-def _binding(database, raw, keys):
+def _reference(database, raw, keys):
     require(type(database) is tuple and len(database) == 13
             and all(type(database[i]) is str and database[i] for i in (0, 2, 3))
             and all(type(i) is int and i > 0 for i in (database[1], *database[4:]))
@@ -34,11 +34,16 @@ def _binding(database, raw, keys):
             and type(keys) is tuple and len(keys) == 4
             and all(type(k) is str and k.strip() for k in keys)
             and len(set(keys)) == 4, "READY_REFERENCE")
+    return digest([DOMAIN, GENERATION, database, raw.hex(), keys])
+
+
+def _binding(database, raw, keys):
+    reference = _reference(database, raw, keys)
     order = decode(raw, "OrderIntent")["payload"].copy()
     claimed = order.pop("intent_hash")
     require(claimed == digest(dict(environment=SCOPE[0], account_id=SCOPE[1], payload=order)),
             "READY_REFERENCE")
-    return order["intent_id"], digest([DOMAIN, GENERATION, database, raw.hex(), keys])
+    return order["intent_id"], reference
 
 
 def _check(config, resolve, session, action):
@@ -64,14 +69,23 @@ def enroll(directory, config, resolve, session, *, database, raw, keys):
     _check(config, resolve, session, "control")
     root = Path(directory).absolute()
     pin = Registration(root, uuid4().hex, database, raw, keys)
+    return _enroll_logs(pin)
+
+
+def _enroll_logs(pin, *, record=None):
+    root = pin.root
     entry_key, source_key = pin.key("C"), pin.key("S")
     root.mkdir(mode=0o700)
     entries = root / "entries"
     entries.mkdir(mode=0o700)
     with _transaction(entries, "rwc") as db:
         _register(db, entry_key)
+        if record is not None:
+            record(db)
     with _transaction(root, "rwc") as db:
         _register(db, source_key)
+        if record is not None:
+            record(db)
         db.execute("CREATE TABLE guard.registration(initial TEXT PRIMARY KEY, writer TEXT, attempt TEXT)")
         db.execute("INSERT INTO guard.registration VALUES (?, NULL, NULL)", (source_key[-1],))
     return pin
@@ -94,6 +108,7 @@ class _ReadyWriter(_Writer):
     """Only an actual, already validated T2 may take the original empty source once."""
 
     def __init__(self, pin, origin):
+        require(type(pin) is Registration, "READY_REFERENCE")
         self.root, self.origin, self.pid = pin.root, origin, os.getpid()
         self.stopped, self.revision = False, 0
         self.pin = pin
@@ -168,9 +183,15 @@ def read_ready(pin, config, resolve, session, *, database, raw, keys):
     _check(config, resolve, session, "read")
     require(type(pin) is Registration and _binding(pin.database, pin.intent, pin.keys)
             == _binding(database, raw, keys), "READY_REFERENCE")
+    return _read_logs(pin)
+
+
+def _read_logs(pin, *, verify=None):
     calls = submissions = writer = entries = source = None
     try:
         with _transaction(pin.root / "entries", "ro") as db:
+            if verify is not None:
+                verify(db)
             key = pin.key("C")
             _original(db, key)
             frames, rev, tip = _read_log(db, key)
@@ -181,6 +202,8 @@ def read_ready(pin, config, resolve, session, *, database, raw, keys):
         calls, entries = calls or None, None
     try:
         with _transaction(pin.root, "ro") as db:
+            if verify is not None:
+                verify(db)
             key, attempt = _source_key(db, pin)
             writer = attempt is not None
             frames, rev, tip = _read_log(db, key)
