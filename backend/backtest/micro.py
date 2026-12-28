@@ -221,7 +221,8 @@ def replay(route, events, *, benchmark=False, cost=1, initial=INITIAL):
     return _run(route, events, benchmark, cost, initial)
 
 
-def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=False, slots=None):
+def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=False,
+         slots=None, quote_check=None):
     market = MARKETS[route]
     if type(cost) is not int or cost not in (0, 1, 2) or type(initial) is not int or initial <= 0:
         raise ValueError("invalid experiment")
@@ -249,6 +250,8 @@ def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=Fals
         if slot.kind == "B" and event and event.kind == "B":
             event = bar_at(slot.id, by_id.values(), slot.available) or event
         mark_error = reason = invalid(event, slot, market.tick)
+        if not reason and slot.kind == "Q" and quote_check is not None:
+            mark_error = reason = quote_check(route, event, slot.available)
         signal = trade = None
         basis = ()
         if event and event.kind == "D" and reason in (None, "SETTLEMENT_UNKNOWN"):
