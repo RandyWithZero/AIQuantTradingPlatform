@@ -22,6 +22,7 @@ from backend.simulator.proof import project
 
 from .contracts import Acceptance, SCOPE, SOURCE, cents, decode, digest
 from .ledger import HistoryError, Ledger
+from .recovery import Recovery
 
 
 _DDL = """
@@ -121,15 +122,17 @@ def _account(db, readonly):
     return store.Locked(db, state, facts, revision)
 
 
-def _original_transactions(db):
-    """Physical provenance for the four fixed commits in this disposable schema."""
+def _original_transactions(db, recovery):
+    """The original CALL maps directly, or rolls back before RECOVER and T3."""
+    actions = ["T1", "RECEIVE", "T2"]
+    actions.extend(["CALL"] if recovery is None else ["RECOVER", "T3"])
     audits = db.execute("""SELECT seq,action,xmin::text FROM oms_audit
-                           WHERE seq <= 4 ORDER BY seq""").fetchall()
-    _check([(seq, action) for seq, action, _ in audits] ==
-           [(1, "T1"), (2, "RECEIVE"), (3, "T2"), (4, "CALL")], "T4_ORIGINAL_TRANSACTION")
+                           WHERE seq <= %s ORDER BY seq""", (len(actions),)).fetchall()
+    _check([(seq, action) for seq, action, _ in audits] == list(enumerate(actions, 1)),
+           "T4_ORIGINAL_TRANSACTION")
     xids = tuple(xid for _, _, xid in audits)
-    _check(len(set(xids)) == 4, "T4_ORIGINAL_TRANSACTION")
-    t1, receive, t2, call = xids
+    _check(len(set(xids)) == len(actions), "T4_ORIGINAL_TRANSACTION")
+    t1, receive, t2 = xids[:3]
     facts = dict(db.execute("SELECT kind,xmin::text FROM oms_fact WHERE identity='one'").fetchall())
     _check(db.execute("SELECT xmin::text FROM data01.intake").fetchall() == [(t1,)]
            and all(facts.get(k) == t1 for k in ("originals", "binding", "reserve")),
@@ -138,11 +141,11 @@ def _original_transactions(db):
            and facts.get("work") == receive, "T4_HANDOFF_TRANSACTION")
     _check(all(facts.get(k) == t2 for k in ("attempt", "attempt_hash", "consumed_by")),
            "T4_ATTEMPT_TRANSACTION")
-    _check(facts.get("mapping") == call, "T4_MAPPING_TRANSACTION")
+    _check(facts.get("mapping") == xids[-1], "T4_MAPPING_TRANSACTION")
     return xids
 
 
-def _acceptance(tx, origin, binding, outcome, posting):
+def _acceptance(tx, origin, binding, outcome, posting, recovery):
     db = tx.db
     t = origin.attempt
     raw, decision = origin.intent, origin.decision
@@ -152,7 +155,8 @@ def _acceptance(tx, origin, binding, outcome, posting):
     kinds = {"originals", "reserve", "binding", "work", "attempt", "attempt_hash", "consumed_by", "mapping"}
     _check(set(tx.facts) - {"qa03_spend"} == kinds
            and all(set(tx.facts[k]) == {"one"} for k in kinds)
-           and type(original) is dict and type(attempt) is dict and tx.state["frozen"] is False
+           and type(original) is dict and type(attempt) is dict
+           and tx.state["frozen"] is (recovery is not None)
            and tx.state["since"] is None, "T4_HOLD")
     issuance = json.loads(original["issuance"])
     work = [t.ref, t.ref, t.grant.authorization_id, t.reservation_id]
@@ -222,8 +226,9 @@ class T4:
     opening_usd: str
     execution_id: str
     oms_anchor: tuple[int, str]
+    recovery: Recovery | None = None
 
-    def _source(self, final_checkpoint):
+    def _source(self, final_checkpoint, *, revision=None):
         # The persistent source is supplied by the QA-03 combination (#50).
         # There is deliberately no in-memory fallback.
         from backend.simulator.source import read_committed
@@ -234,7 +239,10 @@ class T4:
         _check(cut.outcome.state == "ACCEPTED"
                and len(cut.callbacks) == 3, "T4_SOURCE")
         ack, fill, done = cut.callbacks
-        if final_checkpoint is None:
+        if self.recovery is not None:
+            _check(type(self.recovery) is Recovery, "T4_RECOVERY_CASE")
+            self.recovery.verify_source(self, cut, final_checkpoint, revision)
+        elif final_checkpoint is None:
             _check(cut.checkpoint == self.checkpoint and len(cut.records) == done.position,
                    "T4_SOURCE")
         else:
@@ -271,13 +279,14 @@ class T4:
                and event["trace_id"] == json.loads(self.origin.decision)["trace_id"], "T4_MATCH")
         return cut.outcome, fill
 
-    def _restore(self, db, expected, *, create=False, readonly=False, final_checkpoint=None):
+    def _restore(self, db, expected, *, create=False, readonly=False, final_checkpoint=None,
+                 staged=False):
         _check(existing_access(self.session, "REPORT", SCOPE)
                and self.session.principal == "sim1", "T4_FORBIDDEN")
         if not readonly:
             _lock(db, create=create)
         tx = _account(db, readonly)
-        original_xids = _original_transactions(db)
+        original_xids = _original_transactions(db, self.recovery)
         seq, tip = self.oms_anchor
         _check(type(seq) is int and 4 <= seq <= tx.revision and type(tip) is str,
                "T4_OMS_ANCHOR")
@@ -289,11 +298,16 @@ class T4:
         _check(snapshot["state"]["status"] == "OPEN"
                and snapshot["contents"] == digest([snapshot["state"], originals]),
                "T4_OMS_ORIGINALS")
-        outcome, fill = self._source(final_checkpoint)
+        if self.recovery is not None:
+            _check(type(self.recovery) is Recovery, "T4_RECOVERY_CASE")
+            # Inside settle the new receipt precedes Relay's matching OMS write.
+            applied = 0 if create else expected.applied - int(staged)
+            self.recovery.verify_history(tx, self.oms_anchor, applied)
+        outcome, fill = self._source(final_checkpoint, revision=tx.revision)
         batches = [] if create else [Posting(*r) for r in db.execute("SELECT * FROM t4_batch")]
         _check(len(batches) <= 1, "T4_BATCH")
         posting = batches[0] if batches else None
-        accepted = _acceptance(tx, self.origin, self.binding_hash, outcome, posting)
+        accepted = _acceptance(tx, self.origin, self.binding_hash, outcome, posting, self.recovery)
         book = Ledger(intent=self.origin.intent, decision=self.origin.decision, accepted=accepted,
                       cash={"USD": self.opening_usd}, live_enabled=self.config.live_enabled,
                       allow_options=self.config.allow_options)
@@ -302,6 +316,8 @@ class T4:
                       self.binding_hash, self.execution_id, asdict(self.checkpoint),
                       asdict(accepted), self.opening_usd, fill.callback_id, fill.position,
                       sha256(fill.raw).hexdigest()])
+        if self.recovery is not None:
+            key = digest([key, asdict(self.recovery)])
         if create:
             db.execute(_DDL)
             _one(db.execute("INSERT INTO t4_control VALUES (true,%s,0,0)", (key,)))
@@ -377,7 +393,7 @@ class T4:
             _one(db.execute("INSERT INTO t4_batch VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                             astuple(posting)))
         _one(db.execute("UPDATE t4_control SET applied=%s", (n,)))
-        return self._restore(db, replace(expected, applied=n))[2]
+        return self._restore(db, replace(expected, applied=n), staged=True)[2]
 
     def observe(self, db, expected: Cursor, *, final_checkpoint=None) -> View:
         """Independent consistent snapshot, with no write or re-delivery."""
