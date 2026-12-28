@@ -6,16 +6,16 @@ from hashlib import sha256
 
 import pytest
 
-from backend.core.contracts import SCOPE
-from backend.risk.model import Plan, Verdict
-from backend.simulator import ready
+from backend.core.contracts import SCOPE, digest
+from backend.simulator import s26
 from backend.simulator.evidence import Config
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_s15 as prior
 from tests.acceptance.simulator import qa03_s26 as local
+from tests.acceptance.simulator import qa03_s26_t1 as t1
 from tests.acceptance.simulator import qa03_v1 as q
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
-from tests.core.qa03_unclaimed import BatchWindow
+from tests.core.qa03_refusal import RefusalWindow
 from tests.risk.conftest import ctx, vectors  # noqa: F401
 from tests.simulator.qa03_unclaimed import _directory, _reference
 
@@ -53,6 +53,7 @@ class Cut:
         self.stage, self.binding = stage, binding
         self.counts = dict(C=None, S=None, L=None)
         self.source = self.run = None
+        self.retained, self.verified = [], None
         self.failures, self.gaps = [], []
 
     def count(self, key, value):
@@ -63,11 +64,12 @@ class Cut:
 
     def read_source(self, pin, config, origin, root, directories, previous=None):
         if (pin.root != root.absolute() or pin.intent != origin.raw or pin.database != origin.database
-                or pin.keys != _reference(origin)["keys"] or not pin.run
+                or pin.keys != _reference(origin)["keys"] or not pin.run or pin.context != digest(self.binding)
                 or (previous is not None and previous.run != pin.run)):
             raise RuntimeError("S26_SOURCE_REFERENCE")
         self.run = pin.run
-        current = ready.read_ready(pin, config, q.SESSIONS.get, "oms", **_reference(origin))
+        current = s26.read_ready(pin, config, q.SESSIONS.get, "oms",
+                                 binding=self.binding, **_reference(origin))
         self.source = current
         self.count("C", current.calls)
         self.count("S", current.submissions)
@@ -83,7 +85,11 @@ class Cut:
 
     def read_batches(self, window, origin, revision):
         try:
-            self.count("L", window.observe(origin, self.stage, revision=revision))
+            value = window.observe(origin, self.stage, revision=revision)
+            # A missing caller handoff cannot be repaired from the reader's
+            # private copy. Still retain adverse facts from its original scan.
+            if self.stage == "INITIAL" or self.verified is not None or value:
+                self.count("L", value)
         except AssertionError as error:
             if len(error.args) == 2 and error.args[0] == "S16_UNEXPECTED_LEDGER_ROWS":
                 sample = error.args[1]
@@ -98,6 +104,7 @@ class Cut:
         self.gaps.extend(k for k, v in self.counts.items() if v is None)
         self.gaps.extend(f"{where}: {error!r}" for where, error in errors)
         report = dict(stage=self.stage, binding=self.binding, run=self.run, counts=self.counts,
+                      locked=[asdict(item) for item in self.retained], verified=self.verified,
                       source=asdict(self.source) if self.source is not None else None,
                       violations=self.failures, missing=self.gaps, o5=["UNKNOWN", "UNKNOWN"])
         try:
@@ -105,17 +112,16 @@ class Cut:
         except Exception as error:
             self.gaps.append("output")
             errors.append(("output", error))
-        first = errors[0][1] if errors else None
+        self.require(report, errors[0][1] if errors else None)
+
+    def require(self, report, first):
         if self.failures:
             raise AssertionError("FAIL:S26_CSL", report) from first
         if self.gaps:
             raise RuntimeError("BLOCKED:S26_CSL", report) from first
 
 
-@pytest.mark.parametrize("index", range(7), ids=[
-    "version", "currency", "precision", "unit", "research", "readonly-submit", "readonly-policy",
-])
-def test_s26_csl(db, ctx, vectors, tmp_path, index):
+def _exercise(db, ctx, vectors, tmp_path, index, fault=None):
     root = tmp_path / "only-source" / "gateway"
     root.parent.mkdir()
     fixture, case, original, ctx = prior._start(db, ctx, vectors, root, "S26")
@@ -133,17 +139,17 @@ def test_s26_csl(db, ctx, vectors, tmp_path, index):
     phase, errors = "directory", []
     try:
         parent = _directory(root.parent)
-        # #87 validates the actual bytes before creating either lane. Never
-        # retry a rejected enrollment with the valid pre-mutation projection.
-        phase = "ready.enroll"
-        pin = ready.enroll(root, config, q.SESSIONS.get, "venue", **_reference(origin))
-        phase = "ready.read_ready"
+        # Observation only. No T2, gateway or fallback to the valid projection.
+        phase = "s26.enroll"
+        pin = s26.enroll(root, config, q.SESSIONS.get, "venue",
+                         binding=binding, **_reference(origin))
+        phase = "s26.read_ready"
         directories = parent, _directory(root)
         opening.read_source(pin, config, origin, root, directories)
         if not opening.gaps and not opening.failures and None not in (opening.counts["C"], opening.counts["S"]):
-            phase = "BatchWindow"
-            window = BatchWindow(db, origin)
-            phase = "BatchWindow.observe"
+            phase = "RefusalWindow"
+            window = RefusalWindow(db, original, origin, index, ctx, actor)
+            phase = "RefusalWindow.observe"
             opening.read_batches(window, origin, 0)
     except Exception as error:
         errors.append((phase, error))
@@ -156,27 +162,73 @@ def test_s26_csl(db, ctx, vectors, tmp_path, index):
         if (_binding(original, origin, index, variant, actor) != binding
                 or recovery._database(db) != origin.database or raw != origin.raw):
             raise RuntimeError("BLOCKED:S26_CALL_BINDING")
-        if acl:
-            result, xid = local._policy(raw, actor)
-            assert result == reason and xid is None
-        else:
-            plan = q.issue(db, raw, actor, origin.keys)
-            assert plan == Plan(Verdict((reason,)))
+        result, unit = t1.attempt(window, db, origin, actor, reason, binding, opening.run, closing.retained)
         assert local._authority(actor, fixture["policy"]) == authority
     except Exception as error:
         errors.append(("local", error))
         if isinstance(error, AssertionError):
             closing.failures.append("local")
 
+    # The negative controls change only the handoff, never the retained lock sample.
+    if not errors:
+        try:
+            if _binding(original, origin, index, variant, actor) != binding or pin.run != opening.run:
+                raise RuntimeError("BLOCKED:S26_CALL_BINDING")
+            if fault is not None:
+                assert unit is not None and closing.retained == [unit]
+            if fault == "missing":
+                unit = replace(unit, xid=None)
+            elif fault == "epoch":
+                unit = replace(unit, xid=str(int(unit.xid) ^ (1 << 32)))
+            elif fault == "session":
+                unit = replace(unit, writer=replace(unit.writer, pid=unit.writer.pid + 1))
+            closing.verified = t1.verify(db, origin, actor, result, binding, opening.run,
+                                         closing.retained, unit)
+        except Exception as error:
+            errors.append(("handoff", error))
+            if isinstance(error, AssertionError):
+                closing.failures.append("unexpected write")
+
     # Attempt both independent reads even on a local error or a lost lane.
     try:
         closing.read_source(pin, config, origin, root, directories, opening)
     except Exception as error:
-        errors.append(("ready.read_ready", error))
+        errors.append(("s26.read_ready", error))
     try:
-        # Revision 1 is a rejected T1 with no originals. Do not relabel it
-        # revision 0 or certify an empty scan if #86 cannot bind that state.
         closing.read_batches(window, origin, 0 if acl else 1)
     except Exception as error:
-        errors.append(("BatchWindow.observe", error))
+        errors.append(("RefusalWindow.observe", error))
     closing.finish(errors)
+
+
+@pytest.mark.parametrize("index", range(7), ids=[
+    "version", "currency", "precision", "unit", "research", "readonly-submit", "readonly-policy",
+])
+def test_s26_csl(db, ctx, vectors, tmp_path, index):
+    _exercise(db, ctx, vectors, tmp_path, index)
+
+
+@pytest.mark.parametrize("fault", ["missing", "epoch", "session"])
+def test_s26_t1_handoff(db, ctx, vectors, tmp_path, fault):
+    with pytest.raises(RuntimeError) as stopped:
+        _exercise(db, ctx, vectors, tmp_path, 5, fault)
+    code, report = stopped.value.args
+    assert code == "BLOCKED:S26_CSL" and report["stage"] == "AFTER_ATTEMPT"
+    reason = "MISSING_XID" if fault == "missing" else "T1_MISBOUND"
+    assert stopped.value.__cause__.args == ("BLOCKED:S26_" + reason,)
+    assert len(report["locked"]) == 1 and report["verified"] is None
+    assert report["counts"] == dict(C=0, S=0, L=None)
+    assert len(report["missing"]) == 2 and "L" in report["missing"]
+
+
+@pytest.mark.parametrize("column", ["C", "S", "L"])
+def test_s26_positive_before_gap(column):
+    # Classification only. Never publish these inputs as an observed cut.
+    cut = Cut("CLASSIFICATION_ONLY", {})
+    cut.count(column, 1)
+    error = RuntimeError("BLOCKED:S26_MISSING_XID")
+    cut.gaps.append(str(error))
+    with pytest.raises(AssertionError) as stopped:
+        cut.require({}, error)
+    assert stopped.value.args[0] == "FAIL:S26_CSL" and stopped.value.__cause__ is error
+    assert cut.counts[column] == 1 and cut.failures == [column]
