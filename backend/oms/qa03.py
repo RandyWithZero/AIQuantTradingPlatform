@@ -69,8 +69,10 @@ def _posting(t4, view):
 def _settle_parts(tx, t4, pending):
     """Only stage this head's spend, in the same outer transaction as its batch."""
     n = pending.received
-    _require(t4.ledger_only is False and t4.recovery is None and t4.parts in ("S11", "S12")
-             and n == pending.applied + 1 and 1 <= n <= 5)
+    cancel = t4.parts == "S24"
+    second_fill = 2 if cancel else 3
+    _require(t4.ledger_only is False and t4.recovery is None and t4.parts in ("S11", "S12", "S24")
+             and n == pending.applied + 1 and 1 <= n <= (4 if cancel else 5))
     # Core locks and verifies the entire joint prefix before its first write.
     # It returns the staged decision while the OMS snapshot is still at n-1.
     view = t4.settle(tx.db, pending)
@@ -84,9 +86,9 @@ def _settle_parts(tx, t4, pending):
              and receipt["transaction_id"] == pending.operation_id
              and tx.state["reserved"] == cents(receipt["before"]["reserved_usd"])
              and "release" not in tx.facts)
-    if n in (1, 3):
+    if n in (1, second_fill):
         p1, p2 = ("qa-p1", 4), ("qa-p2", 6)
-        first, second = (p1, p2) if t4.parts == "S11" else (p2, p1)
+        first, second = (p2, p1) if t4.parts == "S12" else (p1, p2)
         key, shares = first if n == 1 else second
         cost = shares * 1000
         expected = dict(execution_id=key, n=n, ref=ticket.ref, attempt_id=ticket.attempt_id,
@@ -102,7 +104,7 @@ def _settle_parts(tx, t4, pending):
         _require(receipt["result"] == ("DUPLICATE" if t4.parts == "S11" else "STATUS")
                  and view.posting is None and receipt["batch"] is None
                  and digest(receipt["before"]) == digest(receipt["after"]))
-    _require(len(view.postings) == (1 if n < 3 else 2)
+    _require(len(view.postings) == (1 if n < second_fill else 2)
              and digest(tx.facts["qa03_spend"]) == digest({p.execution_id: asdict(p) for p in view.postings})
              and tx.state["reserved"] == cents(view.account["reserved_usd"])
              and tx.state["status"] == view.account["status"])
