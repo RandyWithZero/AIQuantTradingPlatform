@@ -62,14 +62,17 @@ def _sample(db, ctx, stage):
     return row[0], quote
 
 
-def _snapshot(tx, origin):
+def _snapshot(tx, origin, window=None):
     db = tx.db
     assert recovery._database(db) == origin.database
     assert tx.state["frozen"] is False and not tx.pending
-    assert db.execute("""
-        SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
-               to_regclass('t4_batch'), to_regclass('t4_ack_slot')
-    """).fetchone() == (None,) * 5
+    if window is None:
+        assert db.execute("""
+            SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
+                   to_regclass('t4_batch'), to_regclass('t4_ack_slot')
+        """).fetchone() == (None,) * 5
+    else:
+        window.check_local(tx, origin)
     assert not set(tx.facts).intersection(("qa03_spend", "fill", "delivery"))
     audit = db.execute("SELECT xmin::text,* FROM oms_audit ORDER BY seq").fetchall()
     assert all(row[-1]["state"]["frozen"] is False for row in audit)
@@ -97,12 +100,12 @@ class _Denied(Exception):
     """Exit without recording T1 success on an audit-only rejection."""
 
 
-def _entry(db, origin, ctx, reason, lease, first, initial):
+def _entry(db, origin, ctx, reason, lease, first, initial, window=None):
     raw, keys = origin.raw, origin.keys
     with store.locked(db, "T1") as tx:
         assert tx.revision == 0 and tx.state == origin.control[3] and not tx.facts
         assert _anchor(db) == (origin.control[0], 0, origin.control[5])
-        assert _snapshot(tx, origin) == initial
+        assert _snapshot(tx, origin, window) == initial
         owner, book = _sample(db, ctx, "SUBMIT_CHECK")
         assert owner == first[0] and book is not first[1] and book == first[1]
         current = replace(ctx, quote=book)
@@ -136,11 +139,11 @@ def _entry(db, origin, ctx, reason, lease, first, initial):
     return plan, t1
 
 
-def _intake(db, root, origin, ctx, reason, oracle, lease):
+def _intake(db, root, origin, ctx, reason, oracle, lease, *, window=None):
     with db.transaction():
         quotes.store(db, SCOPE, ctx.quote)
     with connect(origin.schema) as reader, reader.transaction():
-        initial = _snapshot(store.committed(reader), origin)
+        initial = _snapshot(store.committed(reader), origin, window)
         first = _sample(reader, ctx, "H0_QUOTE")
         try:
             assert quotes.screen(first[1], datetime.fromisoformat(ctx.now)) == first[1]
@@ -151,7 +154,7 @@ def _intake(db, root, origin, ctx, reason, oracle, lease):
         preview = replace(ctx, quote=first[1], session=replace(ctx.session, operation="PREVIEW"))
         assert gate.preview(origin.raw, preview) == Verdict((reason,) if reason else ())
     try:
-        plan, t1 = _entry(db, origin, ctx, reason, lease, first, initial)
+        plan, t1 = _entry(db, origin, ctx, reason, lease, first, initial, window)
     except _Denied as err:
         assert reason and err.args == (reason,)
         with connect(origin.schema) as reader, reader.transaction():
@@ -162,6 +165,8 @@ def _intake(db, root, origin, ctx, reason, oracle, lease):
             _result(tx, oracle, ctx.portfolio)
         return None
     assert reason is None
+    if window is not None:
+        window.pending(plan, t1)
     ref = plan.reservation.intent_id
     assert list(map(str, outbox.pending(db, SCOPE))) == [ref]
     with store.locked(db, "RECEIVE") as tx:
@@ -253,13 +258,14 @@ def _unused(root, directory):
     assert not root.parent.is_symlink() and not list(root.parent.iterdir())
 
 
-def _ready(tx, origin, ctx, pair, lease, root, directory):
+def _ready(tx, origin, ctx, pair, lease, root, directory, window=None):
     """The one v1 writer can only start after committed T2. Prove the entire prior prefix."""
     plan, t1, received = pair
     db = tx.db
-    _unused(root, directory)
-    recovery._no_dispatch(db, root)
-    snapshot = _snapshot(tx, origin)
+    if window is None:
+        _unused(root, directory)
+        recovery._no_dispatch(db, root)
+    snapshot = _snapshot(tx, origin, window)
     expected = dict(origin.control[3], status="READY", lease=asdict(lease), reserved=10000)
     assert tx.revision == 2 and q.wire(tx.state) == q.wire(expected)
     assert set(tx.facts) == {"originals", "binding", "reserve", "work"}
