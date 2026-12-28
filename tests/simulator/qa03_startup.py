@@ -80,6 +80,9 @@ def _launch(wire, sender):
                 config = args["config"]
                 sequence.append(f"{config.venue}/{config.adapter}")
         sequence.append(actual)
+        # Publish the observed return before any outcome-specific postconditions.
+        # A subsequent child assertion must still stop restart.
+        sender.send((os.getpid(), actual, sequence, calls.count(init)))
         if actual == "READY_OFFLINE":
             assert calls == [entry, validate, checks, init]
             recorder = startup._recorder
@@ -97,22 +100,39 @@ def _launch(wire, sender):
         else:
             assert actual == "CONFIG_UNSAFE" and startup._recorder is None
             assert calls in ([entry, validate], [entry, validate, checks])
-        sender.send((os.getpid(), actual, sequence, calls.count(init)))
 
 
-def _generation(wire):
+class GenerationError(RuntimeError):
+    def __init__(self, reason, exitcode):
+        super().__init__(reason)
+        self.exitcode = exitcode  # None if join timed out, before any cleanup.
+
+
+def _generation(wire, *, on_report=None):
+    """Publish a PID-bound report once. Only a clean exit returns the legacy tuple."""
+    return _spawn(_launch, wire, on_report)
+
+
+def _spawn(target, wire, on_report):
     ctx = get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=_launch, args=(wire, writer))
+    process = ctx.Process(target=target, args=(wire, writer))
     process.start()
     writer.close()
     try:
         with reader:
-            assert reader.poll(30)
+            if not reader.poll(30):
+                raise TimeoutError("S21_REPORT_TIMEOUT")
             pid, actual, sequence, count = reader.recv()
-            assert pid == process.pid
+            bound = type(pid) is int and pid == process.pid
+            if bound and on_report is not None:
+                on_report(actual, sequence, count)
         process.join(30)
-        assert process.exitcode == 0
+        status = process.exitcode
+        if not bound:
+            raise GenerationError("S21_PID_MISMATCH", status)
+        if status != 0:
+            raise GenerationError("S21_CHILD_EXIT", status)
         return actual, sequence, count
     finally:
         if process.is_alive():
@@ -120,17 +140,66 @@ def _generation(wire):
             process.join()
 
 
-@pytest.mark.parametrize("name", NAMES, ids=NAMES)
-def test_s21_config_restart(name):
+def _require_ops():
     if not __debug__ or os.getenv("DATA01_OPS_TEST") != "1":
         pytest.fail("BLOCKED: isolated Ops run with assertions required")
+
+
+def _differences(variant, actual, sequence, count):
+    fields = (("result", actual, variant["sequence"][-1]),
+              ("sequence", sequence, variant["sequence"]),
+              ("initializations", count, variant["initializations"]))
+    return [key for key, seen, expected in fields if type(seen) is not type(expected) or seen != expected]
+
+
+@pytest.mark.parametrize("name", NAMES, ids=NAMES)
+def test_s21_config_restart(name):
+    _require_ops()
     envelope, variant = _case(name)
     wire = json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
     for phase in ("start", "restart"):
         # No next launch until the original process has exited successfully.
-        actual, sequence, count = _generation(wire)
-        assert sequence == variant["sequence"], phase
-        assert actual == variant["sequence"][-1], phase
-        assert count == variant["initializations"], phase
-        print(json.dumps(dict(phase=phase, variant=name, result=actual, sequence=sequence,
-                              initializations=count, evidence="local-thread-only")))
+        reports, differences = [], []
+
+        def retain(actual, sequence, count):
+            reports.append((actual, sequence, count))
+            differences.extend(_differences(variant, actual, sequence, count))
+            print(json.dumps(dict(phase=phase, variant=name, result=actual, sequence=sequence,
+                                  initializations=count, differences=differences,
+                                  evidence="local-thread-only")), flush=True)
+
+        returned = _generation(wire, on_report=retain)
+        assert reports == [returned]
+        assert not differences, (phase, differences)
+
+
+def _control_child(mismatch, sender):
+    """Observer-only counterexamples. Never used for a product launch."""
+    with sender:
+        pid = os.getpid() + 1 if mismatch else os.getpid()
+        sender.send((pid, "CONFIG_UNSAFE", ["ALLOW_OFFLINE", "LOCAL_SIM/in_process", "CONFIG_UNSAFE"], 1))
+    raise SystemExit(0 if mismatch else 7)
+
+
+@pytest.mark.parametrize("mismatch", [False, True], ids=["wrong-return-nonzero", "pid-mismatch"])
+def test_s21_report_before_exit(mismatch):
+    _require_ops()
+    _, positive = _case("positive")
+    launches, reports, failures = [], [], []
+
+    def judge(actual, sequence, count):
+        reports.append((actual, sequence, count))
+        failures.extend(_differences(positive, actual, sequence, count))
+
+    with pytest.raises(GenerationError) as caught:
+        for phase in ("start", "restart"):
+            launches.append(phase)
+            _spawn(_control_child, mismatch, judge)
+    assert launches == ["start"]
+    if mismatch:
+        assert caught.value.args == ("S21_PID_MISMATCH",) and caught.value.exitcode == 0
+        assert reports == failures == []
+    else:
+        assert caught.value.args == ("S21_CHILD_EXIT",) and caught.value.exitcode == 7
+        assert reports == [("CONFIG_UNSAFE", ["ALLOW_OFFLINE", "LOCAL_SIM/in_process", "CONFIG_UNSAFE"], 1)]
+        assert failures == ["result", "sequence"]
