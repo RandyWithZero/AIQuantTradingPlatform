@@ -1,4 +1,18 @@
 pages	component	state	shot	en-key	zh-CN
+hub	split	ready	none	Stock split	股票拆股
+hub	split	ready	none	Shares and cash across the split	拆股前后股数与现金
+hub	split	ready	none	Notice on time	公告按时可用
+hub	split	ready	none	Notice late by 1 ms	公告晚 1 毫秒
+hub	split	ready	none	No notice	缺公告
+hub	split	ready	none	Raw price	原始价格
+hub	split	ready	none	Cost per share	每股成本
+hub	split	ready	none	Research prices	复权研究价
+hub	split	ready	none	Before split	拆股前
+hub	split	ready	none	At effective time	拆股生效时
+hub	split	ready	none	Two shares for one. Without confirmation, shares stay unadjusted and equity is unavailable.	一股拆为两股。公告未确认时保留原股数，权益不可用。
+hub	split	ready	none	Notice	拆股公告
+hub	split	ready	none	Shares adjusted here	此时调整股数
+hub	split	ready	none	Split unconfirmed	拆股未确认
 hub	half_day	ready	none	Half-day stocks	股票半日市
 hub	half_day	ready	none	Early close and later fills	提前收市与后续成交
 hub	half_day	ready	none	Early close	提前收市时间

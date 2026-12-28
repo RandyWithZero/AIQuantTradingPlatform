@@ -56,6 +56,7 @@ case "$action" in
     fi
     python -B -m unittest -v apps.web.report_hub.regression
     (cd half_day && python -I -B ../apps/web/report_hub/session_test.py)
+    (cd split && python -I -B ../apps/web/report_hub/session_test.py)
     ;;
   browser)
     test "$#" = 0

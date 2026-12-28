@@ -22,7 +22,7 @@ const titles = {
   option_replay:['期权事件回放','Option event replay'],
 }
 const originals = {}
-const sessions = {half_day:['股票半日市','Half-day stocks']}
+const sessions = {half_day:['股票半日市','Half-day stocks'],split:['股票拆股','Stock split']}
 for (const kind of Object.keys(sessions)) {
   originals[kind] = JSON.parse(readFileSync(new URL('../../../'+kind+'/report.json',import.meta.url),'utf8'))
 }
@@ -82,8 +82,9 @@ async function suite(browser,width) {
       costs ? 'Overnight stocksThree cost levels, equity and drawdown' : 'Overnight stocksNine observations and drawdown',
       'Option replayCall and put event histories',
       'Half-day stocksEarly close and later fills',
+      'Stock splitShares and cash across the split',
     ] : ['单日股票修订时点、逐笔成交与费用',costs ? '跨日股票三档成本、权益与最大回撤' : '跨日股票九点权益与最大回撤',
-      '期权回放看涨、看跌合约的事件明细','股票半日市提前收市与后续成交'])
+      '期权回放看涨、看跌合约的事件明细','股票半日市提前收市与后续成交','股票拆股拆股前后股数与现金'])
     assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer').count(),0)
     assert.doesNotMatch(await text('#app'),/\d/)
@@ -182,6 +183,34 @@ async function suite(browser,width) {
     await layout()
   }
 
+  async function splitWindow(legs,mode,en) {
+    const points = legs[0].points
+    assert.deepEqual(await cells('.window h3'),en ? ['Before split','At effective time'] : ['拆股前','拆股生效时'])
+    assert.deepEqual(await cells('.window time'),[points[3].at,points[4].at])
+    for (const key of ['shares','cash','equity']) {
+      assert.deepEqual(await cells('.window [data-metric="'+key+'"] td'),
+        [3,4].flatMap(i => legs.map(l => String(l.points[i][key]))))
+    }
+    for (const key of ['raw','unitCost','research']) {
+      assert.deepEqual(await cells('.observation [data-metric="'+key+'"] td'),points.flatMap((_,i) =>
+        legs.map(l => key === 'research' ? l.points[i].research.join(' · ') || 'NA' : l.points[i][key])))
+    }
+    const changed = mode === 'confirmed' ? [4] : mode === 'late' ? [5] : []
+    const gaps = mode === 'confirmed' ? [] : mode === 'late' ? [4] : [4,5,6,7]
+    const ids = selector => find(selector).evaluateAll(list => list.map(n => n.closest('[data-event]').dataset.event))
+    assert.deepEqual(await ids('.adjustment'),changed.map(i => points[i].id))
+    assert.deepEqual(await ids('.observation .status'),gaps.map(i => points[i].id))
+    assert.deepEqual(await cells('.observation .status'),gaps.map(() =>
+      (en ? 'Split unconfirmed' : '拆股未确认')+' · SPLIT_UNCONFIRMED'))
+    assert.deepEqual(await cells('.observation .basis:not(:has(time))'),
+      points.filter(p => p.notice).map(p => (en ? 'Notice' : '拆股公告')+' · '+p.notice))
+    for (const leg of legs) {
+      assert.equal(leg.net === 'NA',mode === 'missing')
+      for (const i of gaps) assert.equal(leg.points[i].equity,'NA')
+    }
+    assert.equal(await find('.scope time').count(),0)
+  }
+
   async function sessionSwitches(market,kind,en) {
     const route = market+'-S'
     const stock = originals[kind].markets[route]
@@ -197,17 +226,25 @@ async function suite(browser,width) {
       assert.equal(await find(costDetail).count(),0)
       assert.deepEqual(await find('[data-case]').evaluateAll(list => list.map(n => n.dataset.case)),cases)
       assert.equal(await find('[data-case][aria-pressed=true]').getAttribute('data-case'),mode)
+      const label = await text('[data-case][aria-pressed=true]')
+      assert.equal(await text('h2'),route+' · '+label+stock.currency)
+      assert.equal(/[\u4e00-\u9fff]/.test(label),!english)
       assert.deepEqual(await cells('section > table thead th'),english ?
         ['Metric','Strategy','Buy & hold'] : ['指标','策略','买入持有'])
       for (const key of ['net','fills'])
         assert.deepEqual(await cells('[data-metric="'+key+'"] td'),legs.map(l => String(l[key])))
       assert.deepEqual(await find('[data-event]').evaluateAll(list => list.map(n => n.dataset.event)),
         points.map(p => p.id))
-      assert.deepEqual(await cells('section time'),points.flatMap(p => [p.at,p.source]))
+      assert.deepEqual(await cells('.observation time'),points.flatMap(p => [p.at,p.source]))
       for (const key of ['cash','shares','fees','equity','target','fill']) {
-        assert.deepEqual(await cells('[data-metric="'+key+'"] td'),
+        assert.deepEqual(await cells('.observation [data-metric="'+key+'"] td'),
           points.flatMap((_,i) => legs.map(l => String(l.points[i][key] ?? '—'))))
       }
+      if (kind === 'split') {
+        await splitWindow(legs,mode,english)
+        return layout()
+      }
+      assert.equal(await find('.window,.adjustment,[data-metric="raw"]').count(),0)
       assert.equal(await text('.scope time'),stock.close)
       const closed = !['before','no-slot'].includes(mode)
       assert.deepEqual(await cells('.observation .status'),closed ?
@@ -230,6 +267,10 @@ async function suite(browser,width) {
       await language(en)
       await inspect(mode,en)
     }
+    await choose(cases[0])
+    await inspect(cases[0],en)
+    await choose(cases.at(-1))
+    await inspect(cases.at(-1),en)
     await back(market,kind,en)
     await open(market,kind,'ready')
     await inspect(cases[0],en)
@@ -244,6 +285,26 @@ async function suite(browser,width) {
     await find('script#'+kind).evaluate((node,value) => { node.textContent = value },raw)
     await language(en)
     await back(market,kind,en)
+    // Even with a matching digest, a misplaced sibling book must not render.
+    const manifest = await text('script#plan')
+    const misplaced = JSON.parse(raw)
+    const scenarios = misplaced.markets[route].scenarios
+    scenarios[cases[0]].hold = scenarios[cases[1]].hold
+    const altered = JSON.stringify(misplaced)
+    const digest = createHash('sha256').update(altered).digest('hex')
+    await find('script#'+kind).evaluate((node,{altered,digest}) => {
+      node.textContent = altered
+      const plan = document.getElementById('plan')
+      plan.textContent = JSON.stringify({...JSON.parse(plan.textContent),[node.id]:digest})
+    },{altered,digest})
+    await open(market,kind,'missing')
+    await empty(en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await back(market,kind,en)
+    await find('script#'+kind).evaluate((node,{raw,manifest}) => {
+      node.textContent = raw
+      document.getElementById('plan').textContent = manifest
+    },{raw,manifest})
   }
 
   async function overnightSwitches(market,en,id) {
@@ -375,9 +436,18 @@ async function suite(browser,width) {
     await capture(en ? 'en-menu' : 'zh-menu')
     for (const market of ['US','HK']) {
       for (const kind of Object.keys(sessions)) await sessionSwitches(market,kind,en)
+      // Leave an unconfirmed split on one market, then check the other market's
+      // original reports. No prior notice, timestamps or book cells may survive.
+      const other = market === 'US' ? 'HK' : 'US'
+      await open(other,'split','ready')
+      await click('[data-case="missing"]')
+      assert.deepEqual(await cells('[data-metric="net"] td'),['NA','NA'])
+      await back(other,'split',en)
       for (const kind of Object.keys(titles)) {
         const id = (en ? 'en-' : 'zh-')+market+'-'+kind
         await open(market,kind,'ready')
+        assert.equal(await find('.session,.window,.observation,[data-case]').count(),0)
+        assert.doesNotMatch(await text('#app'),/SPLIT_UNCONFIRMED|SESSION_CLOSED|-split-1/)
         await ready(market,kind,en)
         await capture(id)
         if (kind === 'overnight') await overnightSwitches(market,en,id)

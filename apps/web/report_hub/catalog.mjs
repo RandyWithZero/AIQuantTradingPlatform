@@ -6,6 +6,7 @@ export const products = {
   overnight:'Overnight stocks',
   option_replay:'Option replay',
   half_day:'Half-day stocks',
+  split:'Stock split',
 }
 export const markets = {US:'USD', HK:'HKD'}
 
@@ -47,6 +48,7 @@ function validOvernight(report) {
 }
 
 export function casesFor(product,route) {
+  if (product === 'split') return {confirmed:'Notice on time',late:'Notice late by 1 ms',missing:'No notice'}
   const cases = {before:'Before close (−1 ms)',at:'At close',after:'After close (+1 ms)',
     'new-at':'New quote at close','new-after':'New quote after close','no-slot':'No closing quote'}
   if (route === 'HK-S') cases.afternoon = 'Afternoon quote'
@@ -57,19 +59,29 @@ const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d
 const amount = value => typeof value === 'string' && /^-?\d+\.\d\d$/.test(value)
 const optional = value => value === 'NA' || amount(value)
 
+function validSplit(p,ref,route) {
+  return optional(p.raw) && optional(p.unitCost) && Array.isArray(p.research) &&
+    p.research.length <= 2 && p.research.every(amount) &&
+    (p.notice === null || p.notice === route+'-split-1') && p.notice === ref.notice &&
+    typeof p.adjusted === 'boolean' && p.adjusted === ref.adjusted && (!p.adjusted || p.notice !== null)
+}
+
 function validSession(report,product) {
+  const split = product === 'split'
   if (report.source !== product || !exactKeys(report.markets,['US-S','HK-S'])) return false
   for (const [market,currency] of Object.entries(markets)) {
     const route = market+'-S'
     const stock = report.markets[route]
     const modes = Object.keys(casesFor(product,route))
-    if (stock?.currency !== currency || !exactKeys(stock.scenarios,modes) || !utc(stock.close)) return false
+    if (stock?.currency !== currency || !exactKeys(stock.scenarios,modes) ||
+        (!split && !utc(stock.close))) return false
     for (const mode of modes) {
       const pair = stock.scenarios[mode]
       if (!exactKeys(pair,['strategy','hold'])) return false
-      const ids = mode === 'no-slot' ? '125' : '1235'
-      for (const book of Object.values(pair)) {
-        if (!optional(book.net) || !Number.isInteger(book.fills) ||
+      const ids = split ? '12345689' : mode === 'no-slot' ? '125' : '1235'
+      for (const [name,book] of Object.entries(pair)) {
+        if (book.route !== route || book.scenario !== mode || book.book !== name ||
+            !optional(book.net) || !Number.isInteger(book.fills) ||
             !Array.isArray(book.points) || book.points.length !== ids.length) return false
         for (const [i,p] of book.points.entries()) {
           const ref = pair.strategy.points[i]
@@ -78,7 +90,8 @@ function validSession(report,product) {
               !optional(p.equity) || !Number.isInteger(p.shares) ||
               !(p.target === null || Number.isInteger(p.target)) ||
               !(p.fill === null || typeof p.fill === 'string' && /^[+-]\d+@\d+\.\d\d$/.test(p.fill)) ||
-              p.reason !== ref.reason || ![null,'SESSION_CLOSED'].includes(p.reason)) return false
+              p.reason !== ref.reason || ![null,split ? 'SPLIT_UNCONFIRMED' : 'SESSION_CLOSED'].includes(p.reason) ||
+              (split && !validSplit(p,ref,route))) return false
         }
       }
     }
@@ -106,7 +119,7 @@ export async function openReport(market, product) {
       return contracts?.length === 2 ? {state:'ready', contracts, current} : missing
     }
     const report = JSON.parse(raw)
-    if (product === 'half_day') {
+    if (product === 'half_day' || product === 'split') {
       return validSession(report,product) ? {state:'ready', report, current} : missing
     }
     if (report.source !== (product === 'backtest' ? 'micro-129-v1' : 'overnight-v1')) return missing

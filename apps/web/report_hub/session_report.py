@@ -3,10 +3,11 @@
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 
-def project(source, events, result):
+def project(source, events, result, route, case, book):
     money = source.money
     points = []
     for event, p in zip(events, result.points, strict=True):
@@ -18,7 +19,8 @@ def project(source, events, result):
             cash=money(p.cash), shares=p.shares, fees=money(p.fees),
             equity=money(p.equity), reason=p.reason,
         ))
-    return dict(net=money(result.profit), fills=len(result.trades), points=points)
+    return dict(route=route, scenario=case, book=book, net=money(result.profit),
+                fills=len(result.trades), points=points)
 
 
 def half_day(route):
@@ -30,12 +32,34 @@ def half_day(route):
     scenarios = {}
     for case in cases:
         events = source.tape(route, case)
-        scenarios[case] = {
-            book: project(source, events, source.replay(route, case, events, benchmark=book == "hold"))
-            for book in ("strategy", "hold")
-        }
+        pair = {}
+        for book in ("strategy", "hold"):
+            result = source.replay(route, case, events, benchmark=book == "hold")
+            pair[book] = project(source, events, result, route, case, book)
+        scenarios[case] = pair
     return dict(currency=source.MARKETS[route].currency, close=source.stamp(source.CLOSE[route]),
                 scenarios=scenarios)
+
+
+def split(route):
+    from backend.backtest import split as source
+
+    events = source.tape(route)
+    notice = source.announcement(route)
+    cases = {"confirmed": [notice], "late": [replace(notice, available=notice.effective + source.MS)],
+             "missing": []}
+    scenarios = {}
+    for case, notices in cases.items():
+        pair = {}
+        for book in ("strategy", "hold"):
+            result = source.replay(route, events, notices, benchmark=book == "hold")
+            pair[book] = project(source, events, result, route, case, book)
+            for row, p in zip(pair[book]["points"], result.points, strict=True):
+                row.update(raw=source.money(p.raw), unitCost=source.money(p.unit_cost),
+                           research=[source.money(price) for price in p.research],
+                           notice=p.notice.event_id if p.notice else None, adjusted=p.adjusted_now)
+        scenarios[case] = pair
+    return dict(currency=source.MARKETS[route].currency, scenarios=scenarios)
 
 
 if __name__ == "__main__":
@@ -44,7 +68,7 @@ if __name__ == "__main__":
         raise SystemExit("offline simulator only")
     job = Path.cwd()
     sys.path.insert(0, str(job))
-    build = {"half_day": half_day}[job.name]
+    build = {"half_day": half_day, "split": split}[job.name]
     data = dict(source=job.name, markets={route: build(route) for route in ("US-S", "HK-S")})
     with (job / "report.json").open("x", encoding="utf-8") as out:
         out.write(json.dumps(data, allow_nan=False).replace("<", "\\u003c"))

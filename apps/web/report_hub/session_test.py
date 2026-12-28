@@ -3,6 +3,8 @@
 import json
 import sys
 import unittest
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 JOB = Path.cwd()
@@ -47,6 +49,42 @@ class Session(unittest.TestCase):
                 if case != "no-slot":
                     self.assertEqual((points[2]["reason"], points[2]["equity"]), ("SESSION_CLOSED", "NA"))
 
+    def split(self, route, stock):
+        from backend.backtest import split as source
+
+        events = source.tape(route)
+        notice = source.announcement(route)
+        late = replace(notice, available=notice.effective + timedelta(milliseconds=1))
+        cases = {"confirmed": [notice], "late": [late], "missing": []}
+        self.assertEqual(set(stock["scenarios"]), set(cases))
+        for case, notices in cases.items():
+            pair = stock["scenarios"][case]
+            self.assertEqual(set(pair), {"strategy", "hold"})
+            for name, book in pair.items():
+                result = source.replay(route, events, notices, benchmark=name == "hold")
+                self.compare(source, events, result, book)
+                rows = book["points"]
+                for p, row in zip(result.points, rows, strict=True):
+                    self.assertEqual(row["raw"], source.money(p.raw))
+                    self.assertEqual(row["unitCost"], source.money(p.unit_cost))
+                    self.assertEqual(row["research"], list(map(source.money, p.research)))
+                    self.assertEqual(row["notice"], p.notice.event_id if p.notice else None)
+                    self.assertIs(row["adjusted"], p.adjusted_now)
+                changes = [i for i, row in enumerate(rows) if row["adjusted"]]
+                self.assertEqual(changes, {"confirmed": [4], "late": [5], "missing": []}[case])
+                if case != "confirmed":
+                    self.assertEqual((rows[4]["equity"], rows[4]["reason"]), ("NA", "SPLIT_UNCONFIRMED"))
+                if case == "missing":
+                    self.assertEqual(book["net"], "NA")
+                    self.assertTrue(all(p["equity"] == "NA" and p["shares"] == rows[3]["shares"]
+                                        for p in rows[4:]))
+                    continue
+                after = rows[changes[0]]
+                self.assertEqual((after["shares"], after["cash"], after["fees"]),
+                                 (2 * rows[3]["shares"], rows[3]["cash"], rows[3]["fees"]))
+                self.assertEqual(rows[5]["target"], 0 if name == "strategy" else None)
+                self.assertNotEqual(book["net"], "NA")
+
     def test_books(self):
         report = json.loads((JOB / "report.json").read_bytes())
         self.assertEqual(report["source"], JOB.name)
@@ -54,7 +92,10 @@ class Session(unittest.TestCase):
         for route, currency in (("US-S", "USD"), ("HK-S", "HKD")):
             stock = report["markets"][route]
             self.assertEqual(stock["currency"], currency)
-            self.half_day(route, stock)
+            for case, pair in stock["scenarios"].items():
+                for name, book in pair.items():
+                    self.assertEqual((book["route"], book["scenario"], book["book"]), (route, case, name))
+            {"half_day": self.half_day, "split": self.split}[JOB.name](route, stock)
 
 
 if __name__ == "__main__":

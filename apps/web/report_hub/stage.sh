@@ -18,6 +18,8 @@ multi=e65785ed5166e0096c21ab937ce7c43c7d3a4e68
 events=52f1dfdad0a5259b0912bd160b4827dedf82fe11
 half=6db8dc4164322bf9bffd27db0fcb74955782e7a2
 test "$(git show -s --format=%P "$half")" = "$multi"
+split=078e66c4c53c6dc08430f0f15983fb32e279d292
+test "$(git show -s --format=%P "$split")" = "$multi"
 
 if [[ $profile == costs ]]; then
   cost_view=69b92bd5026e4146134835a7e811859a563b837c
@@ -34,6 +36,8 @@ mkdir "$out/half_day"
 git archive "$half" backend/backtest/{half_day,micro,overnight}.py \
   backend/data/{market_quotes,outbox}.py contracts/market-v2/{examples,rules,snapshot.schema}.json \
   contracts/v1/{events.schema.json,examples/policy.json} | tar -xf - -C "$out/half_day"
+mkdir "$out/split"
+git archive "$split" backend/backtest/{split,micro,overnight}.py | tar -xf - -C "$out/split"
 (cd "$out" && sha256sum -c apps/web/report_hub/sessions.sha256)
 git archive "$ui" apps/web/src/{locale.ts,Navigation.tsx,status.css} \
   apps/web/{package.json,package-lock.json} ops/simulator/isolation.sh | tar -xf - -C "$out"

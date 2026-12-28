@@ -18,9 +18,7 @@ VIEWS = {
     "overnight": "ac90b44a0ecc126dd9e3337be347b2e91ba68eec33c7dab830e195ab1c3bd35e",
     "option_replay": "12213daa4cfd739a01c3c3e333d3b01a1dbbe5898925de7e02ed38becd5db14e",
 }
-
-
-REPORTS = (*VIEWS, "half_day")
+REPORTS = (*VIEWS, "half_day", "split")
 
 
 def cost_body(body):

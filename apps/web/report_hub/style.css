@@ -35,7 +35,10 @@
 .session .observation { border-top:1px solid var(--edge); margin-top:22px; }
 .session .basis { padding:0 0 10px; }
 .session .basis time { margin-right:12px; }
-.session .status { color:var(--accent); font-weight:600; font-size:14px; }
+.session .status,.session .adjustment { color:var(--accent); font-weight:600; font-size:14px; }
+.session .window { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr)); }
+.session .window time { color:var(--muted); }
+.session .window table { margin:8px 0 14px; }
 .session .scenarios button { white-space:normal; }
 .session h3 { margin-bottom:6px; }
 @media (max-width:720px) {

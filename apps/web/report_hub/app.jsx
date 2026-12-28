@@ -16,12 +16,13 @@ import './style.css'
 
 const root = createRoot(document.getElementById('app'))
 const preference = languagePreference(() => window.localStorage)
-const views = {backtest:Day,overnight:Night,option_replay:Options,half_day:Session}
+const views = {backtest:Day,overnight:Night,option_replay:Options,half_day:Session,split:Session}
 const descriptions = {
   backtest:'Revisions, fills and fees',
   overnight:selectCost ? 'Three cost levels, equity and drawdown' : 'Nine observations and drawdown',
   option_replay:'Call and put event histories',
   half_day:'Early close and later fills',
+  split:'Shares and cash across the split',
 }
 const marketNames = {US:'US market',HK:'Hong Kong market'}
 const status = {loading:'Checking report',missing:'Report missing or invalid',skipped:'Not run'}
