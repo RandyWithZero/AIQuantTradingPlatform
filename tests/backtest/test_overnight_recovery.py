@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from unittest.mock import patch
 
 import pytest
 
@@ -117,6 +118,20 @@ def test_conflicts_and_configuration(route):
         recovery.resume(route, checkpoint.replace(b'"fees":100', b'"fees":101'), ())
 
 
+def assert_rejected_before_suffix(route, state, *, cost=1, match="invalid|unexpected"):
+    payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
+    damaged = json.dumps([sha256(payload).hexdigest(), state]).encode()
+
+    def unexpected():
+        pytest.fail("read next session before validating both books")
+        yield from ()
+
+    with patch.object(micro, "estimate", wraps=micro.estimate) as estimate:
+        with pytest.raises(ValueError, match=match):
+            recovery.resume(route, damaged, unexpected(), cost=cost)
+        estimate.assert_not_called()
+
+
 @pytest.mark.parametrize("book", ["strategy", "hold"])
 @pytest.mark.parametrize("field", ["source_hash", "signal", "fees", "shares", "cash", "equity"])
 def test_corrupt_prefix_rejected_before_suffix(route, book, field):
@@ -130,15 +145,45 @@ def test_corrupt_prefix_rejected_before_suffix(route, book, field):
             p["equity"] += 1
     else:
         points[-1][field] = "bad" if field == "source_hash" else 1
-    payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
-    damaged = json.dumps([sha256(payload).hexdigest(), state]).encode()
+    assert_rejected_before_suffix(route, state)
 
-    def unexpected():
-        pytest.fail("read next session before validating both books")
-        yield from ()
 
-    with pytest.raises(ValueError, match="invalid|unexpected"):
-        recovery.resume(route, damaged, unexpected())
+@pytest.mark.parametrize("book", ["strategy", "hold"])
+@pytest.mark.parametrize("path", [
+    (1, "signal"), (3, "cash"), (3, "shares"), (3, "fees"), (3, "equity"),
+    (2, "trade", "shares"), (2, "trade", "price"), (2, "trade", "spread"),
+    (2, "trade", "slippage"), (2, "trade", "fee"), (2, "trade", "cash"),
+    (1, "basis", 0, "price"), (1, "basis", 0, "depth"), (1, "basis", 1, "revision"),
+])
+def test_equal_float_rejected_before_suffix(route, book, path):
+    _, state = json.loads(recovery.save_close(route))
+    record = state["books"][book]
+    for key in path[:-1]:
+        record = record[key]
+    field = path[-1]
+    record[field] = float(record[field])
+    assert_rejected_before_suffix(route, state, match="invalid session integer")
+
+
+@pytest.mark.parametrize("book", ["strategy", "hold"])
+def test_integer_zero_and_equal_booleans(route, book):
+    checkpoint = recovery.save_close(route, cost=0)
+    restored = recovery.resume(route, checkpoint, schedule(route)[4:], cost=0)[book]
+    first, _, purchase, _ = restored.points[:4]
+    for value in (first.shares, first.fees, purchase.fees, purchase.trade.spread,
+                  purchase.trade.slippage, purchase.trade.fee):
+        assert type(value) is int and value == 0
+
+    _, state = json.loads(checkpoint)
+    points = state["books"][book]
+    for record, field in ((points[0], "shares"), (points[0], "fees"), (points[2], "fees"),
+                          (points[2]["trade"], "spread"), (points[2]["trade"], "slippage"),
+                          (points[2]["trade"], "fee"), (points[1]["basis"][0], "revision")):
+        original = record[field]
+        assert type(original) is int and original in (0, 1)
+        record[field] = bool(original)
+        assert_rejected_before_suffix(route, state, cost=0, match="invalid session integer")
+        record[field] = original
 
 
 @pytest.mark.parametrize("missing", [False, True])

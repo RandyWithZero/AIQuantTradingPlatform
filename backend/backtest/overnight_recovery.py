@@ -40,6 +40,24 @@ def save_close(route, *, cost=1):
     return _encode([sha256(_encode(state)).hexdigest(), state])
 
 
+def _require_ints(record, *fields):
+    # Equality alone accepts 10.0 as 10 and False as 0.
+    if not isinstance(record, dict) or any(type(record.get(k)) is not int for k in fields):
+        raise ValueError("invalid session integer")
+
+
+def _checked_point(row):
+    """Check raw JSON numbers before decoding a fully marked Friday point."""
+    _require_ints(row, "cash", "shares", "fees", "equity")
+    if row["signal"] is not None:
+        _require_ints(row, "signal")
+    if row["trade"] is not None:
+        _require_ints(row["trade"], "shares", "price", "spread", "slippage", "fee", "cash")
+    for event in row["basis"]:
+        _require_ints(event, "price", "depth", "revision")
+    return _point(row)
+
+
 def _validate(route, cost, points):
     """Check the fixed purchase and last mark without estimating another fill."""
     friday = schedule(route)[:4]
@@ -80,7 +98,7 @@ def resume(route, checkpoint, events, *, cost=1):
         raise ValueError("wrong session or experiment")
     prefixes = {}
     for name in BOOKS:
-        points = tuple(_point(row) for row in state["books"][name])
+        points = tuple(_checked_point(row) for row in state["books"][name])
         _validate(route, cost, points)
         prefixes[name] = points
 
