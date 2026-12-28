@@ -24,8 +24,21 @@ for (const market of ['US','HK']) {
     }
   }
 }
+const invalidCloses = []
+for (const market of ['US','HK']) {
+  const modes = ['at','after','new-at','new-after']
+  if (market === 'HK') modes.push('afternoon')
+  for (const mode of modes) {
+    for (const field of ['reason','equity']) {
+      const books = field === 'reason' ? ['strategy','hold','both'] : ['strategy','hold']
+      for (const book of books) {
+        invalidCloses.push({market,mode,book,field,file:['close',market,mode,book,field].join('-')+'.html'})
+      }
+    }
+  }
+}
 const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file),
-  ...invalidEquities.map(c => c.file)]
+  ...invalidEquities.map(c => c.file),...invalidCloses.map(c => c.file)]
   .map(path => new URL(path,dist).href))
 const titles = {
   backtest:['股票回测','Stock backtest'],
@@ -257,19 +270,27 @@ async function suite(browser,width) {
       }
       assert.equal(await find('.window,.adjustment,[data-metric="raw"]').count(),0)
       assert.equal(await text('.scope time'),stock.close)
-      const closed = !['before','no-slot'].includes(mode)
+      const closed = ['at','after','new-at','new-after','afternoon'].includes(mode)
       assert.deepEqual(await cells('.observation .status'),closed ?
         [(english ? 'Session closed' : '已收市')+' · SESSION_CLOSED'] : [])
       for (const leg of legs) {
-        if (closed) assert.equal(leg.points[2].equity,'NA')
+        assert.equal(leg.points.length,mode === 'no-slot' ? 3 : 4)
+        for (const [i,p] of leg.points.entries()) {
+          const gap = closed && i === 2
+          assert.equal(p.reason,gap ? 'SESSION_CLOSED' : null)
+          assert.equal(p.equity === 'NA',gap)
+        }
         assert.equal(leg.points.at(-1).fill,null)
-        if (mode !== 'before') assert.equal(leg.points.at(-1).fees,'0.00')
+        if (mode === 'before') assert.notEqual(leg.points[2].fill,null)
+        else assert.ok(leg.points.every(p => p.fees === '0.00' && p.fill === null))
       }
       await layout()
     }
     const choose = mode => click('[data-case="'+mode+'"]')
     await open(market,kind,'ready')
+    assert.equal(cases[0],kind === 'half_day' ? 'before' : 'confirmed')
     await inspect(cases[0],en)
+    await capture([en ? 'en' : 'zh',market,kind,cases[0]].join('-'))
     for (const mode of cases.slice(1)) {
       await choose(mode)
       await inspect(mode,en)
@@ -394,6 +415,23 @@ async function suite(browser,width) {
     await back(market,kind,en)
   }
 
+  async function checkCloseFirstLoad({market,mode,book,field,file}) {
+    await page.goto(new URL(file+'#'+market+'/half_day',dist).href)
+    const before = requests
+    const raw = await text('script#half_day')
+    assert.equal(JSON.parse(await text('script#plan')).half_day,createHash('sha256').update(raw).digest('hex'))
+    const report = JSON.parse(raw)
+    const pair = report.markets[market+'-S'].scenarios[mode]
+    const names = book === 'both' ? ['strategy','hold'] : [book]
+    for (const name of names) {
+      const point = pair[name].points[2]
+      assert.equal(point[field],field === 'reason' ? null : '0.00',file)
+      point[field] = field === 'reason' ? 'SESSION_CLOSED' : 'NA'
+    }
+    assert.deepEqual(report,originals.half_day,file)
+    await rejectedSession(file,before)
+  }
+
   async function checkSplitFirstLoad({market,book,mode,index,file}) {
     await page.goto(new URL(file+'#'+market+'/split',dist).href)
     const before = requests
@@ -408,6 +446,10 @@ async function suite(browser,width) {
     assert.equal(point(report).equity,recovered ? 'NA' : '0.00')
     point(report).equity = original.equity
     assert.deepEqual(report,originals.split)
+    await rejectedSession(file,before)
+  }
+
+  async function rejectedSession(file,before) {
     await find('[data-state=missing],[data-state=ready]').waitFor()
     assert.equal(await find('[data-state]').getAttribute('data-state'),'missing',file)
     const en = await find('html').getAttribute('lang') === 'en'
@@ -556,6 +598,7 @@ async function suite(browser,width) {
   }
   assert.equal(requests,skipped)
   for (const fixture of invalidGrids) await checkFirstLoad(fixture)
+  for (const fixture of invalidCloses) await checkCloseFirstLoad(fixture)
   for (const market of ['US','HK']) {
     for (const fixture of invalidEquities.filter(c => c.market === market)) await checkSplitFirstLoad(fixture)
     await checkSplitOriginal(market)

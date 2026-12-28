@@ -123,6 +123,24 @@ def invalid_grids(raw):
             yield f"extra-US-{tier}", report
 
 
+def invalid_closes(raw):
+    for market in ("US", "HK"):
+        modes = ["at", "after", "new-at", "new-after"]
+        if market == "HK":
+            modes.append("afternoon")
+        for mode in modes:
+            for book in ("strategy", "hold", "both"):
+                # Also remove both reasons together so column parity alone cannot pass.
+                fields = ("reason",) if book == "both" else ("reason", "equity")
+                names = ("strategy", "hold") if book == "both" else (book,)
+                for field in fields:
+                    report = json.loads(raw)
+                    pair = report["markets"][market + "-S"]["scenarios"][mode]
+                    for name in names:
+                        pair[name]["points"][2][field] = None if field == "reason" else "0.00"
+                    yield f"close-{market}-{mode}-{book}-{field}", report
+
+
 def invalid_equities(raw):
     # Change one cell only, including the first recovered mark after a late notice.
     for market in ("US", "HK"):
@@ -143,7 +161,8 @@ if __name__ == "__main__":
         out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
-    for kind, fixtures in (("overnight", invalid_grids), ("split", invalid_equities)):
+    for kind, fixtures in (("overnight", invalid_grids), ("split", invalid_equities),
+                           ("half_day", invalid_closes)):
         for name, report in fixtures(data[kind]):
             payload = json.dumps(report, allow_nan=False).replace("<", "\\u003c")
             with (WEB / "dist" / (name + ".html")).open("x", encoding="utf-8") as out:

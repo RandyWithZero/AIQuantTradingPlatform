@@ -59,6 +59,13 @@ const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d
 const amount = value => typeof value === 'string' && /^-?\d+\.\d\d$/.test(value)
 const optional = value => value === 'NA' || amount(value)
 
+function validHalfDay(p,mode,i) {
+  // #43 schedules the close probe at index 2. In no-slot this is the later open.
+  const closed = i === 2 && mode !== 'before' && mode !== 'no-slot'
+  return closed ? p.reason === 'SESSION_CLOSED' && p.equity === 'NA'
+    : p.reason === null && amount(p.equity)
+}
+
 function validSplit(p,ref,route,mode,i) {
   // The pinned tape goes ex-split at point five. A late notice first
   // applies at point six and never restores the opening valuation.
@@ -96,7 +103,7 @@ function validSession(report,product) {
               !(p.target === null || Number.isInteger(p.target)) ||
               !(p.fill === null || typeof p.fill === 'string' && /^[+-]\d+@\d+\.\d\d$/.test(p.fill)) ||
               p.reason !== ref.reason ||
-              (split ? !validSplit(p,ref,route,mode,i) : ![null,'SESSION_CLOSED'].includes(p.reason))) return false
+              (split ? !validSplit(p,ref,route,mode,i) : !validHalfDay(p,mode,i))) return false
         }
       }
     }
