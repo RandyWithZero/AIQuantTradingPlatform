@@ -111,7 +111,7 @@ def _probe(db, origin, ctx, call, request, waiting, phase, baseline):
            reservation=origin.keys.reservation_id, reserved_cents=10000)
 
 
-def _exercise(db, ctx, vectors, root, case, missing):
+def _exercise(db, ctx, vectors, root, case, missing, *, prepare=_other, probe=_probe):
     data = q.INPUT.read_bytes()
     assert sha256(data).hexdigest() == q.CHECKSUM
     qa = json.loads(data)
@@ -127,11 +127,11 @@ def _exercise(db, ctx, vectors, root, case, missing):
         waiting = ack._waiting(pipe, process, origin, call, case)
         baseline = _unchanged(db, origin, ctx, call)
         counters = gateway.counters("oms")
-        request = _other(origin, ctx, call)
+        request = prepare(origin, ctx, call)
         # The recovering OMS is waiting for its original checkpoint. No sleep,
         # replacement source, new CLAIM or committed freeze can decide the race.
         assert process.is_alive()
-        _probe(db, origin, ctx, call, request, waiting, "BEFORE_RECOVER", baseline)
+        probe(db, origin, ctx, call, request, waiting, "BEFORE_RECOVER", baseline)
         assert process.is_alive()
         ack._check_venue(gateway, call, case, first)
         assert gateway.counters("oms") == counters
@@ -157,7 +157,7 @@ def _exercise(db, ctx, vectors, root, case, missing):
             assert not original.exists() and os.path.samestat(saved.stat(), identity)
         process.join(30)
         assert process.exitcode == 0
-        _probe(db, origin, ctx, call, request, waiting, "AFTER_" + missing, baseline)
+        probe(db, origin, ctx, call, request, waiting, "AFTER_" + missing, baseline)
         if missing != "handoff":
             # Only restore the same file for observation after both processes
             # have exited. No recovery, query, reissue or submit follows.

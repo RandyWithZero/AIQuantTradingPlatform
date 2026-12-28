@@ -20,6 +20,10 @@ _BAD = (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowErr
         PermissionError, ConnectionError, TimeoutError)
 
 
+class _OtherOrder(Exception):
+    """Leave the other order's audit prefix untouched on admission failure."""
+
+
 def _request(original):
     r = original["request"]
     return Request(r["route"], r["intent_id"], r["key"], r["expires_at"], r["quote"].encode())
@@ -142,9 +146,20 @@ class Orders:
 
     @_resolve_disconnect
     def intake(self, request):
+        try:
+            return self._intake(request)
+        except _OtherOrder:
+            return "ACCOUNT_BUSY"
+
+    def _intake(self, request):
         with self._locked(self.db, "T1") as tx:
             if tx is None:
                 return "HISTORY_DAMAGED"
+            # The v1 writer owns this single-order account. Its work and
+            # attempt have a different layout. Never interpret them as an
+            # orphan or append a competing T1 to its recovery history.
+            if "originals" in tx.facts and "origin" not in tx.facts:
+                raise _OtherOrder
             try:
                 self._validate_input(request)
                 body = request.body()
