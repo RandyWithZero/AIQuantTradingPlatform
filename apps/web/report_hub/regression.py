@@ -123,13 +123,28 @@ def invalid_grids(raw):
             yield f"extra-US-{tier}", report
 
 
+def invalid_equities(raw):
+    # Change one cell only, including the first recovered mark after a late notice.
+    for market in ("US", "HK"):
+        for book in ("strategy", "hold"):
+            for mode, indices in (("missing", range(4, 8)), ("late", (4, 5))):
+                for index in indices:
+                    report = json.loads(raw)
+                    pair = report["markets"][market + "-S"]["scenarios"][mode]
+                    point = pair[book]["points"][index]
+                    recovered = mode == "late" and index == 5
+                    point["equity"] = "NA" if recovered else "0.00"
+                    yield f"equity-{market}-{book}-{mode}-{index}", report
+
+
 if __name__ == "__main__":
     # Browser negative control. Exercise the real skip path with no new inputs.
     with (WEB / "dist/skipped.html").open("x", encoding="utf-8") as out:
         out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
-    for name, report in invalid_grids(data["overnight"]):
-        payload = json.dumps(report, allow_nan=False).replace("<", "\\u003c")
-        with (WEB / "dist" / (name + ".html")).open("x", encoding="utf-8") as out:
-            out.write(document({**data, "overnight": payload}))
+    for kind, fixtures in (("overnight", invalid_grids), ("split", invalid_equities)):
+        for name, report in fixtures(data[kind]):
+            payload = json.dumps(report, allow_nan=False).replace("<", "\\u003c")
+            with (WEB / "dist" / (name + ".html")).open("x", encoding="utf-8") as out:
+                out.write(document({**data, kind: payload}))

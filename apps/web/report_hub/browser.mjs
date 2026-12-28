@@ -14,7 +14,18 @@ const invalidGrids = ['US','HK'].flatMap(market => ['full','gap'].map(mode =>
 if (costs) {
   for (const tier of [0,1,2]) invalidGrids.push({market:'US',mode:'gap',tier,file:'extra-US-'+tier+'.html'})
 }
-const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file)]
+const invalidEquities = []
+for (const market of ['US','HK']) {
+  for (const book of ['strategy','hold']) {
+    for (const [mode,indices] of [['missing',[4,5,6,7]],['late',[4,5]]]) {
+      for (const index of indices) {
+        invalidEquities.push({market,book,mode,index,file:['equity',market,book,mode,index].join('-')+'.html'})
+      }
+    }
+  }
+}
+const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file),
+  ...invalidEquities.map(c => c.file)]
   .map(path => new URL(path,dist).href))
 const titles = {
   backtest:['股票回测','Stock backtest'],
@@ -383,6 +394,54 @@ async function suite(browser,width) {
     await back(market,kind,en)
   }
 
+  async function checkSplitFirstLoad({market,book,mode,index,file}) {
+    await page.goto(new URL(file+'#'+market+'/split',dist).href)
+    const before = requests
+    const raw = await text('script#split')
+    assert.equal(JSON.parse(await text('script#plan')).split,createHash('sha256').update(raw).digest('hex'))
+    const report = JSON.parse(raw)
+    const point = data => data.markets[market+'-S'].scenarios[mode][book].points[index]
+    const original = point(originals.split)
+    const recovered = mode === 'late' && index === 5
+    assert.equal(original.reason,recovered ? null : 'SPLIT_UNCONFIRMED')
+    assert.equal(original.equity === 'NA',!recovered)
+    assert.equal(point(report).equity,recovered ? 'NA' : '0.00')
+    point(report).equity = original.equity
+    assert.deepEqual(report,originals.split)
+    await find('[data-state=missing],[data-state=ready]').waitFor()
+    assert.equal(await find('[data-state]').getAttribute('data-state'),'missing',file)
+    const en = await find('html').getAttribute('lang') === 'en'
+    await empty(en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await language(!en)
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    assert.equal(requests,before)
+  }
+
+  async function checkSplitOriginal(market) {
+    await page.goto(new URL('index.html#'+market+'/split',dist).href)
+    await find('[data-state=ready] section[id="'+market+'-S"]').waitFor()
+    const scenarios = originals.split.markets[market+'-S'].scenarios
+    for (const mode of ['missing','late']) {
+      await click('[data-case="'+mode+'"]')
+      await find('[data-case="'+mode+'"][aria-pressed=true]').waitFor()
+      const {strategy,hold} = scenarios[mode]
+      const row = (i,key) => cells('[data-event="'+strategy.points[i].id+'"] [data-metric="'+key+'"] td')
+      const en = await find('html').getAttribute('lang') === 'en'
+      await splitWindow([strategy,hold],mode,en)
+      assert.deepEqual(await row(0,'fees'),['0.00','0.00'])
+      assert.deepEqual(await row(4,'equity'),['NA','NA'])
+      assert.deepEqual(await row(5,'target'),[mode === 'late' ? '0' : '—','—'])
+      for (const i of [5,6,7]) {
+        const expected = [strategy,hold].map(leg => leg.points[i].equity)
+        for (const value of expected) assert.equal(value === 'NA',mode === 'missing')
+        assert.deepEqual(await row(i,'equity'),expected)
+      }
+      await layout()
+    }
+  }
+
   async function checkFirstLoad({market,mode,tier,file}) {
     await page.goto(new URL(file+'#'+market+'/overnight',dist).href)
     const before = requests
@@ -497,6 +556,10 @@ async function suite(browser,width) {
   }
   assert.equal(requests,skipped)
   for (const fixture of invalidGrids) await checkFirstLoad(fixture)
+  for (const market of ['US','HK']) {
+    for (const fixture of invalidEquities.filter(c => c.market === market)) await checkSplitFirstLoad(fixture)
+    await checkSplitOriginal(market)
+  }
   await context.close()
   assert.deepEqual(errors,[])
 }

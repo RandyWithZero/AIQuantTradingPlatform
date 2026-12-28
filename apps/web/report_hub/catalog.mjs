@@ -59,7 +59,12 @@ const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d
 const amount = value => typeof value === 'string' && /^-?\d+\.\d\d$/.test(value)
 const optional = value => value === 'NA' || amount(value)
 
-function validSplit(p,ref,route) {
+function validSplit(p,ref,route,mode,i) {
+  // The pinned tape goes ex-split at point five. A late notice first
+  // applies at point six and never restores the opening valuation.
+  const unconfirmed = (mode === 'missing' && i >= 4) || (mode === 'late' && i === 4)
+  if (p.reason !== (unconfirmed ? 'SPLIT_UNCONFIRMED' : null) ||
+      (p.equity === 'NA') !== unconfirmed) return false
   return optional(p.raw) && optional(p.unitCost) && Array.isArray(p.research) &&
     p.research.length <= 2 && p.research.every(amount) &&
     (p.notice === null || p.notice === route+'-split-1') && p.notice === ref.notice &&
@@ -90,8 +95,8 @@ function validSession(report,product) {
               !optional(p.equity) || !Number.isInteger(p.shares) ||
               !(p.target === null || Number.isInteger(p.target)) ||
               !(p.fill === null || typeof p.fill === 'string' && /^[+-]\d+@\d+\.\d\d$/.test(p.fill)) ||
-              p.reason !== ref.reason || ![null,split ? 'SPLIT_UNCONFIRMED' : 'SESSION_CLOSED'].includes(p.reason) ||
-              (split && !validSplit(p,ref,route))) return false
+              p.reason !== ref.reason ||
+              (split ? !validSplit(p,ref,route,mode,i) : ![null,'SESSION_CLOSED'].includes(p.reason))) return false
         }
       }
     }
