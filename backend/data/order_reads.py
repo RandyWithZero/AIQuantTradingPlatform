@@ -30,10 +30,29 @@ def initialize(conn):
                 request_id uuid NOT NULL DEFAULT gen_random_uuid(),
                 PRIMARY KEY (environment, account_id, request_id),
                 UNIQUE (environment, account_id, xid, ordinal),
+                UNIQUE (environment, account_id, xid, viewer_ref, request_id),
                 CHECK ((ordinal = 1 AND action = 'pending' AND intent_hash IS NULL)
                     OR (ordinal = 2 AND action = 'replay' AND intent_hash IS NOT NULL))
             );
             CREATE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON qa03_order_read_audit
+                FOR EACH STATEMENT EXECUTE FUNCTION data01.reject_change();
+            CREATE TABLE qa03_order_read_parent (
+                environment text NOT NULL, account_id text NOT NULL,
+                xid text NOT NULL DEFAULT pg_current_xact_id()::text,
+                viewer_ref uuid NOT NULL,
+                action text NOT NULL CHECK (action = 'read_orders_B'),
+                result text NOT NULL CHECK (result = 'FORBIDDEN'),
+                pending_id uuid NOT NULL, replay_id uuid NOT NULL,
+                request_id uuid NOT NULL DEFAULT gen_random_uuid(),
+                PRIMARY KEY (environment, account_id, request_id),
+                UNIQUE (environment, account_id, xid),
+                CHECK (pending_id <> replay_id AND request_id NOT IN (pending_id, replay_id, viewer_ref)),
+                FOREIGN KEY (environment, account_id, xid, viewer_ref, pending_id)
+                    REFERENCES qa03_order_read_audit (environment, account_id, xid, viewer_ref, request_id),
+                FOREIGN KEY (environment, account_id, xid, viewer_ref, replay_id)
+                    REFERENCES qa03_order_read_audit (environment, account_id, xid, viewer_ref, request_id)
+            );
+            CREATE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON qa03_order_read_parent
                 FOR EACH STATEMENT EXECUTE FUNCTION data01.reject_change()
         """)
 
@@ -62,7 +81,15 @@ class Denials:
     _intent_hash: str = field(repr=False)
     origin: tuple
     viewer_ref: UUID = field(default_factory=uuid4, init=False)
+    # Original RETURNING rows in write order: pending, replay, then their parent.
     _rows: list = field(default_factory=list, init=False, repr=False)
+
+    def _retain(self, row, expected):
+        request_id = row[-1]
+        if (row[:-1] != expected or type(request_id) is not UUID or not request_id.int
+                or request_id in (self.viewer_ref, *self.request_ids)):
+            raise RuntimeError("ORDER_READ_AUDIT")
+        self._rows.append(row)
 
     def _check(self, conn, viewer, scope, action, intent):
         _check_viewer(viewer)
@@ -91,30 +118,48 @@ class Denials:
                 FROM pg_stat_activity WHERE pid=pg_backend_pid()
                 RETURNING *
             """, (*actor, *call)).fetchall()
-            if row[:-1] != (*actor, *self.origin, *call) or type(row[-1]) is not UUID:
-                raise RuntimeError("ORDER_READ_AUDIT")
-            self._rows.append(row)
+            self._retain(row, (*actor, *self.origin, *call))
+            if ordinal == 2:
+                # Only both actual denials can produce the action receipt.
+                parent, = conn.execute("""
+                    INSERT INTO qa03_order_read_parent
+                        (environment,account_id,viewer_ref,action,result,pending_id,replay_id)
+                    VALUES (%s,%s,%s,'read_orders_B','FORBIDDEN',%s,%s)
+                    RETURNING *
+                """, (*SCOPE, self.viewer_ref, *self.request_ids)).fetchall()
+                self._retain(parent, (*SCOPE, self.origin[3], self.viewer_ref, "read_orders_B",
+                                      "FORBIDDEN", *self.request_ids))
             raise
 
     @property
     def request_ids(self):
-        return tuple(row[-1] for row in self._rows)
+        return tuple(row[-1] for row in self._rows[:2])
+
+    @property
+    def parent_id(self):
+        return self._rows[2][-1] if len(self._rows) == 3 else None
 
     def verify(self, reader):
         """Compare original RETURNING evidence on a different backend after commit."""
-        _, pid, _, xid = self.origin
-        if reader.info.backend_pid == pid or len(self._rows) != 2:
+        if reader.info.backend_pid == self.origin[1] or self.parent_id is None:
             raise RuntimeError("ORDER_READ_EVIDENCE")
+        self._verify_rows(reader, "committed")
+        return self.request_ids
+
+    def _verify_rows(self, reader, status):
+        xid = self.origin[3]
         rows = reader.execute("""
-            SELECT a.*, a.xmin::text, pg_xact_status(a.xid::xid8)
+            SELECT a.*, p.*, a.xmin::text, p.xmin::text, pg_xact_status(a.xid::xid8)
             FROM qa03_order_read_audit a
+            JOIN qa03_order_read_parent p USING (environment, account_id, xid, viewer_ref)
             WHERE environment=%s AND account_id=%s AND xid=%s
               AND datid=(SELECT oid FROM pg_database WHERE datname=current_database())
             ORDER BY ordinal
         """, (*SCOPE, xid)).fetchall()
-        if rows != [(*r, str(int(xid) & 0xffffffff), "committed") for r in self._rows]:
+        xmin = str(int(xid) & 0xffffffff)
+        pending, replay, parent = self._rows
+        if rows != [(*r, *parent, xmin, xmin, status) for r in (pending, replay)]:
             raise RuntimeError("ORDER_READ_EVIDENCE")
-        return self.request_ids
 
 
 @contextmanager
@@ -126,5 +171,7 @@ def denials(conn, viewer, original):
     with conn.transaction():
         pair = Denials(conn, viewer, sha256(original).hexdigest(), _origin(conn))
         yield pair
-        if len(set(pair.request_ids)) != 2 or _origin(conn) != pair.origin:
+        if pair.parent_id is None or _origin(conn) != pair.origin:
             raise RuntimeError("ORDER_READ_INCOMPLETE")
+        # A rolled-back savepoint can leave RETURNING values in memory.
+        pair._verify_rows(conn, "in progress")
