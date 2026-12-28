@@ -1,6 +1,7 @@
 """S15/S16. One fresh QA-03 database, source directory and original I per node."""
 
 import json
+import sys
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -21,7 +22,7 @@ from tests.acceptance.simulator import qa03_s06 as workers
 from tests.acceptance.simulator import qa03_s07_s08 as ack
 from tests.acceptance.simulator import qa03_v1 as q
 from tests.acceptance.simulator.qa03_s13_s14 import _anchor, _fixture
-from tests.acceptance.simulator.qa03_s16_evidence import Evidence, STEPS
+from tests.acceptance.simulator.qa03_s16_evidence import Evidence, PRECHECKS, STEPS
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
 from tests.oms.conftest import connect
 from tests.risk.conftest import ctx, vectors  # noqa: F401
@@ -409,7 +410,6 @@ def _after(origin, ctx, pair, lease, root, directory, before, xid, missing, proo
 
 def _expiry(db, ctx, vectors, tmp_path, missing):
     from tests.core.qa03_unclaimed import BatchWindow
-    from tests.simulator.qa03_unclaimed import SourceWindow
 
     root = tmp_path / "only-source" / "gateway"
     root.parent.mkdir()
@@ -424,25 +424,28 @@ def _expiry(db, ctx, vectors, tmp_path, missing):
     # An original 90s synthetic lease on T1, never a renewal of the default 30s lease.
     lease = replace(q.LEASE, expires_at=sim.timestamp(90000))
     oracle = fixture["oracles"][variant["oracle"]]
-    source = SourceWindow(db, origin, root, fixture)
-    window = BatchWindow(db, origin)
-    batches = window.observe(origin, "INITIAL", revision=0)
-    assert type(batches) is int and batches == 0
-    pair = _intake(db, root, origin, ctx, None, oracle, lease, window=window, source=source)
-    source.observe(origin, "H2")
-    now = variant["now"]
-    observed = _tick(ctx, now, now, "s16-h2")
-    if missing:
-        observed = replace(observed, frozen=None)
-    with db.transaction():
-        quotes.store(db, SCOPE, observed.quote)
-    with connect(origin.schema) as reader, reader.transaction():
-        before = _ready(store.committed(reader), origin, ctx, pair, lease, root, directory, window)
-        q.emit("H2_READY", anchor=_anchor(reader), clock=now, original_lease=asdict(lease),
-               t1=pair[1], received=pair[2], reservation=asdict(pair[0].reservation))
     proof = Evidence(fixture["oracles"]["held_ready"], oracle, origin.keys.reservation_id)
-    stage = "denied"
+    stage = "INITIAL"
     try:
+        source = proof.open_source(db, origin, root, fixture)
+        window = BatchWindow(db, origin)
+        batches = window.observe(origin, "INITIAL", revision=0)
+        assert type(batches) is int and batches == 0
+        stage = "T1_PENDING"
+        pair = _intake(db, root, origin, ctx, None, oracle, lease, window=window, source=source)
+        stage = "H2"
+        source.observe(origin, stage)
+        now = variant["now"]
+        observed = _tick(ctx, now, now, "s16-h2")
+        if missing:
+            observed = replace(observed, frozen=None)
+        with db.transaction():
+            quotes.store(db, SCOPE, observed.quote)
+        with connect(origin.schema) as reader, reader.transaction():
+            before = _ready(store.committed(reader), origin, ctx, pair, lease, root, directory, window)
+            q.emit("H2_READY", anchor=_anchor(reader), clock=now, original_lease=asdict(lease),
+                   t1=pair[1], received=pair[2], reservation=asdict(pair[0].reservation))
+        stage = "denied"
         xid = _cleanup(db, origin, ctx, pair, lease, root, directory, before, observed, proof, window, source)
         proof.retain(stage, "verified", True)
         args = (origin, ctx, pair, lease, root, directory, before, xid, missing, proof, window, source)
@@ -452,12 +455,13 @@ def _expiry(db, ctx, vectors, tmp_path, missing):
         stage = "reread"
         reread, second = _after(*args, stage)
         assert first != second and reread == closed
-        assert [name for name, _ in source.history] == ["INITIAL", "T1_PENDING", "H2", "BEFORE_CONFIRM", *STEPS]
+        assert tuple(name for name, _ in source.history) == PRECHECKS + STEPS
         proof.retain(stage, "verified", True)
     except Exception as error:
-        if isinstance(error, AssertionError) or error.args == ("HISTORY_DAMAGED",):
-            proof.failures.append(stage + ".invariant")
-        proof.gaps.append(f"{stage}.{type(error).__name__}")
+        if error is not proof.source_error:
+            if isinstance(error, AssertionError) or error.args == ("HISTORY_DAMAGED",):
+                proof.failures.append(stage + ".invariant")
+            proof.gaps.append(f"{stage}.{type(error).__name__}")
         result = proof.report()
         error.add_note(str(result))
         try:
@@ -477,6 +481,85 @@ def test_s16_expired_ready_release_once(db, ctx, vectors, tmp_path):
 
 def test_s16_expired_ready_missing_freeze(db, ctx, vectors, tmp_path):
     _expiry(db, ctx, vectors, tmp_path, True)
+
+
+@pytest.mark.parametrize("missing,stage,positive", [
+    pytest.param(held, point, entered, id=f"{branch}-{point}-{fault}")
+    for held, branch in ((False, "release"), (True, "held"))
+    for point in PRECHECKS
+    for entered, fault in ((True, "entered"), (False, "gap"))
+])
+def test_s16_source_output_loss(db, ctx, vectors, tmp_path, monkeypatch, missing, stage, positive):
+    """Fault controls through _expiry. A seeded log frame is not a real submission."""
+    from backend.simulator.source import _append_log, _transaction
+    from tests.simulator import qa03_unclaimed as bridge
+
+    read, emit = bridge.read_ready, q.emit
+    error = OSError("S16_SOURCE_OUTPUT_LOST")
+    reads, reports, forbidden = [], [], []
+    index = PRECHECKS.index(stage)
+
+    def observe(pin, *args, **kwargs):
+        if len(reads) == index:
+            entries = pin.root / "entries"
+            if positive:
+                # Exercise #87's actual registered reader, without a T2 or gateway.
+                key = pin.key("C")
+                with _transaction(entries, "rw") as conn:
+                    _append_log(conn, key, 1, digest(key), b"ENTERED")
+            else:
+                head = entries / "checkpoint.db"
+                head.rename(head.with_suffix(".held"))
+        reads.append(pin)
+        return read(pin, *args, **kwargs)
+
+    def output(step, **fields):
+        if step == "S16_SOURCE":
+            reports.append(fields)
+            if fields["stage"] == stage:
+                raise error
+        return emit(step, s16_output_control=(stage, "entered" if positive else "gap"), **fields)
+
+    def trace(frame, event, value):
+        if event == "call" and (frame.f_code is confirm_expired.__code__ or
+                                (frame.f_code is store.Locked.add.__code__ and frame.f_locals["kind"] == "release")):
+            forbidden.append(frame.f_code.co_name)
+
+    monkeypatch.setattr(bridge, "read_ready", observe)
+    monkeypatch.setattr(q, "emit", output)
+    assert sys.getprofile() is None
+    sys.setprofile(trace)
+    try:
+        with pytest.raises(AssertionError if positive else RuntimeError) as stopped:
+            _expiry(db, ctx, vectors, tmp_path, missing)
+        assert sys.getprofile() is trace
+    finally:
+        if sys.getprofile() is trace:
+            sys.setprofile(None)
+
+    assert stopped.value.__cause__ is error and not forbidden
+    assert len(reads) == index + 1 and all(pin is reads[0] for pin in reads)
+    assert tuple(row["stage"] for row in reports) == PRECHECKS[:index + 1]
+    assert reports[-1]["intact"] is True and reports[-1]["run"] == reads[0].run
+    code, result = stopped.value.args
+    verdict = "FAIL" if positive else "BLOCKED"
+    assert code == verdict + ":S16_H2" and result["business"] == verdict
+    assert result["violations"] == ([stage + ".C"] if positive else [])
+    assert {stage + ".source_output", stage + ".source.OSError"} <= set(result["missing"])
+    sample = result["interrupted_source"][stage]
+    assert sample == {key: value for key, value in reports[-1].items() if key not in ("intact", "stage")}
+    assert sample["submissions"] == 0 and sample["writer"] is False
+    if positive:
+        assert sample["calls"] == sample["entries"]["revision"] == 1
+    else:
+        assert sample["calls"] is sample["entries"] is None and stage + ".C" in result["missing"]
+
+    # Check only the committed OMS prefix. Never repeat the failed observation.
+    with db.transaction():
+        tx = store.committed(db)
+        assert (tx.revision, tx.state["status"], tx.state["reserved"]) == (
+            (0, "EMPTY", 0), (1, "PENDING", 10000), (2, "READY", 10000), (2, "READY", 10000))[index]
+        assert not {"release", "attempt", "consumed_by", "qa03_spend"}.intersection(tx.facts)
 
 
 def _grade_example(*, released=False, omit=(), changes=None):
