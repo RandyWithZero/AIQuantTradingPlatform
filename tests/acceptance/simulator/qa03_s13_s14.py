@@ -11,8 +11,8 @@ from backend.core.contracts import Acceptance, SCOPE, SOURCE, decode, digest
 from backend.core.ledger import Ledger
 from backend.data import outbox
 from backend.oms import store
-from backend.oms.qa03_terminal import confirm_rejected, freeze
-from backend.risk.model import Keys
+from backend.oms.qa03_terminal import confirm_rejected, freeze, require_sealed_history
+from backend.risk.model import Inputs, Keys
 from backend.simulator import evidence as sim
 from backend.simulator.gateway import Gateway
 from backend.simulator.proof import project
@@ -23,12 +23,13 @@ from tests.acceptance.simulator import qa03_v1 as q
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
 from tests.oms.conftest import connect
 from tests.risk.conftest import ctx, vectors  # noqa: F401
+from tests.simulator.conftest import inputs, qa  # noqa: F401
 
 
 @dataclass(frozen=True)
 class Run:
     origin: recovery.Origin
-    ctx: object
+    ctx: Inputs
     call: ack.Call
     gateway: Gateway
     local: sim.Local
@@ -45,17 +46,17 @@ class Run:
 def _fixture(case):
     raw = q.INPUT.read_bytes()
     assert sha256(raw).hexdigest() == q.CHECKSUM
-    qa = json.loads(raw)
-    scenario, = (s for s in qa["scenarios"] if s["id"] == case)
+    fixture = json.loads(raw)
+    scenario, = (s for s in fixture["scenarios"] if s["id"] == case)
     assert scenario["input"] == "I"
-    assert qa["initial_state"]["cash"] == "1000.00" and qa["initial_state"]["positions"] == {"SYNTH": "0"}
-    return qa, scenario
+    assert fixture["initial_state"]["cash"] == "1000.00" and fixture["initial_state"]["positions"] == {"SYNTH": "0"}
+    return fixture, scenario
 
 
-def _start(db, ctx, vectors, root, qa, fault, resolve=q.SESSIONS.get):
+def _start(db, ctx, vectors, root, fixture, fault, resolve=q.SESSIONS.get):
     assert not ctx.portfolio.outstanding
     assert (ctx.portfolio.cash_cents, ctx.portfolio.shares, ctx.portfolio.reserved_cents) == (100000, 0, 0)
-    raw, ctx = q.project(qa, ctx, vectors)
+    raw, ctx = q.project(fixture, ctx, vectors)
     database = recovery._database(db)
     origin = recovery.Origin(database[3], database, recovery._empty(db, root), raw,
                              Keys(*(str(uuid4()) for _ in range(4))))
@@ -211,12 +212,12 @@ def _confirm(db, run, held, first, proof, cut):
 
 @pytest.mark.parametrize("missing", [False, True], ids=["complete", "missing_fills_page"])
 def test_s13_duplicate_reject_h7_release_once(db, ctx, vectors, tmp_path, missing):
-    qa, case = _fixture("S13")
+    fixture, case = _fixture("S13")
     assert case["actions"] == ["submit", "reject", "repeat_reject", "H7_confirm_rejected", "reread"]
-    run = _start(db, ctx, vectors, tmp_path / "S13", qa, "REJECT")
+    run = _start(db, ctx, vectors, tmp_path / "S13", fixture, "REJECT")
     call = run.call
     first = call.read()
-    held = _rejection_reports(run, first, qa["initial_state"]["cash"])
+    held = _rejection_reports(run, first, fixture["initial_state"]["cash"])
     proof = run.gateway.query("oms", call.ref, held[1], omit_page=2 if missing else None)
     cut = call.read(first.checkpoint)
     assert cut.checkpoint.revision == 2 and cut.records[:-1] == first.records
@@ -238,7 +239,165 @@ def test_s13_duplicate_reject_h7_release_once(db, ctx, vectors, tmp_path, missin
     original = _released(run, proof, cut, xid, held)
     again = run.gateway.reread("oms", call.ref, 9)
     assert again == proof and _released(run, again, cut, xid, held) == original
-    assert qa["oracles"][case["oracle"]] == dict(calls=1, submissions=1, ledger_business_events=0,
-                                                cash="1000.00", position="0", reserved="0.00", releases=1)
+    assert fixture["oracles"][case["oracle"]] == dict(
+        calls=1, submissions=1, ledger_business_events=0, cash="1000.00", position="0", reserved="0.00", releases=1)
     q.emit("S13_RELEASE", ref=call.ref, key=run.origin.keys.reservation_id,
            proof=digest(asdict(again)), xid=xid, anchor=original[0], counters=original[2])
+
+
+def _second(fixture, origin):
+    spec = fixture["intent_J"]
+    assert spec == dict(copy="I", idempotency_key="qa-sim-a-j-002", authorization_alias="A2")
+    event = json.loads(origin.raw)
+    event["event_id"] = str(uuid4())
+    body = event["payload"]
+    body.update(intent_id=str(uuid4()), idempotency_key=spec["idempotency_key"])
+    body.pop("intent_hash")
+    body["intent_hash"] = digest(dict(environment=SCOPE[0], account_id=SCOPE[1], payload=body))
+    raw = q.wire(event)
+    assert outbox.canonical_intent(decode(raw, "OrderIntent")) == body
+    keys = Keys(*(str(uuid4()) for _ in range(4)))
+    assert set(asdict(keys).values()).isdisjoint(asdict(origin.keys).values())
+    return raw, keys
+
+
+def _challenge(db, run, anchor, status, now, second):
+    """Both keys on I must replay. J must reach the actual frozen account check."""
+    origin, call = run.origin, run.call
+    with db.transaction():
+        tx = store.committed(db)
+        assert _held(tx, run, anchor[1], status) == anchor and tx.state["last_time"] == now
+        portfolio = replace(run.ctx.portfolio, reserved_cents=tx.state["reserved"],
+                            outstanding=(replace(call.plan.reservation, state=tx.state["status"]),))
+        current = replace(run.ctx, portfolio=portfolio, now=now, frozen=tx.state["frozen"])
+        replay = q.propose(db, origin.raw, current, origin.keys)
+        assert replay.verdict.reasons == ("REPLAY",) and replay.replay_id == call.ref
+        assert replay.decision is replay.issuance is replay.reservation is replay.binding_hash is None
+        assert q.wire(outbox.replay(db, SCOPE, json.loads(origin.raw))) == call.plan.decision
+    assert _read_hold(run, anchor[1], status) == anchor
+    raw, keys = second
+    identity = json.loads(raw)["payload"]
+    assert identity["intent_id"] != call.ref and identity["idempotency_key"] != call.source.attempt.key
+    attempts = []
+
+    def before(tx):
+        assert _held(tx, run, anchor[1], status) == anchor
+        seen = q.read_intake(tx.db, raw)
+        assert seen.by_key == seen.by_id == ()
+        attempts.append(workers._xid(tx.db))
+
+    with pytest.raises(ValueError) as denied:
+        q.issue(db, raw, current, keys, locked_check=before)
+    assert denied.value.args == ("ACCOUNT_FROZEN",)
+    xid, = attempts
+    assert recovery._status(db, xid) == "aborted" and _read_hold(run, anchor[1], status) == anchor
+    q.emit("FROZEN_J", now=now, status=status, replay=replay.replay_id, anchor=anchor,
+           request=identity, xid=xid, reason=denied.value.args, counters=run.counters())
+
+
+def test_s14_accepted_ack_lost_three_timeouts(db, ctx, vectors, tmp_path):
+    fixture, case = _fixture("S14")
+    branch, = (v for v in case["variants"] if v["branch"] == "accepted")
+    assert branch["actions"] == ["submit", "source_accept_I", "drop_ack"] + [
+        "timeout_H7", "replay_I", "attempt_new_J"] * 3
+    assert branch["timeout_ms"] == [0, 29999, 30000]
+    assert branch["states"] == ["UNKNOWN", "UNKNOWN", "NEEDS_REVIEW"]
+    run = _start(db, ctx, vectors, tmp_path / "accepted", fixture, "LOSE_ACK")
+    call, gateway = run.call, run.gateway
+    with pytest.raises(ConnectionError) as disconnected:
+        gateway.lookup("oms", call.ref)
+    assert disconnected.value.args == ("DISCONNECTED",)
+    first = call.read()
+    assert first.checkpoint.revision == 1 and len(first.records) == first.outcome.position == 7
+    assert first.outcome.state == "ACCEPTED" and first.outcome.ref == call.ref
+    cb, = first.callbacks
+    assert first.outcome.response == cb and cb.position == 7
+    assert decode(cb.raw, "ExecutionReport")["payload"]["status"] == "ACK"
+    streams = project(first.records, 10)
+    assert streams["orders"] == [dict(ref=call.ref, order="O1", status="OPEN", status_at=None,
+                                      cumulative=0, leaves=10)]
+    assert streams["fills"] == [] and streams["balances"] == [["USD", "1000.00"]]
+    assert streams["positions"] == [["SYNTH", 0]]
+    second = _second(fixture, run.origin)
+    anchor = _read_hold(run)
+    for at, expected in zip(branch["timeout_ms"], branch["states"], strict=True):
+        now = sim.timestamp(at)
+        with store.locked(db, "RECOVER") as tx:
+            assert _held(tx, run, anchor[1]) == anchor
+            gateway.refresh("venue", run.local, replace(run.review, now=at, connected=True,
+                                                        frozen=tx.state["frozen"], unknown_since=0))
+            with pytest.raises(TimeoutError) as timeout:
+                gateway.query("oms", call.ref, tx.revision, timeout=True)
+            assert timeout.value.args == ("H7_TIMEOUT",)
+            assert gateway.lookup("oms", call.ref) == first.outcome
+            assert call.read(first.checkpoint) == first
+            assert freeze(tx, now) == expected
+        anchor = _read_hold(run, anchor[1] + 1, expected)
+        _challenge(db, run, anchor, expected, now, second)
+        assert call.read(first.checkpoint) == first
+    assert fixture["oracles"][branch["oracle"]] == dict(
+        calls=1, submissions=1, ledger_business_events=0, cash="1000.00", position="0", reserved="100.00", releases=0)
+    q.emit("S14_PENDING", checkpoint=asdict(first.checkpoint), anchor=anchor, counters=run.counters())
+
+
+def _sealed_hold(db, run, anchor, snapshot, before, current, reason):
+    with pytest.raises(ValueError) as blocked:
+        with store.locked(db, "RECOVER") as tx:
+            assert _held(tx, run, 4) == anchor
+            fresh = run.call.read(before.checkpoint)
+            assert fresh == current
+            require_sealed_history(tx, run.call.source, run.gateway, snapshot, before, fresh)
+    assert blocked.value.args == (reason,)
+    assert _read_hold(run) == anchor
+    q.emit("SEALED_HOLD", reason=reason, watermark=snapshot.watermark, anchor=anchor)
+
+
+def test_s14_sealed_no_late_commit_holds(db, ctx, vectors, tmp_path, inputs):
+    """Negative control only. A hole in a transport copy cannot prove a late commit."""
+    fixture, case = _fixture("S14")
+    branch, = (v for v in case["variants"] if v["branch"] == "sealed_unaccepted")
+    assert branch["initial_committed"] == [2, 3] and branch["initial_watermark"] == 0
+    assert branch["actions"] == ["call_once", "seal_no_acceptance", "H7_gap", "replay_I",
+                                 "attempt_new_J", "commit_1", "reread_old", "read_new",
+                                 "recheck_under_lock", "reread"]
+    # Only the pre-existing simulator session resolver. Never import another test's ticket.
+    run = _start(db, ctx, vectors, tmp_path / "sealed", fixture, "BEFORE_ACCEPT", inputs["resolve"])
+    call, gateway = run.call, run.gateway
+    anchor = _read_hold(run)
+    with pytest.raises(ValueError) as pending:
+        call.read()
+    assert pending.value.args == ("SOURCE_UNDECIDED",)
+    assert gateway.lookup("oms", call.ref) is None and gateway.fence_reason("oms") == "UNKNOWN"
+    result = gateway.seal("recover", call.source.attempt)
+    sealed = call.read()
+    assert sealed.checkpoint.revision == 1 and sealed.outcome == result
+    assert result.state == "SEALED_UNACCEPTED" and result.position == branch["sealed_at"] == 2
+    assert result.order_id is result.response is None and sealed.callbacks == ()
+    assert [(r["position"], r["kind"]) for r in sealed.records] == [(1, "MARKER"), (2, "OUTCOME")]
+    assert _read_hold(run) == anchor
+    # Keep this as an explicit counterexample: position 1 is ALREADY durable.
+    old = gateway.query("oms", call.ref, anchor[1], omit_position=1)
+    cut = call.read(sealed.checkpoint)
+    assert cut.records[:-1] == sealed.records and cut.callbacks == () and cut.outcome == result
+    assert cut.checkpoint.revision == 2 and cut.records[-1]["kind"] == "BARRIER"
+    assert [r["position"] for r in cut.records] == [1, 2, 3]
+    assert old.records == list(cut.records[1:]) and old.watermark == 0
+    assert gateway.complete("oms", call.ref, old, anchor[1]) is False
+    _sealed_hold(db, run, anchor, old, sealed, cut, "H7_INCOMPLETE")
+    _challenge(db, run, anchor, "UNKNOWN", run.ctx.now, _second(fixture, run.origin))
+    full = gateway.reread("oms", call.ref, branch["barrier"])
+    with db.transaction():
+        tx = store.committed(db)
+        assert _held(tx, run, 4) == anchor
+        assert gateway.complete("oms", call.ref, old, anchor[1]) is False
+        assert gateway.complete("oms", call.ref, full, anchor[1]) is True
+        assert full.watermark == 3 and full.records == list(cut.records)
+        streams = project(cut.records, 10)
+        assert list(streams) == branch["complete_streams"]
+        assert streams["orders"] == streams["fills"] == streams["corrections"] == []
+        assert streams["positions"] == [["SYNTH", 0]] and streams["balances"] == [["USD", "1000.00"]]
+        assert call.read(cut.checkpoint) == cut
+    _sealed_hold(db, run, anchor, old, sealed, cut, "H7_INCOMPLETE")
+    _sealed_hold(db, run, anchor, full, sealed, cut, "NO_LATE_COMMIT")
+    q.emit("S14_BLOCKED_NO_LATE_COMMIT", seal=asdict(sealed.checkpoint), head=asdict(cut.checkpoint),
+           source_positions=[r["position"] for r in cut.records], reserved=10000, counters=run.counters())

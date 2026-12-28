@@ -26,6 +26,28 @@ def freeze(tx, now, *, rejection=None):
     return tx.outcome(status)
 
 
+def require_sealed_history(tx, origin, gateway, snapshot, before, current):
+    """Ordering gate only. A transport gap is never evidence of a pending source write."""
+    ticket = origin.attempt
+    origin.bind()
+    require(tx.state["frozen"] is True and tx.state["status"] == "UNKNOWN"
+            and tx.get("consumed_by") == ticket.attempt_id
+            and tx.get("reserve")["reservation_id"] == ticket.reservation_id,
+            "RESERVATION_MISMATCH")
+    require(type(snapshot) is Snapshot and snapshot.watermark == len(snapshot.records) == 3
+            and gateway.complete("oms", ticket.ref, snapshot, tx.revision) is True
+            and digest(asdict(snapshot)) == digest(asdict(packet(current.records, 10))),
+            "H7_INCOMPLETE")
+    require(current.outcome == before.outcome and current.outcome.ref == ticket.ref
+            and current.outcome.state == "SEALED_UNACCEPTED"
+            and current.outcome.response is current.outcome.order_id is None
+            and current.callbacks == before.callbacks == (), "OTHER_ORDER")
+    require(before.checkpoint.revision < current.checkpoint.revision
+            and [row["position"] for row in before.records] == [2, 3]
+            and before.records == current.records[1:]
+            and current.records[0]["kind"] == "MARKER", "NO_LATE_COMMIT")
+
+
 def confirm_rejected(tx, origin, gateway, snapshot, cut):
     """Called inside store.locked after independent source and local prefix checks."""
     ticket = origin.attempt
