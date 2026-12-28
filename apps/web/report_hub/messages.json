@@ -1,0 +1,17 @@
+{
+  "Offline reports": "离线报告",
+  "US market": "美国市场",
+  "Hong Kong market": "香港市场",
+  "Report type": "报告品种",
+  "Single-day stocks": "单日股票",
+  "Overnight stocks": "跨日股票",
+  "Option replay": "期权回放",
+  "Revisions, fills and fees": "修订时点、逐笔成交与费用",
+  "Nine observations and drawdown": "九点权益与最大回撤",
+  "Call and put event histories": "看涨、看跌合约的事件明细",
+  "View report": "查看报告",
+  "Back to reports": "返回报告列表",
+  "Report missing or invalid": "报告缺失或无效",
+  "Checking report": "正在核对报告",
+  "Select a market and report type. Only synthetic data is shown.": "选择市场和报告品种。仅展示合成数据。"
+}
