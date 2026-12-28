@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from backend.core import api
 from backend.core.contracts import SCOPE, amount, digest
@@ -72,13 +72,17 @@ def _observe(db, raw, ctx, keys):
         q.Gateway._commit, _Writer.__init__, _Writer.append, _Writer._insert,
         Ledger.consume, Ledger._commit, T4.initialize, T4.receive, T4.settle,
     )}
-    writes, route, returns, reads = [], [], [], []
+    writes, route, returns, reads, bindings = [], [], [], [], []
 
     def trace(frame, event, result):
         code = frame.f_code
         if event == "call":
             if code in forbidden:
                 writes.append(code.co_qualname)
+            if code is _orders.__code__:
+                bindings.append(frame.f_locals["viewer"])
+            if code is api.create_app.__code__:
+                bindings.append(frame.f_locals["ledger"])
             if code is store.Locked.require_new_intent.__code__:
                 route.append(("admit", frame.f_locals["self"].db is db))
             if code is gate.plan_t1.__code__:
@@ -96,7 +100,7 @@ def _observe(db, raw, ctx, keys):
     assert sys.getprofile() is None
     sys.setprofile(trace)
     try:
-        yield writes, returns, reads
+        yield writes, returns, reads, bindings
         assert sys.getprofile() is trace and not writes
         assert route == [("admit", True), (True, True, True, Intake(SCOPE, (), (), True), True)]
     finally:
@@ -136,9 +140,10 @@ def _orders(db, database, viewer, original, reads):
                 replay_sha256=sha256(original).hexdigest(), independent_call_audits="UNKNOWN")
 
 
-async def _balance(viewer):
+async def _balance(viewer, ledger, binding):
     from httpx import ASGITransport, AsyncClient
 
+    assert binding.scope == SCOPE == viewer.scope
     assert viewer == api.Session(SCOPE, "VIEWER", frozenset({"account:read"}))
     resolved, access = [], []
 
@@ -147,22 +152,25 @@ async def _balance(viewer):
         resolved.append(session)
         return session
 
-    # Only the pre-handler denial is in scope. No accepted order exists for a
-    # Ledger here. Reaching the account handler must fail, never serve a test book.
-    app = api.create_app(None, resolve=resolve, record_access=access.append)
+    before = ledger.empty_read_attempts(binding)
+    assert before == 0
+    app = api.create_app(ledger, resolve=resolve, record_access=access.append)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://local", trust_env=False) as client:
         response = await client.get("/v1/SIMULATOR/accounts/B",
                                     headers={"Authorization": "Bearer synthetic-reader"})
+    after = ledger.empty_read_attempts(binding)
+    assert after == before == 0
     assert len(resolved) == 1 and resolved[0] is viewer
     assert response.status_code == 403 and response.content == b'{"detail":"FORBIDDEN"}'
     assert sorted(response.headers.multi_items()) == [
         ("cache-control", "no-store"), ("content-length", str(len(response.content))),
         ("content-type", "application/json")]
     entry, = access
-    assert all(type(entry[key]) is str and entry[key].strip() for key in ("request_id", "time"))
+    assert str(UUID(entry["request_id"])) == entry["request_id"] and entry["time"].endswith("Z")
     assert entry == dict(request_id=entry["request_id"], time=entry["time"], action="account:read",
                          result="FORBIDDEN", role=None, scope=None)
-    return dict(path=response.request.url.path, status=response.status_code, audit=entry)
+    return dict(path=response.request.url.path, status=response.status_code, audit=entry,
+                binding=asdict(binding), ledger_reads=(before, after))
 
 
 def _audit(reader, initial, xid, ctx, reason):
@@ -244,7 +252,7 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
                    independent_csl=dict(C="UNKNOWN", S="UNKNOWN", L="UNKNOWN"),
                    o5=dict(attempts="UNKNOWN", successes="UNKNOWN"))
 
-    with _observe(db, raw, ctx, keys) as (writes, returns, reads):
+    with _observe(db, raw, ctx, keys) as (writes, returns, reads, bindings):
         check("INITIAL", ctx.session)
         plan = q.issue(db, raw, ctx, keys, locked_check=locked)
         assert [name for name, _ in returns] == ["plan_t1", "commit_intent", "issue"]
@@ -252,14 +260,28 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
         assert plan == Plan(Verdict((reason,))) and plan.verdict.passed is False
         check("attempt_submit", ctx.session, asdict(plan))
         if case == "S19":
-            viewer = api.Session(SCOPE, "VIEWER", frozenset({"account:read"}))
+            from backend.core.ledger import EmptyRead
+
+            # Use the retained T1 identity and opening portfolio, never the
+            # rejected intent, its mandate, or the requested B account.
+            ((_, xid),) = units
+            opening = baseline.portfolio
+            binding = EmptyRead(database[0], database[3], xid, opening.scope)
+            ledger = Ledger(intent=None, decision=None, accepted=None, empty=binding,
+                            cash={opening.currency: amount(opening.cash_cents)},
+                            live_enabled=False, allow_options=False)
+            viewer = api.Session(opening.scope, "VIEWER", frozenset({"account:read"}))
+            assert ledger.empty_read_attempts(binding) == 0
             orders = _orders(db, database, viewer, original, reads)
+            assert len(bindings) == 1 and bindings[0] is viewer
             check("read_orders_B", viewer, orders)
-            balance = asyncio.run(_balance(viewer))
+            balance = asyncio.run(_balance(viewer, ledger, binding))
+            assert len(bindings) == 2 and bindings[1] is ledger
             check("read_balance_B", viewer, balance)
+            assert ledger.empty_read_attempts(binding) == 0
             assert reads == [("pending", True, TARGET, None), ("replay", True, TARGET, original)]
         else:
-            assert not reads
+            assert not reads and not bindings
     assert len(history) == (4 if case == "S19" else 2)
 
 
