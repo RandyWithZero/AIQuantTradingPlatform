@@ -5,8 +5,10 @@ import os
 import signal
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from hashlib import sha256
 from multiprocessing import get_context
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -41,6 +43,19 @@ class H1:
     reserve: dict
     state: dict
     work: tuple
+
+
+@dataclass(frozen=True)
+class Backend:
+    datid: int
+    pid: int
+    backend_start: datetime | None
+
+    def verify(self, database, pid):
+        if (type(self.datid) is not int or self.datid != database[1]
+                or type(self.pid) is not int or self.pid != pid
+                or type(self.backend_start) is not datetime or self.backend_start.tzinfo is None):
+            raise ValueError("S05_BACKEND_IDENTITY_UNKNOWN")
 
 
 def _database(db):
@@ -109,6 +124,10 @@ def _written(db, origin, ctx):
     return H1(os.getpid(), pid, xid, original, tx.get("binding"), tx.get("reserve"), tx.state, work)
 
 
+class _RollbackOnly(Exception):
+    """Negative control. End T1 while keeping its actual connection open."""
+
+
 class StopBeforeCommit:
     """Forward all operations to the real connection. Never allow T1 to return normally."""
 
@@ -123,8 +142,9 @@ class StopBeforeCommit:
         with self.db.transaction():
             yield
             self.pipe.send(_written(self.db, self.origin, self.ctx))
-            # No release message. On loss of the parent, unwind with an error.
-            self.pipe.recv()
+            # No message permits a commit. EOF also unwinds the transaction.
+            if self.pipe.recv() == "ROLLBACK_ONLY":
+                raise _RollbackOnly
             raise RuntimeError("H1_NOT_KILLED")
 
 
@@ -133,8 +153,12 @@ def _writer(pipe, origin, ctx, root):
         def initial(tx):
             assert _database(db) == origin.database and _empty(db, root) == origin.control
 
-        q.issue(StopBeforeCommit(db, pipe, origin, ctx), origin.raw, ctx, origin.keys,
-                locked_check=initial)
+        try:
+            q.issue(StopBeforeCommit(db, pipe, origin, ctx), origin.raw, ctx, origin.keys,
+                    locked_check=initial)
+        except _RollbackOnly:
+            pipe.send(("ROLLED_BACK", db.execute("SELECT pg_backend_pid()").fetchone()[0]))
+            pipe.poll(30)  # Keep the session idle until the parent finishes the timeout check.
 
 
 def _status(db, xid):
@@ -143,7 +167,48 @@ def _status(db, xid):
     return db.execute("SELECT pg_xact_status(%s::xid8)", (xid,)).fetchone()[0]
 
 
-def _crash(db, origin, ctx, root):
+def _await_exit(origin, h1, session):
+    if session.backend_start is None:
+        raise ValueError("S05_MISSING_BACKEND_START")
+    session.verify(origin.database, h1.backend)
+    deadline = monotonic() + 5
+    with connect(origin.schema) as reader:
+        assert reader.autocommit
+        observer, = reader.execute("SELECT pg_backend_pid()").fetchone()
+        assert observer != session.pid
+        observations = 0
+        while monotonic() < deadline:
+            # pg_stat_activity is cached within a transaction. End it on every poll.
+            with reader.transaction():
+                reader.execute("SET TRANSACTION READ ONLY")
+                assert _database(reader) == origin.database
+                rows = reader.execute("""
+                    SELECT datid, pid, backend_start FROM pg_stat_activity
+                    WHERE pid IN (pg_backend_pid(), %s) ORDER BY (pid=pg_backend_pid()) DESC
+                """, (session.pid,)).fetchall()
+            # A missing observer or a masked/reused PID cannot establish absence.
+            if not rows or len(rows) > 2:
+                raise ValueError("S05_BACKEND_IDENTITY_UNKNOWN")
+            Backend(*rows[0]).verify(origin.database, observer)
+            if len(rows) == 1:
+                if monotonic() >= deadline:
+                    raise TimeoutError("S05_BACKEND_EXIT_UNPROVEN")
+                q.emit("H1_BACKEND_GONE", observer=observer, session=asdict(session), xid=h1.xid)
+                return
+            current = Backend(*rows[1])
+            current.verify(origin.database, session.pid)
+            if current != session:
+                raise ValueError("S05_BACKEND_IDENTITY_UNKNOWN")
+            observations += 1
+            sleep(0.05)
+        if not observations:
+            raise TimeoutError("S05_BACKEND_EXIT_UNPROVEN")
+        q.emit("H1_BACKEND_PRESENT", observer=observer, session=asdict(session),
+               xid=h1.xid, observations=observations)
+        raise TimeoutError("S05_BACKEND_STILL_PRESENT")
+
+
+def _crash(db, origin, ctx, root, *, hold_session=False, omit_start=False):
     spawn = get_context("spawn")
     parent, child = spawn.Pipe()
     writer = spawn.Process(target=_writer, args=(child, origin, ctx, root))
@@ -155,19 +220,34 @@ def _crash(db, origin, ctx, root):
             assert type(h1) is H1 and h1.process == writer.pid and writer.is_alive()
             assert h1.originals["intent"].encode() == origin.raw
             assert _status(db, h1.xid) == "in progress"
-            assert db.execute("""
-                SELECT l.transactionid::text FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+            (lock,) = db.execute("""
+                SELECT a.datid, a.pid, a.backend_start, l.transactionid::text
+                FROM pg_locks l JOIN pg_stat_activity a USING (pid)
                 WHERE l.pid=%s AND l.locktype='transactionid' AND l.mode='ExclusiveLock'
                   AND l.granted AND a.datname=current_database() AND a.backend_xid=l.transactionid
-            """, (h1.backend,)).fetchall() == [(str(int(h1.xid) & 0xffffffff),)]
+            """, (h1.backend,)).fetchall()
+            assert lock[3] == str(int(h1.xid) & 0xffffffff)
+            session = Backend(*lock[:3])
+            session.verify(origin.database, h1.backend)
+            q.emit("H1_LOCKED", session=asdict(session), xid=h1.xid)
             assert _empty(db, root) == origin.control
             # Retain the exact live handoff independently of the later status lookup.
             retained = q.wire(asdict(h1))
             assert writer.is_alive()
-            writer.kill()
-            writer.join(30)
-            assert writer.exitcode == -signal.SIGKILL
-            q.emit("H1", **asdict(h1), exitcode=writer.exitcode)
+            if hold_session:
+                parent.send("ROLLBACK_ONLY")
+                assert q.receive(parent) == ("ROLLED_BACK", session.pid)
+                _rollback(db, origin, h1, retained, root)
+                assert writer.is_alive()
+            else:
+                writer.kill()
+                writer.join(30)
+                assert writer.exitcode == -signal.SIGKILL
+                q.emit("H1", **asdict(h1), exitcode=writer.exitcode)
+            if omit_start:
+                session = replace(session, backend_start=None)
+            _await_exit(origin, h1, session)
+            assert not hold_session, "S05_EXPECTED_LIVE_BACKEND"
     finally:
         if writer.is_alive():
             writer.kill()
@@ -214,7 +294,7 @@ def _restart(pipe, origin, h1, retained, ctx, qa, root):
         pipe.send((os.getpid(), pid))
 
 
-def _exercise(db, ctx, vectors, root, *, omit_xid=False):
+def _exercise(db, ctx, vectors, root, *, omit_xid=False, hold_session=False, omit_start=False):
     data = q.INPUT.read_bytes()
     assert sha256(data).hexdigest() == q.CHECKSUM
     qa = json.loads(data)
@@ -229,7 +309,7 @@ def _exercise(db, ctx, vectors, root, *, omit_xid=False):
     database = _database(db)
     origin = Origin(database[3], database, _empty(db, root), raw, Keys(*(str(uuid4()) for _ in range(4))))
     q.emit("S05", fixture=q.CHECKSUM, scenario=scenario, initial=qa["initial_state"], origin=asdict(origin))
-    h1, retained = _crash(db, origin, ctx, root)
+    h1, retained = _crash(db, origin, ctx, root, hold_session=hold_session, omit_start=omit_start)
     if omit_xid:
         h1 = replace(h1, xid=None)
     with connect(origin.schema) as reader, reader.transaction():
@@ -267,4 +347,22 @@ def test_s05_missing_xid_blocks_replay(db, ctx, vectors, tmp_path):
     with pytest.raises(ValueError) as caught:
         _exercise(db, ctx, vectors, root, omit_xid=True)
     assert str(caught.value) == "S05_MISSING_H1_XID"
+    assert _empty(db, root) == initial
+
+
+def test_s05_live_backend_blocks_replay(db, ctx, vectors, tmp_path):
+    root = tmp_path / "s05-live-backend"
+    initial = _empty(db, root)
+    with pytest.raises(TimeoutError) as caught:
+        _exercise(db, ctx, vectors, root, hold_session=True)
+    assert str(caught.value) == "S05_BACKEND_STILL_PRESENT"
+    assert _empty(db, root) == initial
+
+
+def test_s05_missing_backend_start_blocks_replay(db, ctx, vectors, tmp_path):
+    root = tmp_path / "s05-no-backend-start"
+    initial = _empty(db, root)
+    with pytest.raises(ValueError) as caught:
+        _exercise(db, ctx, vectors, root, omit_start=True)
+    assert str(caught.value) == "S05_MISSING_BACKEND_START"
     assert _empty(db, root) == initial
