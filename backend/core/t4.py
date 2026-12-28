@@ -234,9 +234,11 @@ class T4:
     recovery: Recovery | None = None
     parts: str | None = None
     ledger_only: bool = False
+    s24_callbacks: tuple[Callback, ...] | None = None
+    s24_extensions: tuple = ()
 
     def part_callbacks(self, final_checkpoint=None):
-        """Five original callbacks in delivery order, including repeated envelopes."""
+        """Original callbacks in delivery order, limited to the admitted prefix."""
         _check(existing_access(self.session, "REPORT", SCOPE)
                and self.session.principal == "sim1", "T4_FORBIDDEN")
         return partial.source(self, final_checkpoint)[1]
@@ -293,12 +295,17 @@ class T4:
         return cut.outcome, fill
 
     def _restore(self, db, expected, *, create=False, readonly=False, final_checkpoint=None,
-                 staged=False, receiving=False):
+                 staged=False, receiving=False, extending=False):
         _check(existing_access(self.session, "REPORT", SCOPE)
                and self.session.principal == "sim1", "T4_FORBIDDEN")
         if not readonly:
             _lock(db, create=create)
         multiple = self.parts is not None
+        cancel_case = self.parts == "S24"
+        _check(cancel_case or (self.s24_callbacks is None and self.s24_extensions == ()
+                               and not extending), "T4_PART_PLAN")
+        if cancel_case and create:
+            _check(self.s24_extensions == (), "T4_S24_INITIAL")
         _check(type(self.ledger_only) is bool and (multiple or not self.ledger_only)
                and (not multiple or self.recovery is None), "T4_PART_PLAN")
         if multiple and not readonly and not create:
@@ -342,8 +349,10 @@ class T4:
         if self.recovery is not None:
             key = digest([key, asdict(self.recovery)])
         if multiple:
+            # S24's initial binding includes the original r2 tip, not future events.
+            bound = deliveries[:1] if cancel_case else deliveries
             key = digest([key, self.parts, self.ledger_only,
-                          [(cb.callback_id, cb.position, sha256(cb.raw).hexdigest()) for cb in deliveries]])
+                          [(cb.callback_id, cb.position, sha256(cb.raw).hexdigest()) for cb in bound]])
         if create:
             db.execute(_DDL)
             _one(db.execute("INSERT INTO t4_control VALUES (true,%s,0,0)", (key,)))
@@ -352,6 +361,10 @@ class T4:
         _check(type(expected) is Cursor and expected.binding == key and type(expected.received) is int
                and type(expected.applied) is int and controls == [(key, expected.received, expected.applied)],
                "T4_CURSOR")
+        if cancel_case:
+            from .s24 import verify_pins
+            verify_pins(db, self, expected, create=create, readonly=readonly, extending=extending,
+                        final=final_checkpoint is not None)
         if multiple:
             _check(0 <= expected.applied <= expected.received <= len(deliveries), "T4_PART_SEQUENCE")
             if receiving:
@@ -382,11 +395,11 @@ class T4:
             op = rows[-1]["transaction_id"] if rows else None
         _check(expected.operation_id == op, "T4_OPERATION")
         if multiple:
-            postings = tuple(_posting(row, accepted.mapped_ref, parts=True)
+            postings = tuple(_posting(row, accepted.mapped_ref, parts=self.parts)
                              for row in rows if row["result"] == "BOOKED")
             _check(tuple(batches) == postings, "T4_BATCH")
             partial.verify_prefix(self, tx, snapshot["state"], rows, postings, expected,
-                                  staged=staged, receiving=receiving)
+                                  staged=staged, receiving=receiving or extending)
             current = postings[-1] if postings and postings[-1].n == expected.received else None
             if receiving:
                 fill = deliveries[expected.received]
@@ -399,6 +412,21 @@ class T4:
         store._idle(db)
         with db.transaction():
             return self._restore(db, None, create=True)[2]
+
+    def advance_s24(self, db, expected: Cursor, checkpoint):
+        """Retain exactly one new cut after committed D1. Never request a cancel or a fill."""
+        _check(self.parts == "S24" and type(self.s24_extensions) is tuple
+               and len(self.s24_extensions) < 2, "T4_S24_CHECKPOINT")
+        candidate = replace(self, s24_extensions=(*self.s24_extensions, checkpoint))
+        store._idle(db)
+        with db.transaction():
+            # Rebuild the original account, posted P1, OMS spend and claimed joint
+            # slot before appending the next pin. Delivery confirmation is external.
+            candidate._restore(db, expected, extending=True)
+            _one(db.execute("INSERT INTO t4_s24_cut VALUES (%s,%s)",
+                            (checkpoint.revision, checkpoint.tip)))
+            candidate._restore(db, expected)
+        return candidate
 
     def receive(self, db, expected: Cursor, callback: Callback):
         """Independent intake commit. Do not receive again to repair a pending head."""
@@ -435,7 +463,7 @@ class T4:
         _one(db.execute("INSERT INTO t4_ack_slot(n,operation_id) VALUES (%s,%s)",
                         (n, expected.operation_id)))
         if code == "BOOKED":
-            posting = _posting(audit, self.origin.attempt.ref, parts=self.parts is not None)
+            posting = _posting(audit, self.origin.attempt.ref, parts=self.parts)
             _one(db.execute("INSERT INTO t4_batch VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                             astuple(posting)))
         _one(db.execute("UPDATE t4_control SET applied=%s", (n,)))
@@ -449,10 +477,11 @@ class T4:
             return self._restore(db, expected, readonly=True, final_checkpoint=final_checkpoint)[2]
 
 
-def _posting(audit, ref, *, parts=False):
+def _posting(audit, ref, *, parts=None):
     batch = audit["batch"]
     n = audit["received_sequence"]
-    _check(audit["result"] == "BOOKED" and batch and n in ((1, 3) if parts else (1,))
+    booked = (1, 2) if parts == "S24" else (1, 3) if parts else (1,)
+    _check(audit["result"] == "BOOKED" and batch and n in booked
            and audit["after"]["status"] == ("PARTIAL" if parts and n == 1 else "FILLED"), "T4_BATCH")
     return Posting(batch["execution_id"], n, ref, audit["attempt_id"],
                    audit["reservation_id"], audit["transaction_id"], batch["shares"],
