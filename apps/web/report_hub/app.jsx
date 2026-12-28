@@ -60,7 +60,8 @@ function Viewer({t,locale,market,product,result}) {
       <span>{t(marketNames[market])} · {markets[market]} · {t(products[product])}</span>
     </div>
     {result.state === 'ready'
-      ? <View locale={locale} market={market} report={result.report} contracts={result.contracts}/>
+      ? <View locale={locale} market={market} report={result.report} contracts={result.contracts}
+          canSelectScenario={() => canSelectScenario(result)}/>
       : <main><h1>{t(products[product])}</h1><p className="notice" role="status">{t(status[result.state])}</p></main>}
   </div>
 }
@@ -75,9 +76,23 @@ function jump(event) {
   heading?.scrollIntoView()
 }
 
+function revalidateReport() {
+  if (result?.state === 'ready' && !result.current()) result = {state:'missing'}
+}
+
+// A stock scenario normally updates only the child. Reject stale clicks before
+// select() and replace the entire detail view on this same interaction.
+function canSelectScenario(snapshot) {
+  if (snapshot !== result) return false
+  revalidateReport()
+  if (result.state === 'ready') return true
+  render()
+  return false
+}
+
 function render(next) {
   if (next) preference.select(next)
-  if (result?.state === 'ready' && !result.current()) result = {state:'missing'}
+  revalidateReport()
   const {locale} = preference
   const t = key => Object.hasOwn(zh,key) ? locale === 'en' ? key : zh[key] : reportText(locale,key)
   document.documentElement.lang = locale

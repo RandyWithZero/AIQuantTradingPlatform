@@ -91,7 +91,7 @@ async function suite(browser,width) {
     assert.equal(await find('section,table,ol,.scenarios,.jump,time,.explanation,footer,dd').count(),0)
     await layout()
   }
-  async function ready(market,kind,en,gap=false) {
+  async function ready(market,kind,en,mode=kind === 'backtest' ? 'original' : 'full') {
     const options = kind === 'option_replay'
     const ids = options ? [market+'-C',market+'-P'] : [market+'-S']
     assert.equal(await text('h1'),titles[kind][Number(en)])
@@ -106,25 +106,69 @@ async function suite(browser,width) {
       assert.equal(await page.evaluate(() => document.activeElement.id),market+'-P-heading')
       assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
     } else {
-      const mode = kind === 'backtest' ? 'original' : gap ? 'gap' : 'full'
       const pair = data.markets[ids[0]].scenarios[mode]
       const legs = [pair.strategy,pair.hold]
       assert.deepEqual(await cells('[data-metric="net"] td'),legs.map(l => l.net ?? '—'))
       if (kind === 'overnight') {
+        const gap = mode === 'gap'
+        for (const leg of legs) assert.equal(leg.points.length,9)
         assert.deepEqual(await cells('.points td b'),pair.strategy.points.flatMap((_,i) =>
           legs.map(l => l.points[i].equity)))
+        assert.deepEqual(await cells('.points td small span'),pair.strategy.points.flatMap((_,i) =>
+          legs.map(l => l.points[i].fees)))
         assert.deepEqual(await cells('.gap td b'),gap ? ['NA','NA'] : [])
         if (gap) {
+          for (const leg of legs) assert.ok(leg.points.slice(5).every(p => p.equity !== 'NA'))
           assert.equal(await text('.scenarios [aria-pressed=true]'),en ? 'Missing opening quote' : '缺开盘价')
           for (const key of ['drawdown','peak','trough'])
             assert.deepEqual(await cells('[data-metric="'+key+'"] td'),['NA','NA'])
         }
       } else {
         assert.deepEqual(await cells('.strategy .marks dd'),pair.strategy.marks.map(v => v ?? '—'))
+        assert.deepEqual(await cells('.basis time'),[data.markets[ids[0]].cutoff, pair.available].filter(Boolean))
         assert.equal(await find('.points,.explanation').count(),0)
       }
     }
     await layout()
+  }
+
+  async function staleScenario(market,kind,en,fault) {
+    const remove = fault === 'remove-slot'
+    const day = kind === 'backtest'
+    const original = day ? ['原始行情','Original'] : ['正常行情','Complete quotes']
+    const alternate = day ? ['提前修订','Before cutoff'] : ['缺开盘价','Missing opening quote']
+    const select = labels => page.getByRole('button',{name:labels[Number(en)],exact:true}).click()
+    await open(market,kind,'ready')
+    await ready(market,kind,en)
+    if (!remove) {
+      await select(alternate)
+      await ready(market,kind,en,day ? 'corrected' : 'gap')
+    }
+    assert.ok((await cells('[data-metric="net"] td')).some(v => /\d/.test(v)))
+    assert.ok((await cells('section time')).some(v => /\d/.test(v)))
+    const before = page.url()
+    await find('script#'+kind).evaluate((node,route) => {
+      const raw = node.textContent
+      window.restoreReportSlot = () => {
+        node.textContent = raw
+        if (!node.isConnected) document.body.append(node)
+      }
+      if (!route) return node.remove()
+      const data = JSON.parse(raw)
+      delete data.markets[route]
+      node.textContent = JSON.stringify(data)
+    },remove ? null : market+'-S')
+    await select(remove ? alternate : original)
+    await empty(en,'missing')
+    assert.equal(page.url(),before)
+    // The missing view contains no digits. Also catch orphan amounts or
+    // timestamps left outside their original table or time element.
+    assert.equal(/\d/.test(await text('#app')),false)
+    await page.evaluate(() => {
+      window.restoreReportSlot()
+      delete window.restoreReportSlot
+    })
+    await back(market,kind,en)
   }
 
   await page.goto(new URL('index.html',dist).href)
@@ -145,14 +189,18 @@ async function suite(browser,width) {
         await capture(id)
         if (kind === 'overnight') {
           await page.getByRole('button',{name:en ? 'Missing opening quote' : '缺开盘价',exact:true}).click()
-          await ready(market,kind,en,true)
+          await ready(market,kind,en,'gap')
           await capture(id+'-gap')
           await language(!en)
-          await ready(market,kind,!en,true)
+          await ready(market,kind,!en,'gap')
           await language(en)
-          await ready(market,kind,en,true)
+          await ready(market,kind,en,'gap')
         }
         await back(market,kind,en)
+        if (kind !== 'option_replay') {
+          await staleScenario(market,kind,en,'remove-slot')
+          await staleScenario(market,kind,en,'remove-market')
+        }
       }
     }
   }

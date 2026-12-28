@@ -33,7 +33,11 @@ def component(name, raw):
     if name == "option_replay":
         body = body.replace("function App(", "export function App(")
     else:
-        body = (body.replace("function App({locale})", "export function App({locale, report, market})")
+        click = "onClick={() => select(key)}"
+        if body.count(click) != 1:
+            raise ValueError(f"{name}: unexpected scenario handler")
+        body = (body.replace("function App({locale})", "export function App({locale, report, market, canSelectScenario})")
+                .replace(click, "onClick={() => canSelectScenario() && select(key)}")
                 .replace("function Market({route,", "function Market({report, route,")
                 .replace("routes.map(", "routes.filter(([id]) => id === market+'-S').map(")
                 .replace("<Market key=", "<Market report={report} key="))
