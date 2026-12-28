@@ -50,7 +50,19 @@ def _authorize(resolve, session, action, owner=None):
         raise PermissionError("FORBIDDEN")
 
 
-class Gateway:
+class _LocalSimulator:
+    """The in-process recorder, before any order or source store is attached."""
+
+    def __init__(self, config: Config):
+        self._config = config
+        self._lock = Lock()
+        self._journal = _Journal()
+        self._anchor = self._journal.fingerprint()
+        self._calls = []
+        self._source = None
+
+
+class Gateway(_LocalSimulator):
     """The resolver returns (domain, frozenset of actions, principal) or None."""
 
     def __init__(self, config: Config, origin: Origin, local: Local, review: Review,
@@ -65,15 +77,11 @@ class Gateway:
         self._quantity = int(self._intent["payload"]["qty"])
         self._limit = cents(self._intent["payload"]["limit_price"])
         self._resolve = resolve
-        self._lock = Lock()
-        self._journal = _Journal()
-        self._anchor = self._journal.fingerprint()
+        super().__init__(config)
         self._fault = fault
-        self._calls = []
         self._fence_reason = None
         self._high = {}
         self._install(local, review)
-        self._source = None
         if source_dir is not None:
             from .source import _Writer
             self._check_local()
