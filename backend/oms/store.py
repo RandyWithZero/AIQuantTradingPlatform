@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from uuid import UUID
 
 from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
@@ -62,6 +63,7 @@ class Locked:
     revision: int
     result: str = "OK"
     pending: list = field(default_factory=list)
+    attempt_submit_id: UUID | None = field(default=None, init=False)
 
     def get(self, kind, key="one"):
         return self.facts.get(kind, {}).get(key)
@@ -116,6 +118,7 @@ def _intact(db, revision, anchor, state, facts):
 @contextmanager
 def locked(db, action):
     _idle(db)
+    submit_id = None
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         row = db.execute("""
@@ -139,12 +142,28 @@ def locked(db, action):
             raise RuntimeError("FACT_WRITE_MISMATCH")
         snapshot = dict(state=state, contents=digest([state, facts]),
                         additions=[(k, i) for k, i, _ in tx.pending])
+        # A scope refusal has no issuance or reservation to identify the action.
+        # Bind the original UUID to this locked audit and its fingerprint.
+        if action == "T1" and tx.result in (
+                "ACCOUNT_MISMATCH", "AUTH_SCOPE_MISMATCH", "ENVIRONMENT_MISMATCH"):
+            submit_id, = db.execute("SELECT gen_random_uuid()").fetchone()
+            if type(submit_id) is not UUID or not submit_id.int:
+                raise RuntimeError("INVALID_SUBMIT_AUDIT_UUID")
+            snapshot["attempt_submit"] = str(submit_id)
         seq = revision + 1
         fingerprint = digest([seq, action, tx.result, anchor, snapshot])
-        db.execute("INSERT INTO oms_audit VALUES (%s,%s,%s,%s,%s,%s)",
-                   (seq, action, tx.result, anchor, fingerprint, Jsonb(snapshot)))
+        insert = "INSERT INTO oms_audit VALUES (%s,%s,%s,%s,%s,%s)"
+        values = (seq, action, tx.result, anchor, fingerprint, Jsonb(snapshot))
+        if submit_id is None:
+            db.execute(insert, values)
+        else:
+            rows = db.execute(insert + " RETURNING snapshot->>'attempt_submit'", values).fetchall()
+            if rows != [(str(submit_id),)]:
+                raise RuntimeError("SUBMIT_AUDIT_WRITE_MISMATCH")
         db.execute("UPDATE oms_control SET state=%s, revision=%s, fingerprint=%s",
                    (Jsonb(state), seq, fingerprint))
+    # Publish only after the outer transaction returns successfully.
+    tx.attempt_submit_id = submit_id
 
 
 def committed(db):
