@@ -5,7 +5,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from backend.core import t4
-from backend.core.contracts import SCOPE, decode
+from backend.core.contracts import SCOPE, decode, digest
 from backend.simulator import ready
 from backend.simulator.evidence import Config
 from tests.acceptance.simulator import qa03_s05 as recovery
@@ -34,6 +34,7 @@ class Window(BatchWindow):
         self.reason, self.h0 = reason, variant["at"] == "H0"
         self.opening = self.xid = self.plan = self.t1 = self.received = None
         self.decision, self.intakes, self.local_violation = None, [], None
+        self.durable_consumed = None
         self.observed = []
         self.config = Config(**fixture["configuration"], instrument_id="SYNTH",
                              venue="LOCAL_SIM", currency="USD", tick_cents=1)
@@ -53,7 +54,12 @@ class Window(BatchWindow):
     def _finish(self, sample, error):
         if sample.stage == "local" and sample.result() == "FAIL":
             self.local_violation = sample
-        return super()._finish(sample, error)
+        value = super()._finish(sample, error)
+        if sample.stage == "H2_DENIED" and self.durable_consumed is None:
+            # Publish absence only after the entire independent READY read,
+            # including transaction and connection exit, has succeeded.
+            self.durable_consumed = False
+        return value
 
     def capture(self, tx):
         assert self.xid is None and tx.db is self.db and recovery._database(tx.db) == self.origin.database
@@ -102,7 +108,7 @@ class Window(BatchWindow):
         self._cut("H2_READY", 2)
 
     def _verify_cut(self, db, origin, revision, stage):
-        if stage != "H0_REFUSED":
+        if stage not in ("H0_REFUSED", "H2_DENIED"):
             super()._verify_cut(db, origin, revision, stage)
         if stage == "local":
             return
@@ -127,6 +133,16 @@ class Window(BatchWindow):
         assert db.execute("SELECT xmin::text FROM oms_fact WHERE kind='reserve'").fetchall() == [
             (prior._owner(self.t1),)]
         assert self.plan.reservation.reserved_cents == 10000
+        if stage == "H2_DENIED":
+            # Read the original OMS facts independently of the refusal fence.
+            # An unexpected committed attempt can itself advance revision.
+            super()._verify_cut(db, origin, tx.revision, stage)
+            if tx.get("consumed_by") is not None:
+                attempt = tx.get("attempt")
+                assert tx.revision >= 2 and attempt["binding_hash"] == self.plan.binding_hash
+                assert attempt["attempt_id"] == tx.get("consumed_by") and digest(attempt) == tx.get("attempt_hash")
+                self.durable_consumed = True
+            assert tx.revision == revision
         status = "PENDING" if stage == "T1_PENDING" else "READY"
         expected = dict(origin.control[3], status=status, lease=asdict(q.LEASE), reserved=10000)
         assert q.wire(tx.state) == q.wire(expected)
@@ -189,13 +205,19 @@ class Window(BatchWindow):
 
         if self.intakes and "S22_REFUSED_INTAKE" not in cut.failures:
             cut.failures.append("S22_REFUSED_INTAKE")
+        if stage == "H2_DENIED":
+            if self.durable_consumed is True:
+                cut.failures.append("S22_DURABLE_AUTH_CONSUMED")
+            elif self.durable_consumed is None:
+                cut.gaps.append("durable_consumed")
         cut.gaps.extend(k for k, value in cut.counts.items() if value is None)
         cut.gaps.extend(f"{lane}: {err!r}" for lane, err in errors)
         try:
             q.emit("S22_CSL", stage=stage, binding=self.binding, counts=cut.counts,
                    source=asdict(cut.source) if cut.source is not None else None,
                    locked_xid=self.xid, intakes=self.intakes, violations=cut.failures, missing=cut.gaps,
-                   health_source="UNKNOWN" if not self.h0 else "N/A", o5=["UNKNOWN", "UNKNOWN"])
+                   health_source="UNKNOWN" if not self.h0 else "N/A", o5=["UNKNOWN", "UNKNOWN"],
+                   **({"durable_consumed": self.durable_consumed} if stage == "H2_DENIED" else {}))
         except Exception as error:
             errors.append(("output", error))
             cut.gaps.append("output")

@@ -50,7 +50,7 @@ def _start(db, ctx, vectors, root, fault):
 
 
 @contextmanager
-def _observe(*, h0, case="S22"):
+def _observe(*, h0, case="S22", rechecks=None):
     """Retain actual risk returns and local entries, never infer durable counts."""
     from backend.core.t4 import T4
     from backend.simulator.source import _Writer
@@ -67,6 +67,8 @@ def _observe(*, h0, case="S22"):
         code = frame.f_code
         if event == "call" and code in downstream:
             calls[downstream[code]] += 1
+        if event == "call" and rechecks is not None and code is dispatch.recheck.__code__:
+            rechecks.append((frame.f_back.f_locals.get("tx"), dict(frame.f_locals)))
         if event == "return" and code in decisions:
             returns.append((code.co_name, value))
 
@@ -249,7 +251,7 @@ def test_s22_refused_intake_after_read_loss(db, ctx, vectors, tmp_path, monkeypa
     _closing_scan(window, scans, "H0_REFUSED")
 
 
-def test_s22_h2_unknown_broker_health(db, ctx, vectors, tmp_path):
+def _h2_ready(db, ctx, vectors, tmp_path):
     from tests.acceptance.simulator.qa03_s22_csl import Window
 
     root = tmp_path / "only-source" / "gateway"
@@ -260,21 +262,28 @@ def test_s22_h2_unknown_broker_health(db, ctx, vectors, tmp_path):
         pair = prior._intake(db, root, origin, ctx, None, oracle, q.LEASE, window=window)
         assert [name for name, _ in returns] == ["plan_t1"] and returns[0][1] is pair[0]
     window.ready(pair)
+    return db, root, origin, ctx, pair, variant, oracle, window
+
+
+def test_s22_h2_unknown_broker_health(db, ctx, vectors, tmp_path):
+    args = _h2_ready(db, ctx, vectors, tmp_path)
+    window = args[-1]
     with window.after("H2_DENIED", 2):
-        _deny_claim(db, root, origin, ctx, pair, variant, oracle, window)
+        _deny_claim(*args)
     assert window.observed == ["INITIAL", "T1_PENDING", "H2_READY", "H2_DENIED"]
+    assert window.durable_consumed is False
 
 
 def _deny_claim(db, root, origin, ctx, pair, variant, oracle, window):
     plan, t1, received = pair
     live = replace(ctx, connected=variant["connected"])
-    locked = []
+    locked, rechecks = [], []
 
     def before(tx):
         window.capture(tx)
-        locked.append(prior._ready(tx, origin, ctx, pair, q.LEASE, root, None, window))
+        locked.append((tx, prior._ready(tx, origin, ctx, pair, q.LEASE, root, None, window)))
 
-    with _observe(h0=False) as returns:
+    with _observe(h0=False, rechecks=rechecks) as returns:
         try:
             q.claim(db, origin.raw, live, plan, before_claim=before)
         except q.ClaimDenied as error:
@@ -284,13 +293,22 @@ def _deny_claim(db, root, origin, ctx, pair, variant, oracle, window):
     assert [name for name, _ in returns] == ["recheck"] and returns[0][1] is denied.verdict
     _expect(denied.verdict == Verdict(("HEALTH_UNKNOWN",)), "S22_H2_VERDICT")
     assert denied.current.connected == "UNKNOWN" and denied.current.healthy is denied.current.reconciled is True
-    # The health refusal precedes the dispatch ownership checks. Exclude a
-    # second blocker on that same captured fence without performing a new claim.
-    assert dispatch._original(decode(origin.raw, "OrderIntent"), denied.current, plan, denied.fence)
-    assert dispatch._owner("T2", denied.current, denied.fence, q.LEASE, ctx.now)
-    _expect(denied.fence.unattempted is True and denied.fence.consumed_by is denied.fence.attempt is None,
-            "S22_AUTH_CONSUMED")
-    ready, = locked
+    # HEALTH_UNKNOWN short-circuits ownership checks. Attribute the fence to
+    # this locked call before using any of its attempted/consumed fields.
+    (writer, ready), = locked
+    (caller, actual), = rechecks
+    fence = denied.fence
+    if not (caller is writer and actual["stage"] == "T2" and actual["raw"] == origin.raw
+            and actual["plan"] is plan and actual["ctx"] is denied.current
+            and actual["fence"] is fence and actual["presented"] is q.LEASE
+            and dispatch._original(decode(origin.raw, "OrderIntent"), denied.current, plan, fence)
+            and fence.lease == q.LEASE and type(fence.lease.epoch) is int
+            and denied.current.session.principal == q.LEASE.holder):
+        raise RuntimeError("S22_FENCE_UNBOUND")
+    # _owner also requires an unused grant. Do not mask a proven contradiction.
+    _expect(fence.unattempted is not False
+            and fence.consumed_by is fence.attempt is fence.attempt_hash is None, "S22_AUTH_CONSUMED", fence)
+    assert dispatch._owner("T2", denied.current, fence, q.LEASE, ctx.now)
     xid = window.xid
     with connect(origin.schema) as reader, reader.transaction():
         tx = store.committed(reader)
@@ -298,3 +316,49 @@ def _deny_claim(db, root, origin, ctx, pair, variant, oracle, window):
         assert prior._ready(tx, origin, ctx, pair, q.LEASE, root, None, window) == ready
         _economics(tx, oracle, ctx.portfolio, t1=t1, receive=received, aborted_t2=xid,
                    connected=denied.current.connected, verdict=asdict(denied.verdict))
+
+
+@pytest.mark.parametrize("fault", ["consumed-read-loss", "foreign-work"])
+def test_s22_h2_fence(db, ctx, vectors, tmp_path, monkeypatch, fault):
+    from tests.acceptance.simulator.qa03_s22_csl import Violation
+    from tests.core import qa03_unclaimed
+
+    args = _h2_ready(db, ctx, vectors, tmp_path)
+    window = args[-1]
+    fences, reads = [], []
+    bound = fault == "consumed-read-loss"
+
+    def contradictory(*fields):
+        # Change only the in-memory fence entering the real risk recheck.
+        fence = dispatch.Fence(*fields)
+        work = fence.work if bound else (*fence.work[:2], window.origin.keys.event_id, fence.work[3])
+        result = replace(fence, work=work, consumed_by="00000000-0000-4000-8000-000000000001")
+        fences.append(result)
+        return result
+
+    def independent(schema):
+        reads.append(schema)
+        if bound:
+            raise ConnectionError("S22_DENIED_READ_LOST")
+        return connect(schema)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q, "Fence", contradictory)
+        patch.setattr(qa03_unclaimed, "connect", independent)
+        with pytest.raises(AssertionError if bound else RuntimeError) as stopped, window.after("H2_DENIED", 2):
+            _deny_claim(*args)
+    fence, = fences
+    assert window.xid and reads == [window.origin.schema] and window.last.stage == "H2_DENIED"
+    assert window.observed == ["INITIAL", "T1_PENDING", "H2_READY"]
+    assert window.last.counts == dict(C=0, S=0, L=None)
+    first = stopped.value.__cause__
+    if bound:
+        assert stopped.value.args[0] == "FAIL:S22_CSL" and isinstance(first, Violation)
+        assert first.args[0] == "S22_AUTH_CONSUMED" and first.args[1] is fence
+        assert window.last.failures == ["S22_AUTH_CONSUMED"]
+        assert any("connect:ConnectionError" in gap for gap in window.last.gaps)
+        assert window.durable_consumed is None and "durable_consumed" in window.last.gaps
+    else:
+        assert stopped.value.args[0] == "BLOCKED:S22_CSL" and not window.last.failures
+        assert isinstance(first, RuntimeError) and first.args == ("S22_FENCE_UNBOUND",)
+        assert window.durable_consumed is False
