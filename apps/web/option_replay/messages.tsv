@@ -1,0 +1,40 @@
+pages	component	state	shot	en-key	zh-CN
+shared	header	default	all	Language	语言
+shared	header	storage-disabled	all	Language preference cannot be saved	无法保存语言偏好
+shared	header	default	all	Read only	只读
+shared	header	default	all	LOCAL_SIM · Synthetic sample	LOCAL_SIM · 合成样例
+shared	contract	us	report	US options	美国期权
+shared	contract	hk	report	HK options	香港期权
+shared	contract	buy	report	Buy	买入
+shared	contract	sell	report	Sell	卖出
+option	document	default	all	Option event replay	期权事件回放
+option	document	loading	initial	Waiting for replay data	等待回放数据
+option	document	incomplete	error	Incomplete or invalid replay. All results hidden.	回放缺步或数据无效，已隐藏全部结果。
+option	document	scope	all	Synthetic events only. Options trading is disabled. This is neither a strategy backtest nor trading acceptance.	仅作合成事件试算。期权交易已禁用，不作策略回测或交易验收。
+option	document	units	report	Cash in local cents. Each contract starts separately.	现金单位为本币分，各合约独立起算。
+option	navigation	default	report	Jump to contract	跳转到合约
+option	contract	call	report	Call	看涨
+option	contract	put	report	Put	看跌
+option	contract	terms	report	Initial contracts	初始张数
+option	contract	terms	report	Premium multiplier	权利金乘数
+option	contract	terms	report	Shares per contract	每张交割股数
+option	steps	default	report	Event	事件
+option	steps	units	report	Contracts	事件张数
+option	steps	units	report	Remaining	剩余张数
+option	steps	units	report	Cash (cents)	现金（分）
+option	steps	units	report	Delivery (shares)	交割（股）
+option	steps	values	report	Before	变动前
+option	steps	values	report	Change	变动
+option	steps	values	report	After	变动后
+option	steps	position	report	Open position	开仓
+option	steps	pending	report	Pending confirmation	待确认
+option	steps	cancel	report	Cancel pending	撤销待确认
+option	steps	exercise	report	Exercise	行权
+option	steps	assignment	report	Assignment	指派
+option	steps	reverse	report	Reversal	冲回
+option	steps	observe	report	Observation	观察
+option	steps	expiry	report	Expiry	到期
+option	steps	lapse	report	Lapse	失效核销
+option	link	cancel	report	Cancels {id}	撤销 {id}
+option	link	reverse	report	Reverses {id}	冲回 {id}
+option	link	reversed	report	Reversed by {id}	由 {id} 冲回
