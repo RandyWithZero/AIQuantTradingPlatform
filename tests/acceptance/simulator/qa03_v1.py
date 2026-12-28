@@ -663,7 +663,8 @@ def check_uncertain(schema, t4, expected):
         emit("commit_observed", cursor=asdict(view.cursor), account=view.account)
 
 
-def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ordinal, schema):
+def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ordinal, schema,
+            *, confirmations=None):
     from psycopg import Error
     from backend.core.t4 import T4
     from backend.oms.qa03 import observe, settle
@@ -695,10 +696,14 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
             source.cut.checkpoint, qa["initial_state"]["cash"], e1["execution_id"], anchor)
     view = t4.initialize(db)
     assert view.account == book.account() and view.posting is None and not view.receipts
+    if confirmations is not None:
+        confirmations.start(t4, view.cursor)
     # Keep the returned full IDs in the parent, independent of subsequent reads.
     intake_xids = ()
     assert view.cursor.intake_xids == intake_xids
     for n in range(count):
+        if confirmations is not None:
+            confirmations.require_prefix(n)
         callback = fill
         if n:
             callback = source.request("replay", int(p["source_sequence"]))
@@ -720,6 +725,8 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
         xid = pending.intake_xids[-1]
         assert type(xid) is int and 0 < xid < 2**64 and xid not in intake_xids
         intake_xids += (xid,)
+        if confirmations is not None:
+            confirmations.retain(pending)
         expected = replace(pending, applied=n + 1, intake_xids=intake_xids)
         if n == 0:
             posted = read_after_exit(schema, t4, pending)
@@ -769,6 +776,8 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ord
              batches=delta[3], consumed_usd=consumed, other_decrease_usd=-delta[2] - consumed)
         assert economics(after) == (900, 10, 0, 1)
         assert source.counters == dict(C=1, S=1, calls=("ACCEPTED",))
+        if confirmations is not None:
+            confirmations.confirm(receipt)
     return fill, p, t4, view
 
 
@@ -791,10 +800,15 @@ def prepare(case, count, db, ctx, vectors):
     return qa, ctx, raw, keys, plan
 
 
-def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
+def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None, confirmations=None):
     from backend.oms.qa03 import observe
+    from tests.acceptance.simulator.qa03_confirmation import Confirmations
 
     schema, = db.execute("SELECT current_schema()").fetchone()
+    # Only S01/S02 own this handoff. Direct callers of deliver (S03/S04) are separate.
+    if confirmations is None:
+        confirmations = Confirmations(schema)
+    assert type(confirmations) is Confirmations and confirmations.schema == schema
     qa, ctx, raw, keys, plan = prepare(case, count, db, ctx, vectors)
     opening = qa["initial_state"]["cash"]
     with ExitStack() as stack:
@@ -813,7 +827,8 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
             assert cut["positions"] == [["SYNTH", 0]] and cut["balances"] == [["USD", opening]]
             emit("I", ordinal=n + 1, owner=current.get("consumed_by"), account=book.account())
 
-        delivery = deliver(db, source, ticket, book, ctx, plan, qa, count, current, fault, ordinal, schema)
+        delivery = deliver(db, source, ticket, book, ctx, plan, qa, count, current, fault, ordinal, schema,
+                           confirmations=confirmations)
         if fault is None:
             fill, payload, t4, view = delivery
             live = source_cut(source, ticket, committed(db, ticket).revision)
@@ -836,6 +851,7 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
     assert trade == fill and int(qa["intent"]["quantity"]) == 10
     streams = filled_streams(recovered)
     assert streams == live
+    confirmations.after_exit(count, source.cut.checkpoint)
     with connect(schema) as reader:
         restored = observe(reader, t4, view.cursor, final_checkpoint=recovered.checkpoint)
         assert restored == view
