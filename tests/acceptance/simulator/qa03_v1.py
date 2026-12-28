@@ -1,7 +1,7 @@
 """Explicit nodes, each in a fresh Ops database. Only the local v1 interfaces.
 
 The gateway owns the source directory in a separate process. The parent keeps
-the original T2 binding and reads from storage. Core still books in memory.
+the original T2 binding and reads the joint Core and OMS commit from storage.
 """
 
 import json
@@ -61,7 +61,8 @@ def db():
         pytest.fail("Requires an approved isolated Ops data run")
     # Only these database nodes depend on the persistent gateway. Fail before T1.
     from backend.simulator import source
-    assert callable(source.read_committed)
+    from backend.oms import qa03
+    assert callable(source.read_committed) and callable(qa03.settle)
     schema = "qa03_" + uuid4().hex
     with connect(schema) as conn:
         # 001 creates the fixed data01 schema. Never reuse or clear another run.
@@ -483,63 +484,145 @@ def committed(db, ticket):
         return tx
 
 
-def consume(db, book, source, callback, previous):
-    # Keep the OMS writer lock and protect the underlying history through
-    # the instance commit. A preflight read in a separate transaction is stale.
-    with db.transaction():
-        account = db.execute("SELECT 1 FROM oms_control WHERE environment=%s AND account_id=%s FOR UPDATE",
-                             SCOPE)
-        assert account.fetchall() == [(1,)]
-        db.execute("LOCK TABLE oms_fact, oms_audit IN SHARE MODE")
-        current = store.committed(db)
-        ticket = source.origin.attempt
-        assert current.revision == previous.revision and current.facts == previous.facts
-        assert current.state == previous.state and current.state["status"] == "OPEN"
-        assert current.get("consumed_by") == current.get("attempt")["attempt_id"] == ticket.attempt_id
-        assert current.get("reserve")["reservation_id"] == current.get("work")[3] == ticket.reservation_id
-        assert current.state["reserved"] == 10000 and "release" not in current.facts
-        match, = filled_streams(source.cut)["fills"]
-        assert match["binding"] == asdict(ticket) and callback == source.cut.callbacks[1]
-        assert match["order"] == current.get("mapping")["order"]
-        assert match["economics"]["execution_id"] == decode(callback.raw, "ExecutionReport")["payload"]["execution_id"]
-        return book.consume(callback.raw, source=SOURCE, callback_id=callback.callback_id)
+def first_writer(schema, t4, pending):
+    from backend.oms.qa03 import settle
+
+    with connect(schema) as db:
+        settle(db, replace(t4, resolve=SESSIONS.get), pending)
+    # Do not return the receipt, balance or posting to the parent.
 
 
-def reject_lost_history(db, source, ticket, book, callback, ordinal, previous):
-    """Damage only this isolated lab's T2 audit after the prior good read."""
-    before, receipts = book.account(), book.audit()
-    assert len(receipts) == ordinal - 1
-    assert economics(before) == ((1000, 0, 100, 0) if ordinal == 1 else (900, 10, 0, 1))
-    with db.transaction():
+def read_after_exit(schema, t4, pending):
+    from backend.oms.qa03 import observe
+
+    child = get_context("spawn").Process(target=first_writer,
+                                         args=(schema, replace(t4, resolve=None), pending))
+    child.start()
+    try:
+        child.join(30)
+        if child.is_alive():
+            child.terminate()
+            child.join()
+        # No settlement result crossed the process boundary. Only the exact
+        # successor of the retained intake may establish a committed booking.
+        with connect(schema) as reader:
+            view = observe(reader, t4, replace(pending, applied=pending.received))
+    except Exception:
+        emit("commit_unknown", cursor=asdict(pending), result="UNKNOWN")
+        raise
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join()
+    assert child.exitcode == 0
+    return view
+
+
+def durable_rows(db):
+    """Raw side-effect check only. Damaged history cannot authorize another write."""
+    return tuple(db.execute(statement).fetchall() for statement in (
+        "SELECT xmin::text,* FROM t4_control",
+        "SELECT xmin::text,* FROM t4_inbox ORDER BY n",
+        "SELECT xmin::text,* FROM t4_receipt ORDER BY n",
+        "SELECT xmin::text,* FROM t4_batch",
+        "SELECT xmin::text,* FROM oms_fact ORDER BY kind,identity",
+        "SELECT xmin::text,* FROM oms_audit ORDER BY seq",
+    ))
+
+
+def reject_delivery(db, t4, callback, view, fault, schema):
+    from psycopg.errors import CheckViolation
+    from backend.core.ledger import HistoryError
+    from backend.oms.qa03 import observe, settle
+
+    mark = view.cursor
+    if fault != "receive":
+        mark = t4.receive(db, mark, callback)
+    prior = replace(view, cursor=mark)
+    assert observe(db, t4, mark) == prior
+    state, revision = db.execute("SELECT state,revision FROM oms_control").fetchone()
+    applied = mark.applied
+    assert state["reserved"] == (0 if applied else 10000)
+    assert state["status"] == ("FILLED" if applied else "OPEN")
+    if fault == "rollback":
+        # Only in this fresh lab. Reject the OMS audit insert after the batch
+        # and spend insert, before the outer transaction can commit.
+        db.execute("ALTER TABLE oms_audit ADD CONSTRAINT stop_t4 CHECK (action <> 'T4')")
+    elif fault == "rewrite":
+        assert applied == 1
+        changed = db.execute("UPDATE oms_fact SET body=body WHERE kind='qa03_spend' RETURNING identity")
+        assert changed.fetchall() == [(t4.execution_id,)]
+    else:
+        assert fault in ("receive", "settle")
         changed = db.execute("UPDATE oms_audit SET after_hash='lost' WHERE action='T2' RETURNING seq")
         assert changed.fetchall() == [(3,)]
+    evidence = durable_rows(db)
+    if fault == "rollback":
+        with pytest.raises(CheckViolation) as exc:
+            settle(db, t4, mark)
+        assert exc.value.diag.constraint_name == "stop_t4"
+    elif fault == "rewrite":
+        with pytest.raises(HistoryError, match="^T4_SPEND_TRANSACTION$"):
+            settle(db, t4, mark)
+    else:
+        with pytest.raises(ValueError, match="^HISTORY_DAMAGED$"):
+            if fault == "receive":
+                t4.receive(db, mark, callback)
+            else:
+                settle(db, t4, mark)
 
-    with pytest.raises(ValueError, match="^HISTORY_DAMAGED$"):
-        consume(db, book, source, callback, previous)
-
-    # The damaged chain cannot certify itself. Compare raw rows only for
-    # side effects and leave the defect in place for independent inspection.
-    assert book.account() == before and book.audit() == receipts
-    with db.transaction():
-        state, revision = db.execute("SELECT state, revision FROM oms_control FOR SHARE").fetchone()
-        assert revision == previous.revision and state == previous.state
-        assert state["reserved"] == 10000
-        rows = db.execute("SELECT kind, identity, body FROM oms_fact").fetchall()
-        assert {(k, i): v for k, i, v in rows} == {
-            (k, i): v for k, group in previous.facts.items() for i, v in group.items()}
-        assert "release" not in previous.facts and previous.get("consumed_by") == ticket.attempt_id
-        assert db.execute("SELECT after_hash FROM oms_audit WHERE seq=3").fetchone() == ("lost",)
-    assert source.counters == dict(C=1, S=1, calls=("ACCEPTED",))
-    emit("history_lost", ordinal=ordinal, callback=callback.callback_id, account=before,
-         oms_reserved_cents=state["reserved"], counters=source.counters, durable_t4="UNKNOWN")
+    with connect(schema) as reader:
+        if fault == "rollback":
+            assert observe(reader, t4, mark) == prior
+        with reader.transaction():
+            reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            assert durable_rows(reader) == evidence
+            frozen = fault == "settle"
+            assert reader.execute("SELECT state,revision,damaged FROM oms_control").fetchall() == [
+                (dict(state, frozen=frozen), revision, frozen)]
+            assert reader.execute("SELECT received,applied FROM t4_control").fetchall() == [
+                (mark.received, applied)]
+            assert counts(reader) == (min(1, applied), min(1, applied), 0)
+    emit("stopped", phase=fault, cursor=asdict(mark), prior_batches=min(1, applied),
+         oms_reserved_cents=state["reserved"], frozen=frozen, release_count=0)
 
 
-def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, lose_history_at):
+def counts(db):
+    return db.execute("""
+        SELECT (SELECT count(*) FROM t4_batch),
+               (SELECT count(*) FROM oms_fact WHERE kind='qa03_spend'),
+               (SELECT count(*) FROM oms_fact WHERE kind='release')
+    """).fetchone()
+
+
+def check_uncertain(schema, t4, expected):
+    """At most one fresh read. Preserve the original exception even if evidence is lost."""
+    from backend.oms.qa03 import observe
+
+    try:
+        with connect(schema) as reader:
+            view = observe(reader, t4, expected)
+    except Exception:
+        emit("commit_unknown", expected=asdict(expected), result="UNKNOWN")
+    else:
+        emit("commit_observed", cursor=asdict(view.cursor), account=view.account)
+
+
+def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, fault, ordinal, schema):
+    from psycopg import Error
+    from backend.core.t4 import T4
+    from backend.oms.qa03 import observe, settle
+
     ref = ticket.ref
     e1 = qa["executions"]["E1"]
     report = replace(ctx.session, principal="sim1", role="LOCAL_SIM", operation="REPORT")
     assert existing_access(report, "REPORT", SCOPE)
     qty = int(e1["quantity_delta"])
+    with db.transaction():
+        locked = store.committed(db)
+        anchor, = db.execute("SELECT revision,fingerprint FROM oms_control").fetchall()
+        assert anchor[0] == locked.revision == previous.revision
+        assert locked.facts == previous.facts and locked.state == previous.state
     fill = source.request("match", (e1["execution_id"], qty, e1["price"]))
     event = decode(fill.raw, "ExecutionReport")
     p = event["payload"]
@@ -553,6 +636,10 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, lose_histo
     assert p["fee"] == "0.00"
     cost = qty * Decimal(e1["price"]) + Decimal(e1["fee"])
     assert cost == Decimal("100.00")
+    t4 = T4(source.origin, plan.binding_hash, report, source.root, source.config, SESSIONS.get,
+            source.cut.checkpoint, qa["initial_state"]["cash"], e1["execution_id"], anchor)
+    view = t4.initialize(db)
+    assert view.account == book.account() and view.posting is None and not view.receipts
     for n in range(count):
         callback = fill
         if n:
@@ -561,18 +648,44 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, lose_histo
         before = book.account()
         emit("E1", ordinal=n + 1, callback=callback.callback_id, raw=callback.raw.decode(),
              position=callback.position, session=asdict(report))
-        if lose_history_at == n + 1:
-            reject_lost_history(db, source, ticket, book, callback, n + 1, previous)
+        if fault and ordinal == n + 1:
+            reject_delivery(db, t4, callback, view, fault, schema)
             return None
-        result = consume(db, book, source, callback, previous)
+        try:
+            pending = t4.receive(db, view.cursor, callback)
+        except Error:
+            check_uncertain(schema, t4, replace(view.cursor, received=n + 1))
+            raise
+        if n == 0:
+            posted = read_after_exit(schema, t4, pending)
+        else:
+            expected = replace(pending, applied=n + 1)
+            try:
+                result = settle(db, t4, pending)
+            except Error:
+                check_uncertain(schema, t4, expected)
+                raise
+            with connect(schema) as reader:
+                posted = observe(reader, t4, expected)
+            assert posted == result and posted.posting == view.posting
+        assert posted.receipts[:-1] == view.receipts
+        assert len({row["transaction_id"] for row in posted.receipts}) == n + 1
+        view = posted
+        receipt = view.receipts[-1]
+        # Rebuild the reconciliation projection without another consume.
+        book._restore_receipt(callback.raw, callback.callback_id, receipt)
         after = book.account()
         rows = book.audit()
-        receipt = rows[-1]
+        assert tuple(rows) == view.receipts and after == view.account
         local = committed(db, ticket)
-        previous = local
+        assert local.revision == previous.revision + n + 1
+        assert local.facts == dict(previous.facts, qa03_spend={p["execution_id"]: asdict(view.posting)})
+        assert local.state == dict(previous.state, status="FILLED", reserved=0)
+        assert counts(db) == (1, 1, 0)
         emit("receipt", receipt=receipt, counters=source.counters,
-             owner=local.get("consumed_by"), oms_reserved_cents=local.state["reserved"])
-        assert result == receipt["result"] == ("DUPLICATE" if n else "BOOKED")
+             owner=local.get("consumed_by"), oms_reserved_cents=local.state["reserved"],
+             spend=local.get("qa03_spend", p["execution_id"]), cursor=asdict(view.cursor))
+        assert receipt["result"] == ("DUPLICATE" if n else "BOOKED")
         assert len(rows) == receipt["received_sequence"] == n + 1
         assert receipt["before"] == before and receipt["after"] == after
         assert receipt["callback_id"] == fill.callback_id and receipt["event_hash"] == digest(event)
@@ -591,7 +704,7 @@ def deliver(db, source, ticket, book, ctx, plan, qa, count, previous, lose_histo
              batches=delta[3], consumed_usd=consumed, other_decrease_usd=-delta[2] - consumed)
         assert economics(after) == (900, 10, 0, 1)
         assert source.counters == dict(C=1, S=1, calls=("ACCEPTED",))
-    return fill, p
+    return fill, p, t4, view
 
 
 def prepare(case, count, db, ctx, vectors):
@@ -613,7 +726,10 @@ def prepare(case, count, db, ctx, vectors):
     return qa, ctx, raw, keys, plan
 
 
-def run_case(case, count, db, ctx, vectors, root, *, lose_history_at=None):
+def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None):
+    from backend.oms.qa03 import observe
+
+    schema, = db.execute("SELECT current_schema()").fetchone()
     qa, ctx, raw, keys, plan = prepare(case, count, db, ctx, vectors)
     opening = qa["initial_state"]["cash"]
     with ExitStack() as stack:
@@ -632,9 +748,9 @@ def run_case(case, count, db, ctx, vectors, root, *, lose_history_at=None):
             assert cut["positions"] == [["SYNTH", 0]] and cut["balances"] == [["USD", opening]]
             emit("I", ordinal=n + 1, owner=current.get("consumed_by"), account=book.account())
 
-        delivery = deliver(db, source, ticket, book, ctx, plan, qa, count, current, lose_history_at)
-        if lose_history_at is None:
-            fill, payload = delivery
+        delivery = deliver(db, source, ticket, book, ctx, plan, qa, count, current, fault, ordinal, schema)
+        if fault is None:
+            fill, payload, t4, view = delivery
             live = source_cut(source, ticket, committed(db, ticket).revision)
         else:
             assert delivery is None
@@ -644,7 +760,7 @@ def run_case(case, count, db, ctx, vectors, root, *, lose_history_at=None):
     # go into the new read. Compare the response with the pre-exit copy afterwards.
     recovered = source.read((source.cut.checkpoint,))
     assert recovered == source.cut
-    if lose_history_at is not None:
+    if fault is not None:
         # No final barrier, rematch or resubmission after losing OMS history.
         assert recovered.checkpoint.revision == 3 + count
         assert len(filled_streams(recovered)["outcomes"]) == 1
@@ -655,9 +771,29 @@ def run_case(case, count, db, ctx, vectors, root, *, lose_history_at=None):
     assert trade == fill and int(qa["intent"]["quantity"]) == 10
     streams = filled_streams(recovered)
     assert streams == live
+    with connect(schema) as reader:
+        restored = observe(reader, t4, view.cursor, final_checkpoint=recovered.checkpoint)
+        assert restored == view
+        batch_count, spend_count, release_count = counts(reader)
+        assert (batch_count, spend_count, release_count) == (1, 1, 0)
+        txns = reader.execute("""
+            SELECT i.n, i.xmin::text, r.xmin::text, a.xmin::text, b.xmin::text, s.xmin::text
+            FROM t4_inbox i JOIN t4_receipt r ON i.n=r.n
+            JOIN oms_audit a ON a.seq=%s+i.n AND a.action='T4'
+            LEFT JOIN t4_batch b ON b.n=i.n
+            LEFT JOIN oms_fact s ON s.kind='qa03_spend' AND s.identity=b.execution_id
+            ORDER BY i.n
+        """, (t4.oms_anchor[0],)).fetchall()
+        assert len(txns) == count
+        for n, intake, receipt, audit, batch, spend in txns:
+            assert intake != receipt == audit
+            assert (batch, spend) == ((receipt, receipt) if n == 1 else (None, None))
+            emit("T4", ordinal=n, intake_xid=intake, receipt_xid=receipt, audit_xid=audit,
+                 batch_xid=batch, spend_xid=spend)
     final = committed(db, ticket)
-    assert final.facts == baseline.facts and final.state == baseline.state
-    assert final.state["reserved"] == 10000 and final.get("mapping")["callback"] == ack.callback_id
+    assert final.facts == dict(baseline.facts, qa03_spend={payload["execution_id"]: asdict(restored.posting)})
+    assert final.state == dict(baseline.state, status="FILLED", reserved=0)
+    assert final.get("mapping")["callback"] == ack.callback_id
     assert final.get("mapping")["ack"].encode() == ack.raw
     match, = streams["fills"]
     order, = streams["orders"]
@@ -678,13 +814,13 @@ def run_case(case, count, db, ctx, vectors, root, *, lose_history_at=None):
     assert remaining == Decimal(oracle["reserved"])
     assert book.reconcile(scope=SCOPE, source=SOURCE, cash=dict(streams["balances"]),
                           shares=str(streams["positions"][0][1]), reserved_usd=f"{remaining:.2f}")
-    # No test-side T4 write. Core's computed zero cannot retire the OMS hold.
     emit("after_writer_exit", ref=ticket.ref, checkpoint=asdict(recovered.checkpoint),
          callbacks=[dict(asdict(cb), raw=cb.raw.decode()) for cb in recovered.callbacks],
          gateway_calls=source.counters["C"],
          source_acceptances=len(accepted), source_matches=len(streams["fills"]), mapping=final.get("mapping"),
-         core=book.account(), durable_t4="UNKNOWN", oms=final.state, reservation_id=ticket.reservation_id,
-         reservation_consumed="UNKNOWN", release_count="UNKNOWN",
+         core=restored.account, durable_t4=batch_count, oms=final.state, reservation_id=ticket.reservation_id,
+         reservation_consumed=spend_count, consumed_cents=restored.posting.consumed_cents,
+         release_count=release_count,
          audit=db.execute("SELECT * FROM oms_audit ORDER BY seq").fetchall())
 
 
@@ -699,7 +835,21 @@ def test_s02_local_replays(db, ctx, vectors, tmp_path):
 @pytest.mark.parametrize("ordinal", [1, 2, 3], ids=["first", "second", "third"])
 def test_history_lost_before_booking(db, ctx, vectors, tmp_path, ordinal):
     case, count = ("S01", 1) if ordinal == 1 else ("S02", 3)
-    run_case(case, count, db, ctx, vectors, tmp_path / case, lose_history_at=ordinal)
+    run_case(case, count, db, ctx, vectors, tmp_path / case, fault="receive", ordinal=ordinal)
+
+
+@pytest.mark.parametrize("ordinal", [1, 2, 3], ids=["first", "second", "third"])
+def test_history_lost_after_intake(db, ctx, vectors, tmp_path, ordinal):
+    case, count = ("S01", 1) if ordinal == 1 else ("S02", 3)
+    run_case(case, count, db, ctx, vectors, tmp_path / case, fault="settle", ordinal=ordinal)
+
+
+def test_s01_rollback_at_oms_audit(db, ctx, vectors, tmp_path):
+    run_case("S01", 1, db, ctx, vectors, tmp_path / "rollback", fault="rollback", ordinal=1)
+
+
+def test_s02_rewritten_spend_before_duplicate(db, ctx, vectors, tmp_path):
+    run_case("S02", 3, db, ctx, vectors, tmp_path / "rewrite", fault="rewrite", ordinal=2)
 
 
 def test_s01_missing_checkpoint_before_mapping(db, ctx, vectors, tmp_path):
