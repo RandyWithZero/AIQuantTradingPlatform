@@ -50,6 +50,17 @@ def _clock(tx, now):
     tx.state["last_time"] = now
 
 
+def _advance_lease(tx, lease, now):
+    """Compare and install under the account lock. Caller handles any prior attempt."""
+    _clock(tx, now)
+    check_lease(lease, now)
+    previous = tx.state["lease"]
+    if previous and lease.epoch <= previous["epoch"]:
+        return False
+    tx.state["lease"] = asdict(lease)
+    return True
+
+
 def _attempt(tx):
     row = tx.get("attempt")
     if row is None:
@@ -192,12 +203,8 @@ class Orders:
             if tx is None:
                 return "HISTORY_DAMAGED"
             now = self.clock()
-            _clock(tx, now)
-            check_lease(lease, now)
-            previous = tx.state["lease"]
-            if previous and lease.epoch <= previous["epoch"]:
+            if not _advance_lease(tx, lease, now):
                 return tx.outcome("LEASE_REGRESSED")
-            tx.state["lease"] = asdict(lease)
             if tx.state["status"] == "ATTEMPTED":
                 tx.hold("UNKNOWN", _attempt(tx).claimed_at)
                 if elapsed(tx.state["since"], now):
