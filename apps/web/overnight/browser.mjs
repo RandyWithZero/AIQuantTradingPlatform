@@ -178,6 +178,8 @@ async function suite(browser, width) {
     await select('正常行情','zh-CN','full',2)
     await select('缺开盘价','zh-CN','gap',2,route)
     await slot.evaluate((node,value) => {node.textContent = value},raw)
+    await select('English','en','gap',2)
+    await select('简体中文','zh-CN','gap',2)
     await select('正常行情','zh-CN','full',2)
     await slot.evaluate((node,id) => {
       const data = JSON.parse(node.textContent)
