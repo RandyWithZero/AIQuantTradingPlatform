@@ -1,9 +1,11 @@
 """Terminal reconciliation for the isolated QA-03 stock account only."""
 
+import json
 from dataclasses import asdict
 
 from backend.core.contracts import SCOPE, decode, digest
 from backend.data import outbox
+from backend.simulator.evidence import timestamp
 from backend.simulator.proof import QUERY, Snapshot, packet
 
 from . import store
@@ -100,3 +102,94 @@ def confirm_rejected(tx, origin, gateway, snapshot, cut):
                            reason="REJECTED", watermark=snapshot.watermark))
     state.update(status="REJECTED", reserved=0, since=None, watermark=snapshot.watermark)
     return tx.outcome("REJECTED")
+
+
+def local_indexes(db):
+    """QA-03 has one order. Read order transitions separately from the ref index."""
+    orders = db.execute("""
+        SELECT seq FROM oms_audit
+        WHERE action = 'T3' OR result = 'ACCEPTED'
+           OR snapshot #>> '{state,status}' IN ('OPEN','PARTIAL','FILLED')
+        ORDER BY seq
+    """).fetchall()
+    mapped = db.execute("SELECT body->>'ref' FROM oms_fact WHERE kind='mapping' ORDER BY identity").fetchall()
+    return tuple(n for n, in orders), tuple(ref for ref, in mapped)
+
+
+def _sealed_local(tx, origin, opening):
+    # No T4 may have started on this new single-account database. No opening
+    # balance may be inferred from the venue's empty order or fill streams.
+    require(opening.complete is True and opening.scope == SCOPE and opening.currency == "USD"
+            and (opening.cash_cents, opening.shares, opening.reserved_cents) == (100000, 0, 0)
+            and opening.outstanding == () and tx.db.execute("""
+                SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
+                       to_regclass('t4_batch'), to_regclass('t4_ack_slot')
+            """).fetchone() == (None,) * 5, "LEDGER_CONFLICT")
+    t = origin.attempt
+    intent, decision = origin.bind()
+    attempt, reserve, originals = tx.get("attempt"), tx.get("reserve"), tx.get("originals")
+    require(not tx.pending and tx.revision == 4 and tx.state["status"] == "UNKNOWN"
+            and tx.state["frozen"] is True and tx.state["watermark"] == tx.state["deliveries"] == 0
+            and set(tx.facts) == {"originals", "binding", "reserve", "work",
+                                 "attempt", "attempt_hash", "consumed_by"}
+            and all(list(rows) == ["one"] for rows in tx.facts.values())
+            and originals["intent"].encode() == origin.intent and originals["signal"].encode() == origin.signal
+            and originals["decision"].encode() == origin.decision
+            and attempt["attempt_id"] == tx.get("consumed_by") == t.attempt_id
+            and attempt["claimed_at"] == tx.state["since"] == tx.state["last_time"]
+            and attempt["binding_hash"] == tx.get("binding") and digest(attempt) == tx.get("attempt_hash")
+            and attempt["lease"] == tx.state["lease"] == dict(holder=t.owner, epoch=t.epoch,
+                                                               expires_at=timestamp(t.lease_end))
+            and tx.get("work") == [t.ref, t.ref, t.grant.authorization_id, t.reservation_id]
+            and reserve["intent_id"] == t.ref and reserve["reservation_id"] == t.reservation_id
+            and type(tx.state["reserved"]) is type(reserve["reserved_cents"]) is int
+            and tx.state["reserved"] == reserve["reserved_cents"] == 10000
+            and decision["payload"]["reserved_amount"] == "100.00"
+            and not outbox.pending(tx.db, SCOPE), "RESERVATION_MISMATCH")
+    issued, = tx.db.execute("SELECT intent,decision,issuance,issuance_hash FROM data01.inbox "
+                            "WHERE environment=%s AND account_id=%s", SCOPE).fetchall()
+    grant = issued[2]
+    outbox.validate_binding(intent, decision, grant, attempt["claimed_at"])
+    require(digest(issued[:2]) == digest([intent, decision])
+            and digest(grant) == issued[3] == digest(json.loads(originals["issuance"]))
+            and grant["valid_from"] == timestamp(t.grant.valid_from)
+            and grant["expires_at"] == timestamp(t.grant.expires)
+            and grant["risk_version"] == t.grant.risk_version, "ISSUANCE_MISMATCH")
+
+
+def confirm_sealed(tx, origin, gateway, snapshot, before, current, opening, orders, mapped):
+    """Stage only on locked, independently reread GapCuts from the original call."""
+    require_sealed_history(tx, origin, gateway, snapshot, before, current)
+    t = origin.attempt
+    commits = current.commits
+    require(before.checkpoint.revision == 2 and current.checkpoint.revision == 3
+            and before.commits == commits[:2] and before.acceptances == current.acceptances == 0
+            and [c.phase for c in commits] == ["PENDING", "SEALED_UNACCEPTED", "LATE_MARKER"]
+            and len({c.commit_id for c in commits}) == 3
+            and all(c.attempt == t and c.pending_id == commits[0].commit_id and not c.callbacks
+                    for c in commits)
+            and not commits[0].rows and commits[1].rows == before.records
+            and commits[2].rows + before.records == current.records
+            and current.outcome.position == 2 and current.outcome == gateway.lookup("oms", t.ref)
+            and gateway.counters("oms") == dict(C=1, S=0, calls=("UNKNOWN",)), "OTHER_HISTORY")
+    expected = dict(outcomes=[dict(position=2, state="SEALED_UNACCEPTED", binding=asdict(t))],
+                    orders=[], fills=[], corrections=[], positions=[["SYNTH", 0]],
+                    balances=[["USD", "1000.00"]], unsettled=[["USD", "0.00"]])
+    require(len(snapshot.pages) == 7 and [p["stream"] for p in snapshot.pages] == list(expected)
+            and digest({p["stream"]: p["rows"] for p in snapshot.pages}) == digest(expected),
+            "STREAM_MISMATCH")
+    _sealed_local(tx, origin, opening)
+    locked = store.committed(tx.db)
+    require(orders == (), "LOCAL_ORDERS")
+    require(mapped is not None, "MAPPED_UNAVAILABLE")
+    require(mapped == (), "MAPPED_PRESENT")
+    require(local_indexes(tx.db) == (orders, mapped), "LOCAL_CHANGED")
+    require(locked.revision == tx.revision
+            and digest([locked.state, locked.facts]) == digest([tx.state, tx.facts])
+            and gateway.complete("oms", t.ref, snapshot, tx.revision) is True, "STALE_CUT")
+    tx.add("confirmation", dict(proof=asdict(snapshot), head=asdict(current.checkpoint),
+                                commits=[c.commit_id for c in commits]), "3")
+    tx.add("release", dict(reservation_id=t.reservation_id, amount_minor=tx.state["reserved"],
+                           reason="SEALED_UNACCEPTED", watermark=3))
+    tx.state.update(status="SEALED_UNACCEPTED", reserved=0, since=None, watermark=3)
+    return tx.outcome("SEALED_UNACCEPTED")
