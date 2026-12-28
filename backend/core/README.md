@@ -53,3 +53,27 @@ QA-01 样例仅比较账本投递、批次和金额。没有模拟提交计数�
 ```sh
 python -m pytest 'tests/core/qa03_t4.py::test_s02_three_deliveries_after_exit' -vv -s -rs -p no:cacheprovider
 ```
+
+### QA-03 消费 ACK 发送端
+
+仅限上述短期独占空库。依赖 #50 的源端和 #53（含 #51）的联合裁定与独读。双开关关闭。新建实验时一并创建 `t4_ack_slot`，旧库缺表或缺行即停，禁止补建历史资格。
+
+1. Relay 每投单独留存 `pending = t4.receive(db, view.cursor, callback)`。其中 `received` 是投次，`operation_id` 是结算前由原账本按绑定、投次、回调号和原字节摘要计算的指纹，须等于本投回执的 `transaction_id`。三投同 E1、三个操作号，不能以成交键或收件事务号代替。H6 即使结算进程未返回也只用原 pending 独读，禁止倒填或重结。
+2. 在联合结算事务退出后调用 `sender = AckSender(connect, deliver)` 和 `result = sender.send(t4, pending)`。如源端已作最终查询，另传原 `final_checkpoint=tip`。connect 每次提供同一实验库和 schema 的全新空闲自动提交连接。发送端持有账户与历史锁，新连执行 `backend.oms.qa03.observe`，核当前投次、操作号、原批、唯一耗用和裁定审计后关闭独读连接。仅允许刚裁定的队尾。只入 Core 未核销的节点不具备发送条件。
+3. 每投资格随 T4 裁定插入。发送前另连仅一次性占用与原裁定同事务的资格，独立提交，锁内再核资格、原源端水位、读权和账本后调用 Bridge 的本地 `deliver(message)`。回调须有界，不能重入同账户或发单。占用后中断可能未调用，资格不能证明发送。丢确认、权限失效、回调异常均停步，不回收资格、不自动重试、不重结或另释。
+4. Bridge 按 `ConsumptionAck` 的 scope、generation、binding、ref、n 和 operation_id 对原件，另核 attempt_id、reservation_id、execution_id、callback_id、position、raw_sha256、intake_xid 和 verdict。进程内 `sender.attempt` 在调用前登记，抛错原样传出，`returned=False`。正常返回保留 `response` 原值，包括 None 和 False。即使返回成功，本端 `receiver_status` 仍为 UNKNOWN。须由接收方另行持久去重并独立读回同投原回执后，Relay 才能确认并推进。源端订单 ACK、发送资格、进程内尝试和本地管道收包均不能代证。跨库原子性、共同回退和父进程失证恢复均未证。
+
+就绪后每个节点单独用全新空库和目录，命令示例为
+
+```sh
+python -m pytest 'tests/core/qa03_ack.py::test_h6_send_after_writer_exit' -vv -s -rs -p no:cacheprovider
+```
+
+其余节点同文件，方括号内每个取值独立选择。D2、D3 用原 S02 已投前缀分别核当投，不据发送结果发起下一投。
+
+|函数|参数 ID|
+|---|---|
+|`test_duplicate_operation`|`[D2]`、`[D3]`、`[stale]`、`[wrong-op]`|
+|`test_no_retry`|`[negative]`、`[lost]`|
+|`test_missing_evidence`|`[pending]`、`[core]`、`[op]`、`[history]`、`[rewrite]`、`[slot]`|
+|`test_access_lost_after_claim`|无|

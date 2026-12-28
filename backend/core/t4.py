@@ -37,6 +37,10 @@ CREATE TABLE t4_inbox (
 CREATE TABLE t4_receipt (
     n bigint PRIMARY KEY REFERENCES t4_inbox, audit jsonb NOT NULL
 );
+CREATE TABLE t4_ack_slot (
+    n bigint PRIMARY KEY REFERENCES t4_receipt,
+    operation_id text UNIQUE NOT NULL, claimed_xid xid8 UNIQUE
+);
 CREATE TABLE t4_batch (
     execution_id text PRIMARY KEY, n bigint UNIQUE NOT NULL REFERENCES t4_receipt,
     ref text NOT NULL, attempt_id text NOT NULL, reservation_id text NOT NULL,
@@ -64,6 +68,8 @@ class Cursor:
     applied: int
     # Full top-level IDs retained by the caller, never reconstructed from inbox rows.
     intake_xids: tuple[int, ...] = ()
+    # Retain the delivery fingerprint before settlement, even if the writer exits.
+    operation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,7 +94,7 @@ class View:
     posting: Posting | None
 
 
-def _lock(db):
+def _lock(db, *, create=False):
     # Serialize even with callers using store.locked. Do not rely on an
     # earlier read of OMS, or permit concurrent direct edits of its evidence.
     require_transaction(db)
@@ -97,6 +103,9 @@ def _lock(db):
     _check(db.execute("SELECT environment,account_id FROM oms_control FOR UPDATE").fetchall()
            == [SCOPE], "T4_ACCOUNT")
     db.execute("""LOCK TABLE oms_fact, oms_audit, data01.intake, data01.delivery IN SHARE MODE""")
+    if not create:
+        db.execute("""LOCK TABLE t4_control, t4_inbox, t4_receipt, t4_batch
+                      IN SHARE ROW EXCLUSIVE MODE""")
 
 
 def _account(db, readonly):
@@ -266,10 +275,7 @@ class T4:
         _check(existing_access(self.session, "REPORT", SCOPE)
                and self.session.principal == "sim1", "T4_FORBIDDEN")
         if not readonly:
-            _lock(db)
-            if not create:
-                db.execute("""LOCK TABLE t4_control, t4_inbox, t4_receipt, t4_batch
-                              IN SHARE ROW EXCLUSIVE MODE""")
+            _lock(db, create=create)
         tx = _account(db, readonly)
         original_xids = _original_transactions(db)
         seq, tip = self.oms_anchor
@@ -320,6 +326,11 @@ class T4:
             _check(ordinal == n, "T4_SEQUENCE")
             book._restore_receipt(fill.raw, fill.callback_id, audit)
         rows = tuple(book.audit())
+        if expected.received > expected.applied:
+            op = book._next_delivery(fill.raw, fill.callback_id).fingerprint
+        else:
+            op = rows[-1]["transaction_id"] if rows else None
+        _check(expected.operation_id == op, "T4_OPERATION")
         _check(posting == (_posting(rows[0], accepted.mapped_ref) if rows else None), "T4_BATCH")
         return book, fill, View(expected, book.account(), rows, posting)
 
@@ -333,7 +344,7 @@ class T4:
         """Independent intake commit. Do not receive again to repair a pending head."""
         store._idle(db)
         with db.transaction():
-            _, fill, view = self._restore(db, expected)
+            book, fill, view = self._restore(db, expected)
             _check(expected.received == expected.applied, "T4_PENDING")
             _check(type(callback) is Callback and type(callback.raw) is bytes
                    and type(callback.position) is int and callback == fill, "T4_CALLBACK")
@@ -342,7 +353,8 @@ class T4:
             _one(db.execute("INSERT INTO t4_inbox(n,callback,source_position,raw) VALUES (%s,%s,%s,%s)",
                             (n, fill.callback_id, fill.position, fill.raw)))
             _one(db.execute("UPDATE t4_control SET received=%s", (n,)))
-            mark = replace(expected, received=n, intake_xids=(*expected.intake_xids, xid))
+            mark = replace(expected, received=n, intake_xids=(*expected.intake_xids, xid),
+                           operation_id=book._next_delivery(fill.raw, fill.callback_id).fingerprint)
             self._restore(db, mark)
         return mark
 
@@ -356,7 +368,10 @@ class T4:
         code = book.consume(fill.raw, source=SOURCE, callback_id=fill.callback_id)
         _check(code == ("BOOKED" if view.posting is None else "DUPLICATE"), "T4_VERDICT")
         audit = book.audit()[-1]
+        _check(audit["transaction_id"] == expected.operation_id, "T4_OPERATION")
         _one(db.execute("INSERT INTO t4_receipt VALUES (%s,%s)", (n, Jsonb(audit))))
+        _one(db.execute("INSERT INTO t4_ack_slot(n,operation_id) VALUES (%s,%s)",
+                        (n, expected.operation_id)))
         if code == "BOOKED":
             posting = _posting(audit, self.origin.attempt.ref)
             _one(db.execute("INSERT INTO t4_batch VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
