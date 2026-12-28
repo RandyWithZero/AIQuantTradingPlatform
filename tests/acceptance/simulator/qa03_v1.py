@@ -1,15 +1,18 @@
 """Explicit nodes, each in a fresh Ops database. Only the local v1 interfaces.
 
-The source journal and Core book are process-local. Neither their observations
-nor these tests' exit codes establish durable S, T4 or external monitoring.
+The gateway owns the source directory in a separate process. The parent keeps
+the original T2 binding and reads from storage. Core still books in memory.
 """
 
 import json
 import os
+import sqlite3
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from multiprocessing import get_context
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,6 +27,7 @@ from backend.risk.gate import plan_t1
 from backend.risk.model import Intake, Keys
 from backend.simulator import evidence as sim
 from backend.simulator.gateway import Gateway
+from backend.simulator.proof import project as project_source
 from tests.oms.conftest import connect
 from tests.risk.conftest import ctx, vectors  # noqa: F401
 
@@ -53,8 +57,11 @@ def ms(value):
 
 @pytest.fixture
 def db():
-    if os.getenv("DATA01_OPS_TEST") != "1":
+    if not __debug__ or os.getenv("DATA01_OPS_TEST") != "1":
         pytest.fail("Requires an approved isolated Ops data run")
+    # Only these database nodes depend on the persistent gateway. Fail before T1.
+    from backend.simulator import source
+    assert callable(source.read_committed)
     schema = "qa03_" + uuid4().hex
     with connect(schema) as conn:
         # 001 creates the fixed data01 schema. Never reuse or clear another run.
@@ -215,7 +222,123 @@ def check(tx, stage, ctx, raw, plan, presented):
     return current, fence, verdict
 
 
-def dispatch(db, raw, ctx, plan):
+def write_source(pipe, root, config, origin, local, review):
+    """Single writer. Only an explicit request from the parent advances it."""
+    with pipe:
+        ticket = origin.attempt
+        ref = ticket.ref
+        gateway = Gateway(config, origin, local, review, SESSIONS.get, source_dir=root)
+        gateway.preflight(ticket.owner, ticket)
+        assert gateway.lookup("oms", ref) is None
+        pipe.send(gateway.counters("oms"))
+        accepted = fill = None
+        while True:
+            try:
+                action, arg = pipe.recv()
+            except EOFError:
+                return
+            if action == "submit" and accepted is None:
+                accepted = gateway.submit(ticket.owner, ticket)
+                callbacks = (accepted.response,)
+                result = accepted
+            elif action == "query" and accepted is not None:
+                result = gateway.query("oms", ref, arg)
+                assert gateway.complete("oms", ref, result, arg)
+                assert gateway.reread("oms", ref, result.watermark) == result
+            elif action == "match" and accepted is not None and fill is None:
+                fill = gateway.match("venue", ref, *arg)
+                done, = gateway.replay("oms", ref, (3,))
+                callbacks = (accepted.response, fill, done)
+                result = fill
+            elif action == "replay" and fill is not None:
+                result, = gateway.replay("oms", ref, (arg,))
+            else:
+                raise AssertionError("Unexpected source operation")
+            assert gateway.lookup("oms", ref) == accepted
+            for callback in callbacks:
+                gateway.verify_callback("oms", ref, callback)
+            pipe.send((result, callbacks, gateway.counters("oms")))
+
+
+def receive(pipe):
+    if not pipe.poll(30):
+        raise TimeoutError("SOURCE_UNKNOWN")
+    return pipe.recv()
+
+
+@contextmanager
+def writer(root, config, origin, local, review):
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    process = ctx.Process(target=write_source, args=(child, root, config, origin, local, review))
+    process.start()
+    child.close()
+    try:
+        with parent:
+            assert receive(parent) == dict(C=0, S=0, calls=())
+            yield parent
+    finally:
+        process.join(30)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+    assert process.exitcode == 0
+
+
+class Source:
+    """Keep the read key and observed prefix outside the gateway process."""
+
+    def __init__(self, root, config, origin, pipe):
+        self.root, self.config, self.origin, self.pipe = root, config, origin, pipe
+        self.cut = None
+
+    def read(self, retained):
+        from backend.simulator.source import read_committed
+        return read_committed(self.root, self.config, self.origin, SESSIONS.get, "oms",
+                              self.origin.attempt.ref, retained=retained)
+
+    def request(self, action, arg=None, *, lose_checkpoint=False):
+        prior = self.cut
+        assert (prior is None) == (action == "submit")
+        try:
+            self.pipe.send((action, arg))
+            result, callbacks, self.counters = receive(self.pipe)
+        except (EOFError, OSError):
+            self.pipe.close()
+            emit("writer_unavailable", action=action, ref=self.origin.attempt.ref,
+                 gateway_calls="UNKNOWN", source_terminal="UNKNOWN")
+            raise
+        assert self.counters == dict(C=1, S=1, calls=("ACCEPTED",))
+        if lose_checkpoint:
+            # Only in the negative node, after the gateway returns and before mapping.
+            (self.root / "checkpoint.db").rename(self.root / "held.db")
+        try:
+            current = self.read(() if prior is None else (prior.checkpoint,))
+        except Exception:
+            self.pipe.close()
+            emit("read_failed", action=action, gateway_calls=self.counters["C"],
+                 ref=self.origin.attempt.ref, source_terminal="UNKNOWN")
+            raise
+        if prior is None:
+            assert current.checkpoint.revision == 1 and current.outcome == result
+            assert current.callbacks == (result.response,)
+        else:
+            assert current.outcome == prior.outcome
+            assert current.checkpoint.revision == prior.checkpoint.revision + int(action != "replay")
+            if action == "replay":
+                assert current == prior
+        assert current.callbacks == callbacks
+        if action == "query":
+            assert current.records == tuple(result.records)
+        if action in ("match", "replay"):
+            ack, trade, done = current.callbacks
+            assert ack == current.outcome.response and trade == result
+            assert decode(done.raw, "ExecutionReport")["payload"]["status"] == "FILLED"
+        self.cut = current
+        return result
+
+
+def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False):
     with store.locked(db, "T2") as tx:
         check(tx, "T2", ctx, raw, plan, LEASE)
         attempt = Attempt(str(uuid4()), tx.get("binding"), LEASE, ctx.now)
@@ -249,32 +372,26 @@ def dispatch(db, raw, ctx, plan):
                             current.kill_switch, current.frozen, tx.state["since"], verdict.passed)
         config = sim.Config(*SCOPE, "synthetic", "in_process", False, False,
                             "SYNTH", "LOCAL_SIM", "USD", 1)
-        gateway = Gateway(config, origin, local, review, SESSIONS.get)
-        gateway.preflight(lease.holder, ticket)
+        pipe = stack.enter_context(writer(root, config, origin, local, review))
+        source = Source(root, config, origin, pipe)
         check(tx, "H3", ctx, raw, plan, attempt)
-        assert gateway.counters("oms") == dict(C=0, S=0, calls=())
-        assert gateway.lookup("oms", ticket.ref) is None
         emit("before_submit", ticket=asdict(ticket), config=asdict(config), review=asdict(review))
-        accepted = gateway.submit(lease.holder, ticket)
+        accepted = source.request("submit", lose_checkpoint=lose_checkpoint)
         assert accepted.state == "ACCEPTED" and accepted.ref == ticket.ref
-        assert gateway.lookup("oms", ticket.ref) == accepted
-        ack = gateway.verify_callback("oms", ticket.ref, accepted.response)
+        ack = decode(source.cut.callbacks[0].raw, "ExecutionReport")
         assert ack["payload"]["status"] == "ACK"
+        emit("before_mapping", checkpoint=asdict(source.cut.checkpoint), outcome=asdict(source.cut.outcome))
         tx.add("mapping", dict(ref=accepted.ref, order=accepted.order_id, position=accepted.position,
                                ack=accepted.response.raw.decode(), callback=accepted.response.callback_id))
         tx.state["status"] = "OPEN"
-    return gateway, ticket
+    return source, ticket
 
 
-def source_cut(gateway, ticket, revision):
+def source_cut(source, ticket, revision):
     ref = ticket.ref
-    counters = gateway.counters("oms")
-    cut = gateway.query("oms", ref, revision)
-    emit("instance_only", counters=counters, snapshot=asdict(cut))
-    assert counters == dict(C=1, S=1, calls=("ACCEPTED",))
-    assert gateway.complete("oms", ref, cut, revision)
+    cut = source.request("query", revision)
+    emit("barrier", counters=source.counters, checkpoint=asdict(source.cut.checkpoint), snapshot=asdict(cut))
     assert cut.watermark == cut.manifest["barrier"] == len(cut.records)
-    assert gateway.reread("oms", ref, cut.watermark) == cut
     streams = {page["stream"]: page["rows"] for page in cut.pages}
     assert len(streams) == len(cut.pages) == 7
     assert streams["corrections"] == [] and streams["unsettled"] == [["USD", "0.00"]]
@@ -285,15 +402,15 @@ def source_cut(gateway, ticket, revision):
     return streams
 
 
-def open_book(db, gateway, ticket, ctx, raw, plan, opening):
+def open_book(db, source, ticket, ctx, raw, plan, opening):
     """Translate only verified source and committed local facts into Core's input."""
     with store.locked(db, "READ_MAPPING") as tx:
         work = verify_work(tx, ctx, raw, plan)
         assert tx.state["status"] == "OPEN"
-        streams = source_cut(gateway, ticket, tx.revision)
+        streams = source_cut(source, ticket, tx.revision)
         assert streams["fills"] == [] and streams["orders"][0]["status"] == "OPEN"
         assert streams["positions"] == [["SYNTH", 0]] and streams["balances"] == [["USD", opening]]
-        original = gateway.lookup("oms", ticket.ref)
+        original = source.cut.outcome
         assert original.state == "ACCEPTED" and original.position == streams["outcomes"][0]["position"]
         mapping = tx.get("mapping")
         assert mapping == dict(ref=original.ref, order=original.order_id, position=original.position,
@@ -345,14 +462,14 @@ def committed(db, ticket):
         return tx
 
 
-def deliver(db, gateway, ticket, book, ctx, plan, qa, count):
+def deliver(db, source, ticket, book, ctx, plan, qa, count):
     ref = ticket.ref
     e1 = qa["executions"]["E1"]
     report = replace(ctx.session, principal="sim1", role="LOCAL_SIM", operation="REPORT")
     assert existing_access(report, "REPORT", SCOPE)
     qty = int(e1["quantity_delta"])
-    fill = gateway.match("venue", ref, e1["execution_id"], qty, e1["price"])
-    event = gateway.verify_callback("oms", ref, fill)
+    fill = source.request("match", (e1["execution_id"], qty, e1["price"]))
+    event = decode(fill.raw, "ExecutionReport")
     p = event["payload"]
     decision = json.loads(plan.decision)
     assert event["causation_id"] == decision["event_id"]
@@ -367,8 +484,8 @@ def deliver(db, gateway, ticket, book, ctx, plan, qa, count):
     for n in range(count):
         callback = fill
         if n:
-            callback, = gateway.replay("oms", ref, (int(p["source_sequence"]),))
-        assert callback == fill and gateway.verify_callback("oms", ref, callback) == event
+            callback = source.request("replay", int(p["source_sequence"]))
+        assert callback == fill and decode(callback.raw, "ExecutionReport") == event
         before = book.account()
         emit("E1", ordinal=n + 1, callback=callback.callback_id, raw=callback.raw.decode(),
              position=callback.position, session=asdict(report))
@@ -377,7 +494,7 @@ def deliver(db, gateway, ticket, book, ctx, plan, qa, count):
         rows = book.audit()
         receipt = rows[-1]
         local = committed(db, ticket)
-        emit("receipt", receipt=receipt, counters=gateway.counters("oms"),
+        emit("receipt", receipt=receipt, counters=source.counters,
              owner=local.get("consumed_by"), oms_reserved_cents=local.state["reserved"])
         assert result == receipt["result"] == ("DUPLICATE" if n else "BOOKED")
         assert len(rows) == receipt["received_sequence"] == n + 1
@@ -386,6 +503,8 @@ def deliver(db, gateway, ticket, book, ctx, plan, qa, count):
         assert receipt["event_id"] == event["event_id"] and receipt["report_id"] == p["report_id"]
         assert receipt["attempt_id"] == ticket.attempt_id and receipt["execution_id"] == p["execution_id"]
         assert receipt["reservation_id"] == ticket.reservation_id
+        assert receipt["epoch"] == ticket.epoch and receipt["intent_hash"] == ticket.order_hash
+        assert receipt["decision_hash"] == ticket.grant.decision_hash
         assert receipt["batch"] == (None if n else dict(execution_id=p["execution_id"], shares=qty,
                                                         securities_debit=str(cost), cash_credit=str(cost)))
         delta = tuple(a - b for a, b in zip(economics(after), economics(before), strict=True))
@@ -395,11 +514,11 @@ def deliver(db, gateway, ticket, book, ctx, plan, qa, count):
         emit("difference", cash_usd=delta[0], shares=delta[1], reserved_usd=delta[2],
              batches=delta[3], consumed_usd=consumed, other_decrease_usd=-delta[2] - consumed)
         assert economics(after) == (900, 10, 0, 1)
-        assert gateway.counters("oms") == dict(C=1, S=1, calls=("ACCEPTED",))
+        assert source.counters == dict(C=1, S=1, calls=("ACCEPTED",))
     return fill, p
 
 
-def run_case(case, count, db, ctx, vectors):
+def prepare(case, count, db, ctx, vectors):
     data = INPUT.read_bytes()
     assert sha256(data).hexdigest() == CHECKSUM
     qa = json.loads(data)
@@ -415,31 +534,57 @@ def run_case(case, count, db, ctx, vectors):
     emit(case, fixture=CHECKSUM, initial=initial, scenario=scenario, aliases={"I": json.loads(raw)["payload"],
          "A1": keys.authorization_id}, policy=qa["policy"], mandate=asdict(ctx.mandate))
     plan = issue(db, raw, ctx, keys)
-    gateway, ticket = dispatch(db, raw, ctx, plan)
-    book = open_book(db, gateway, ticket, ctx, raw, plan, initial["cash"])
-    baseline = committed(db, ticket)
-    for n in range(count):
-        if n:
-            replay_intent(db, ctx, raw, keys, plan)
-        current = committed(db, ticket)
-        assert current.facts == baseline.facts and current.state == baseline.state
-        assert current.revision == baseline.revision + n
-        assert economics(book.account()) == (1000, 0, 100, 0) and not book.audit()
-        cut = source_cut(gateway, ticket, current.revision)
-        assert not cut["fills"] and cut["orders"][0]["status"] == "OPEN"
-        assert cut["positions"] == [["SYNTH", 0]] and cut["balances"] == [["USD", initial["cash"]]]
-        emit("I", ordinal=n + 1, owner=current.get("consumed_by"), account=book.account())
+    return qa, ctx, raw, keys, plan
 
-    fill, payload = deliver(db, gateway, ticket, book, ctx, plan, qa, count)
+
+def run_case(case, count, db, ctx, vectors, root):
+    qa, ctx, raw, keys, plan = prepare(case, count, db, ctx, vectors)
+    opening = qa["initial_state"]["cash"]
+    with ExitStack() as stack:
+        source, ticket = dispatch(db, raw, ctx, plan, stack, root)
+        book = open_book(db, source, ticket, ctx, raw, plan, opening)
+        baseline = committed(db, ticket)
+        for n in range(count):
+            if n:
+                replay_intent(db, ctx, raw, keys, plan)
+            current = committed(db, ticket)
+            assert current.facts == baseline.facts and current.state == baseline.state
+            assert current.revision == baseline.revision + n
+            assert economics(book.account()) == (1000, 0, 100, 0) and not book.audit()
+            cut = source_cut(source, ticket, current.revision)
+            assert not cut["fills"] and cut["orders"][0]["status"] == "OPEN"
+            assert cut["positions"] == [["SYNTH", 0]] and cut["balances"] == [["USD", opening]]
+            emit("I", ordinal=n + 1, owner=current.get("consumed_by"), account=book.account())
+
+        fill, payload = deliver(db, source, ticket, book, ctx, plan, qa, count)
+        live = source_cut(source, ticket, committed(db, ticket).revision)
+
+    # The writer exited. Only the original input, reference and retained tip
+    # go into the new read. Compare the response with the pre-exit copy afterwards.
+    recovered = source.read((source.cut.checkpoint,))
+    assert recovered == source.cut
+    # One acceptance, one match, and a barrier for mapping, each I and final.
+    assert recovered.checkpoint.revision == 4 + count
+    ack, trade, done = recovered.callbacks
+    assert trade == fill and ack == recovered.outcome.response
+    assert decode(done.raw, "ExecutionReport")["payload"]["status"] == "FILLED"
+    streams = project_source(recovered.records, int(qa["intent"]["quantity"]))
+    assert streams == live
     final = committed(db, ticket)
-    streams = source_cut(gateway, ticket, final.revision)
+    assert final.facts == baseline.facts and final.state == baseline.state
+    assert final.state["reserved"] == 10000 and final.get("mapping")["callback"] == ack.callback_id
+    assert final.get("mapping")["ack"].encode() == ack.raw
     match, = streams["fills"]
     order, = streams["orders"]
     assert match["order"] == order["order"] and match["position"] == fill.position
     assert match["binding"] == asdict(ticket)
     assert match["economics"] == {k: v for k, v in payload.items() if k not in ("report_id", "source_sequence")}
     assert order["status"] == "FILLED" and order["leaves"] == 0 and order["cumulative"] == 10
-    oracle = qa["oracles"][scenario["oracle"]]
+    oracle = qa["oracles"]["filled_once"]
+    accepted = [r for r in recovered.records if r["kind"] == "OUTCOME"]
+    assert len(accepted) == oracle["submissions"] == 1
+    assert accepted[0]["identity"] == ticket.ref and accepted[0]["content"]["state"] == "ACCEPTED"
+    assert source.counters["C"] == oracle["calls"] == 1
     assert streams["balances"] == [["USD", oracle["cash"]]]
     assert streams["positions"] == [["SYNTH", int(oracle["position"])]]
     assert sum(row["batch"] is not None for row in book.audit()) == oracle["ledger_business_events"]
@@ -450,13 +595,35 @@ def run_case(case, count, db, ctx, vectors):
     assert book.reconcile(scope=SCOPE, source=SOURCE, cash=dict(streams["balances"]),
                           shares=str(streams["positions"][0][1]), reserved_usd=f"{remaining:.2f}")
     # No test-side T4 write. Core's computed zero cannot retire the OMS hold.
-    emit("local_only", core=book.account(), oms=final.state, durable_source="UNKNOWN",
-         release_count="UNKNOWN", audit=db.execute("SELECT * FROM oms_audit ORDER BY seq").fetchall())
+    emit("after_writer_exit", ref=ticket.ref, checkpoint=asdict(recovered.checkpoint),
+         callbacks=[dict(asdict(cb), raw=cb.raw.decode()) for cb in recovered.callbacks],
+         gateway_calls=source.counters["C"],
+         source_acceptances=len(accepted), source_matches=len(streams["fills"]), mapping=final.get("mapping"),
+         core=book.account(), durable_t4="UNKNOWN", oms=final.state, reservation_id=ticket.reservation_id,
+         reservation_consumed="UNKNOWN", release_count="UNKNOWN",
+         audit=db.execute("SELECT * FROM oms_audit ORDER BY seq").fetchall())
 
 
-def test_s01_local_chain(db, ctx, vectors):
-    run_case("S01", 1, db, ctx, vectors)
+def test_s01_local_chain(db, ctx, vectors, tmp_path):
+    run_case("S01", 1, db, ctx, vectors, tmp_path / "s01")
 
 
-def test_s02_local_replays(db, ctx, vectors):
-    run_case("S02", 3, db, ctx, vectors)
+def test_s02_local_replays(db, ctx, vectors, tmp_path):
+    run_case("S02", 3, db, ctx, vectors, tmp_path / "s02")
+
+
+def test_s01_missing_checkpoint_before_mapping(db, ctx, vectors, tmp_path):
+    _, ctx, raw, _, plan = prepare("S01", 1, db, ctx, vectors)
+    root = tmp_path / "missing"
+    with ExitStack() as stack:
+        with pytest.raises(sqlite3.OperationalError, match="unable to open database"):
+            dispatch(db, raw, ctx, plan, stack, root, lose_checkpoint=True)
+    assert (root / "held.db").is_file() and not (root / "checkpoint.db").exists()
+    with db.transaction():
+        tx = store.committed(db)
+        verify_work(tx, ctx, raw, plan)
+        assert tx.revision == 3 and tx.state["status"] == "ATTEMPTED"
+        assert tx.get("attempt")["attempt_id"] == tx.get("consumed_by")
+        assert tx.get("mapping") is None and tx.get("release") is None
+        emit("source_unknown", owner=tx.get("consumed_by"), reserved_cents=tx.state["reserved"],
+             durable_source="UNKNOWN", durable_t4="UNKNOWN")
