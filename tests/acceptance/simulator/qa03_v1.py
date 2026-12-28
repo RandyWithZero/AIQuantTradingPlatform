@@ -24,7 +24,7 @@ from backend.data import outbox, quotes
 from backend.oms import store
 from backend.risk.dispatch import Attempt, Fence, Lease, existing_access, recheck
 from backend.risk.gate import plan_t1
-from backend.risk.model import Intake, Keys
+from backend.risk.model import Intake, Keys, Plan, Verdict
 from backend.simulator import evidence as sim
 from backend.simulator.gateway import Gateway
 from backend.simulator.proof import project as project_source
@@ -181,6 +181,12 @@ def commit_intent(db, raw, ctx, keys, *, locked_check=None):
             return plan
         if rejected is not None and plan.verdict.reasons != (rejected,):
             raise ValueError("REJECTED_QUOTE_VERDICT_MISMATCH")
+        if plan.verdict.primary in ("VERSION_UNSUPPORTED", "CURRENCY_MISMATCH", "SCHEMA_INVALID",
+                                    "UNIT_INVALID", "FORBIDDEN"):
+            # S26 contract and ACL refusals carry one reason and no decision or grant.
+            assert plan == Plan(Verdict((plan.verdict.primary,)))
+            tx.outcome(plan.verdict.primary)
+            return plan
         if plan.verdict.primary in ("QUOTE_DELAYED", "QUOTE_FUTURE", "POSITIONS_STALE", "ENTITLEMENT_MISSING"):
             assert plan.decision is not None and plan.issuance is plan.reservation is None
             assert plan.binding_hash is plan.replay_id is None
