@@ -77,3 +77,31 @@ python -m pytest 'tests/core/qa03_ack.py::test_h6_send_after_writer_exit' -vv -s
 |`test_no_retry`|`[negative]`、`[lost]`|
 |`test_missing_evidence`|`[pending]`、`[core]`、`[op]`、`[history]`、`[rewrite]`、`[slot]`|
 |`test_access_lost_after_claim`|无|
+
+### QA-03 S07/S08 冻结期间的原单回报
+
+范围限定为[恢复协议](../../docs/architecture/simulator-recovery.md)的 H3、H4、H7 和已映射原单的完整迟到成交。仅处理原 E1 的真实模拟回调。冻结仍阻止新增风险，不补造回调、解冻、重发、冲正或另释。无恢复交接时仍要求第 4 笔为 CALL 且映射同笔、未冻结。#61 两个旧 boundary 对照不传新参数，仍应拒于 `T4_ORIGINAL_TRANSACTION`。
+
+Relay 在原 `T4(..., oms_anchor, recovery=proof)` 传 `backend.core.recovery.Recovery`。父进程须在相应时点保留以下输入，不能在结算时从待核行反推。示例见 `tests/core/qa03_recovery.py` 的 `Capture` 与 `original`。
+
+|时点|交接与校验|
+|---|---|
+|CALL 前及接受后|原案号、同库身份（#61 的 database 前七列）、call.owners、CALL xid8 和首次接受检查点。核 CALL 已回滚、T2 原尝试与消费未换笔。|
+|RECOVER 后、T3 前|独立连接在两次 H7 交件前分别留版本 4 控制行 xmin、指纹，要求相同。留两次实际传输件各自的 `digest(asdict(snapshot))` 和源提交检查点。首件 S07 缺 fills 页或 S08 摘要错误均不能恢复映射。|
+|T3 后|原提交返回的 xid8、独读版本 5 与指纹。核 T3 已提交、映射与审计同笔、原 ACK 同字节，逐笔重建状态、事实和增量。S07 成交/终态在 8/9，屏障在 10/11。S08 屏障在 8/9，OPEN 后才有成交/终态 10/11。两道屏障必须为同单、同代、争议版本 4 的全账户查询。第二件须与源端连续原档重新投影的全部七流一致。|
+|T4 每投|原 checkpoint 参数为原成交及两屏障均已提交的版本 4，末位置 11。初始化、收件、结算及重读共用校验。只在 Relay 的 `backend.oms.qa03.settle` 最外层事务中联合记账和耗用。仅 Core 返回不能证明 OMS 已交。新连 `observe` 核实后才进入消费 ACK。|
+
+专项复用 #61 组合中的原 OMS 工作者、#53 联合核销及 #54/#56/#57 确收。S07 取得 D1 严格实返和独立持久回执后才重取 D2。同 X 仅一批，零费，借证券、贷现金各 100.00 USD，耗用原预留 10000 分，另释零。缺证即停，保全未决与既有账批，不重结。保留双关、独占临时空库、同一源实例和受信父进程限制。RECOVER 的 xmin 仅为本轮短期行版本。未证回绕、共同回退、跨库原子性和外部独立保全。
+
+就绪后每个节点仅选一次，各用新库和目录。例如
+
+```sh
+python -m pytest 'tests/core/qa03_recovery.py::test_frozen_original[S07]' -vv -s -rs -p no:cacheprovider
+```
+
+|函数|单选 ID|
+|---|---|
+|`test_frozen_original`|`[S07]`、`[S08]`|
+|`test_stop_before_write`|`[recover-S07]`、`[mapping-S07]`、`[t3-S07]`、`[missing-S07]`、`[wrong-S07]`、`[bad-S07]`，另六个把 S07 换为 S08|
+|`test_s07_both_barriers`|无。只改已读副本，分别移去或换掉一处屏障，未改源库。|
+|`test_s08_unbound_callback`、`test_direct_frozen_still_held`|无。分别拒绝错回调和直通后冻结。|
