@@ -187,14 +187,14 @@ def issue(db, raw, ctx, keys, *, locked_check=None):
     return plan
 
 
-def verify_work(tx, ctx, raw, plan):
+def verify_work(tx, ctx, raw, plan, *, frozen=False):
     """Compare independently committed DATA and OMS records under the account lock."""
     ref = plan.reservation.intent_id
     grant = json.loads(plan.issuance)
     assert tx.get("originals") == originals(ctx, raw, plan)
     assert tx.get("binding") == plan.binding_hash
     assert wire(tx.get("reserve")) == wire(asdict(plan.reservation))
-    assert tx.state["reserved"] == 10000 and tx.state["frozen"] is False
+    assert tx.state["reserved"] == 10000 and tx.state["frozen"] is frozen
     assert not outbox.pending(tx.db, SCOPE)
     work = tx.db.execute("""
         SELECT intent_id::text, client_order_ref::text, authorization_id::text, reservation_id::text
@@ -374,7 +374,7 @@ class Source:
         return result
 
 
-def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_claim=None):
+def claim(db, raw, ctx, plan, *, before_claim=None):
     with store.locked(db, "T2") as tx:
         if before_claim is not None:
             before_claim(tx)
@@ -384,32 +384,42 @@ def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_c
         tx.add("attempt_hash", digest(asdict(attempt)))
         tx.add("consumed_by", attempt.attempt_id)
         tx.state["status"] = "ATTEMPTED"
+    return attempt
 
+
+def submission(tx, ctx, raw, plan, attempt):
+    current, fence, verdict = check(tx, "CALL", ctx, raw, plan, attempt)
+    original = tx.get("originals")
+    order = json.loads(original["intent"])["payload"]
+    risk = json.loads(original["decision"])["payload"]
+    issuance = json.loads(original["issuance"])
+    grant = sim.Grant("synthetic-risk", issuance["decision_event_id"], issuance["decision_hash"],
+                      issuance["authorization_id"], ms(issuance["valid_from"]),
+                      ms(issuance["expires_at"]), issuance["risk_version"])
+    lease = fence.lease
+    ticket = sim.Attempt(sim.DOMAIN, order["intent_id"], order["idempotency_key"],
+                         order["intent_hash"], risk["decision_id"], issuance["reservation_id"],
+                         grant, fence.attempt.attempt_id, lease.holder, lease.epoch, ms(lease.expires_at))
+    origin = sim.Origin(ctx.signal, raw, plan.decision, ticket, digest(asdict(grant)),
+                        digest(asdict(ticket)), sim.GENERATION)
+    local = sim.Local(sim.GENERATION, (ticket,), fence.consumed_by, grant, fence.work[3],
+                      risk["reserved_amount"], (), (fence.work[1],), (), (), fence.history_verified)
+    assert current.quote.as_of == sim.START
+    review = sim.Review(ms(current.now), lease.holder, lease.epoch, ticket.lease_end,
+                        current.risk_version, current.mandate.policy_hash, origin.attempt_digest,
+                        0, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
+                        current.healthy, current.entitled, current.quote.delayed, current.revoked,
+                        current.kill_switch, current.frozen, tx.state["since"], verdict.passed)
+    config = sim.Config(*SCOPE, "synthetic", "in_process", False, False,
+                        "SYNTH", "LOCAL_SIM", "USD", 1)
+    return config, origin, local, review
+
+
+def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_claim=None):
+    attempt = claim(db, raw, ctx, plan, before_claim=before_claim)
     with store.locked(db, "CALL") as tx:
-        current, fence, verdict = check(tx, "CALL", ctx, raw, plan, attempt)
-        original = tx.get("originals")
-        order = json.loads(original["intent"])["payload"]
-        risk = json.loads(original["decision"])["payload"]
-        issuance = json.loads(original["issuance"])
-        grant = sim.Grant("synthetic-risk", issuance["decision_event_id"], issuance["decision_hash"],
-                          issuance["authorization_id"], ms(issuance["valid_from"]),
-                          ms(issuance["expires_at"]), issuance["risk_version"])
-        lease = fence.lease
-        ticket = sim.Attempt(sim.DOMAIN, order["intent_id"], order["idempotency_key"],
-                             order["intent_hash"], risk["decision_id"], issuance["reservation_id"],
-                             grant, fence.attempt.attempt_id, lease.holder, lease.epoch, ms(lease.expires_at))
-        origin = sim.Origin(ctx.signal, raw, plan.decision, ticket, digest(asdict(grant)),
-                            digest(asdict(ticket)), sim.GENERATION)
-        local = sim.Local(sim.GENERATION, (ticket,), fence.consumed_by, grant, fence.work[3],
-                          risk["reserved_amount"], (), (fence.work[1],), (), (), fence.history_verified)
-        assert current.quote.as_of == sim.START
-        review = sim.Review(ms(current.now), lease.holder, lease.epoch, ticket.lease_end,
-                            current.risk_version, current.mandate.policy_hash, origin.attempt_digest,
-                            0, ms(current.portfolio.as_of), current.clock_skew_ms, current.connected,
-                            current.healthy, current.entitled, current.quote.delayed, current.revoked,
-                            current.kill_switch, current.frozen, tx.state["since"], verdict.passed)
-        config = sim.Config(*SCOPE, "synthetic", "in_process", False, False,
-                            "SYNTH", "LOCAL_SIM", "USD", 1)
+        config, origin, local, review = submission(tx, ctx, raw, plan, attempt)
+        ticket = origin.attempt
         pipe = stack.enter_context(writer(root, config, origin, local, review))
         source = Source(root, config, origin, pipe)
         check(tx, "H3", ctx, raw, plan, attempt)
