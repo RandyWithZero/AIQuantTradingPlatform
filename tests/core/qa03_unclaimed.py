@@ -77,8 +77,8 @@ def _verify_order(db, origin, revision):
         _require(tx.get("work") == [ref, ref, keys.authorization_id, keys.reservation_id], "S16_WORK")
 
 
-class BatchWindow:
-    """Parent retains the pre-T1 origin and relation identities for this one node."""
+class _BatchReads:
+    """Shared physical reads. Each scenario must bind its own input and OMS cut."""
 
     def __init__(self, db, origin):
         store._idle(db)
@@ -86,12 +86,12 @@ class BatchWindow:
         self._sessions = set()
         _require(fullmatch(r"qa03_[0-9a-f]{32}", origin.schema)
                  and origin.schema == origin.database[3], "S16_SCHEMA")
-        order = outbox.canonical_intent(decode(origin.raw, "OrderIntent"))
-        self._ref = order["intent_id"]
+        self._ref = self._reference(origin)
         with db.transaction():
             _require(recovery._database(db) == origin.database, "S16_DATABASE")
             session = workers._session(db)
             session.verify(origin.database, db.info.backend_pid)
+            self._writer_session = session
             self._sessions.add(session)
             tx = store.committed(db)
             _require(tx.revision == 0 and tx.state["status"] == "EMPTY" and not tx.facts
@@ -117,34 +117,23 @@ class BatchWindow:
             else:
                 (count,), = db.execute(f"SELECT count(*) FROM {name}").fetchall()
                 sample.counts[name] = count
-        _verify_order(db, origin, revision)
+        self._verify_cut(db, origin, revision, sample.stage)
 
     def _finish(self, sample, error):
         result = sample.result()
         try:
-            q.emit("S16_LEDGER", **asdict(sample), ref=self._ref, keys=asdict(self._origin.keys),
+            q.emit(self._event, **self._details(), **asdict(sample), ref=self._ref, keys=asdict(self._origin.keys),
                    intent_sha256=sha256(self._origin.raw).hexdigest(), database=self._origin.database,
                    setup_xid=self._setup, relations=dict(zip(TABLES, self._relations)), result=result)
         except Exception as report_error:
             if result == "FAIL":
                 raise AssertionError("S16_UNEXPECTED_LEDGER_ROWS", sample) from report_error
-            raise RuntimeError("BLOCKED:S16_LEDGER_REPORT", sample) from report_error
+            raise RuntimeError(f"BLOCKED:{self._event}_REPORT", sample) from report_error
         if result == "FAIL":
             raise AssertionError("S16_UNEXPECTED_LEDGER_ROWS", sample) from error
         if result != "EMPTY":
-            raise RuntimeError("BLOCKED:S16_LEDGER_EVIDENCE", sample) from error
+            raise RuntimeError(f"BLOCKED:{self._event}_EVIDENCE", sample) from error
         return sample.counts["t4_batch"]
-
-    def check_local(self, tx, origin):
-        """Same-transaction guard for #75 snapshots. Never the independent L."""
-        sample = _Sample("local")
-        try:
-            self._scan(tx.db, origin, tx.revision, sample)
-        except Exception as error:
-            sample.gap = f"local:{type(error).__name__}"
-            self._finish(sample, error)
-        else:
-            self._finish(sample, None)
 
     def observe(self, origin, stage, *, revision):
         """Read a new committed cut. Keep observed violations on later loss."""
@@ -170,3 +159,29 @@ class BatchWindow:
             sample.gap = f"{phase}:{type(error).__name__}"
             return self._finish(sample, error)
         return self._finish(sample, None)
+
+
+class BatchWindow(_BatchReads):
+    """S16 requires a valid original order and its issued decision after T1."""
+
+    _event = "S16_LEDGER"
+
+    def _reference(self, origin):
+        return outbox.canonical_intent(decode(origin.raw, "OrderIntent"))["intent_id"]
+
+    def _details(self):
+        return {}
+
+    def _verify_cut(self, db, origin, revision, stage):
+        _verify_order(db, origin, revision)
+
+    def check_local(self, tx, origin):
+        """Same-transaction guard for #75 snapshots. Never the independent L."""
+        sample = _Sample("local")
+        try:
+            self._scan(tx.db, origin, tx.revision, sample)
+        except Exception as error:
+            sample.gap = f"local:{type(error).__name__}"
+            self._finish(sample, error)
+        else:
+            self._finish(sample, None)
