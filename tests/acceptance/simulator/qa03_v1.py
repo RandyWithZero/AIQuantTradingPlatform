@@ -140,8 +140,10 @@ def check_writes(db):
     assert len({audit[name] for name in ("T1", "RECEIVE", "T2", "CALL")}) == 4
 
 
-def issue(db, raw, ctx, keys):
+def issue(db, raw, ctx, keys, *, locked_check=None):
     with store.locked(db, "T1") as tx:
+        if locked_check is not None:
+            locked_check(tx)
         assert tx.revision == 0 and not tx.facts and tx.state["status"] == "EMPTY"
         assert ctx.portfolio.reserved_cents == tx.state["reserved"] == 0
         assert not outbox.pending(db, SCOPE)
@@ -801,15 +803,22 @@ def prepare(case, count, db, ctx, vectors):
 
 
 def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None, confirmations=None):
-    from backend.oms.qa03 import observe
     from tests.acceptance.simulator.qa03_confirmation import Confirmations
 
     schema, = db.execute("SELECT current_schema()").fetchone()
-    # Only S01/S02 own this handoff. Direct callers of deliver (S03/S04) are separate.
+    # Direct callers of deliver (S03/S04) are separate.
     if confirmations is None:
         confirmations = Confirmations(schema)
     assert type(confirmations) is Confirmations and confirmations.schema == schema
     qa, ctx, raw, keys, plan = prepare(case, count, db, ctx, vectors)
+    return complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, fault=fault, ordinal=ordinal)
+
+
+def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=None, ordinal=None):
+    """Continue from the original committed T1/RECEIVE without projecting another I."""
+    from backend.oms.qa03 import observe
+
+    schema = confirmations.schema
     opening = qa["initial_state"]["cash"]
     with ExitStack() as stack:
         source, ticket = dispatch(db, raw, ctx, plan, stack, root)
