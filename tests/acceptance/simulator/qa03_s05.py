@@ -77,17 +77,25 @@ def _empty(db, root):
     for relation in ("oms_fact", "oms_audit", "data01.quote", "data01.intake", "data01.event_key",
                      "data01.delivery", "data01.inbox", "data01.outbox"):
         assert not db.execute(f"SELECT 1 FROM {relation} LIMIT 1").fetchall(), relation
+    _no_dispatch(db, root)
+    return row
+
+
+def _no_dispatch(db, root):
     assert not root.exists()
     assert db.execute("""
         SELECT to_regclass('t4_control'), to_regclass('t4_inbox'), to_regclass('t4_receipt'),
                to_regclass('t4_batch'), to_regclass('t4_ack_slot')
     """).fetchone() == (None,) * 5
-    return row
 
 
 def _written(db, origin, ctx):
     """Inside the actual outer T1, after store.locked flushed facts, audit and control."""
     pid, xid = db.execute("SELECT pg_backend_pid(), pg_current_xact_id_if_assigned()::text").fetchone()
+    return H1(os.getpid(), pid, xid, *_pending(db, origin, ctx, xid))
+
+
+def _pending(db, origin, ctx, xid):
     assert _database(db) == origin.database
     low = str(int(xid) & 0xffffffff)
     for table, size in (("oms_control", 1), ("oms_fact", 3), ("oms_audit", 1),
@@ -121,7 +129,7 @@ def _written(db, origin, ctx):
     assert work == (*SCOPE, ref, ref, keys.event_id, keys.authorization_id, keys.reservation_id, digest(grant))
     assert grant["authorization_id"] == keys.authorization_id and grant["reservation_id"] == keys.reservation_id
     assert not db.execute("SELECT 1 FROM data01.delivery").fetchall()
-    return H1(os.getpid(), pid, xid, original, tx.get("binding"), tx.get("reserve"), tx.state, work)
+    return original, tx.get("binding"), tx.get("reserve"), tx.state, work
 
 
 class _RollbackOnly(Exception):
@@ -167,7 +175,21 @@ def _status(db, xid):
     return db.execute("SELECT pg_xact_status(%s::xid8)", (xid,)).fetchone()[0]
 
 
-def _await_exit(origin, h1, session):
+def _locked_session(db, origin, backend, xid):
+    assert _status(db, xid) == "in progress"
+    (lock,) = db.execute("""
+        SELECT a.datid, a.pid, a.backend_start, l.transactionid::text
+        FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+        WHERE l.pid=%s AND l.locktype='transactionid' AND l.mode='ExclusiveLock'
+          AND l.granted AND a.datname=current_database() AND a.backend_xid=l.transactionid
+    """, (backend,)).fetchall()
+    assert lock[3] == str(int(xid) & 0xffffffff)
+    session = Backend(*lock[:3])
+    session.verify(origin.database, backend)
+    return session
+
+
+def _await_exit(origin, h1, session, *, stage="H1"):
     if session.backend_start is None:
         raise ValueError("S05_MISSING_BACKEND_START")
     session.verify(origin.database, h1.backend)
@@ -193,7 +215,7 @@ def _await_exit(origin, h1, session):
             if len(rows) == 1:
                 if monotonic() >= deadline:
                     raise TimeoutError("S05_BACKEND_EXIT_UNPROVEN")
-                q.emit("H1_BACKEND_GONE", observer=observer, session=asdict(session), xid=h1.xid)
+                q.emit(stage + "_BACKEND_GONE", observer=observer, session=asdict(session), xid=h1.xid)
                 return
             current = Backend(*rows[1])
             current.verify(origin.database, session.pid)
@@ -203,7 +225,7 @@ def _await_exit(origin, h1, session):
             sleep(0.05)
         if not observations:
             raise TimeoutError("S05_BACKEND_EXIT_UNPROVEN")
-        q.emit("H1_BACKEND_PRESENT", observer=observer, session=asdict(session),
+        q.emit(stage + "_BACKEND_PRESENT", observer=observer, session=asdict(session),
                xid=h1.xid, observations=observations)
         raise TimeoutError("S05_BACKEND_STILL_PRESENT")
 
@@ -219,16 +241,7 @@ def _crash(db, origin, ctx, root, *, hold_session=False, omit_start=False):
             h1 = q.receive(parent)
             assert type(h1) is H1 and h1.process == writer.pid and writer.is_alive()
             assert h1.originals["intent"].encode() == origin.raw
-            assert _status(db, h1.xid) == "in progress"
-            (lock,) = db.execute("""
-                SELECT a.datid, a.pid, a.backend_start, l.transactionid::text
-                FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-                WHERE l.pid=%s AND l.locktype='transactionid' AND l.mode='ExclusiveLock'
-                  AND l.granted AND a.datname=current_database() AND a.backend_xid=l.transactionid
-            """, (h1.backend,)).fetchall()
-            assert lock[3] == str(int(h1.xid) & 0xffffffff)
-            session = Backend(*lock[:3])
-            session.verify(origin.database, h1.backend)
+            session = _locked_session(db, origin, h1.backend, h1.xid)
             q.emit("H1_LOCKED", session=asdict(session), xid=h1.xid)
             assert _empty(db, root) == origin.control
             # Retain the exact live handoff independently of the later status lookup.

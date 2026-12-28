@@ -140,7 +140,7 @@ def check_writes(db):
     assert len({audit[name] for name in ("T1", "RECEIVE", "T2", "CALL")}) == 4
 
 
-def issue(db, raw, ctx, keys, *, locked_check=None):
+def commit_intent(db, raw, ctx, keys, *, locked_check=None):
     with store.locked(db, "T1") as tx:
         if locked_check is not None:
             locked_check(tx)
@@ -162,16 +162,28 @@ def issue(db, raw, ctx, keys, *, locked_check=None):
         tx.add("binding", plan.binding_hash)
         tx.add("reserve", asdict(plan.reservation))
         tx.state.update(status="PENDING", reserved=plan.reservation.reserved_cents, lease=asdict(LEASE))
+    return plan
+
+
+def receive_work(tx, raw, ctx, keys, plan):
+    ref = plan.reservation.intent_id
+    assert tx.state["status"] == "PENDING" and tx.state["reserved"] == 10000
+    assert tx.get("consumed_by") is None
+    emit("H2", originals=tx.get("originals"), pending=ref, reserve=tx.get("reserve"),
+         binding=tx.get("binding"), session=asdict(ctx.session))
+    result = outbox.receive(tx.db, SCOPE, ref)
+    assert result == (json.loads(raw), json.loads(plan.decision), json.loads(plan.issuance))
+    tx.add("work", [ref, ref, keys.authorization_id, keys.reservation_id])
+    tx.state["status"] = "READY"
+    return result
+
+
+def issue(db, raw, ctx, keys, *, locked_check=None):
+    plan = commit_intent(db, raw, ctx, keys, locked_check=locked_check)
     ref = plan.reservation.intent_id
     assert list(map(str, outbox.pending(db, SCOPE))) == [ref]
     with store.locked(db, "RECEIVE") as tx:
-        assert tx.state["status"] == "PENDING" and tx.state["reserved"] == 10000
-        assert tx.get("consumed_by") is None
-        emit("H2", originals=tx.get("originals"), pending=ref, reserve=tx.get("reserve"),
-             binding=tx.get("binding"), session=asdict(ctx.session))
-        assert outbox.receive(db, SCOPE, ref) == (json.loads(raw), decision, grant)
-        tx.add("work", [ref, ref, keys.authorization_id, keys.reservation_id])
-        tx.state["status"] = "READY"
+        receive_work(tx, raw, ctx, keys, plan)
     return plan
 
 
@@ -362,8 +374,10 @@ class Source:
         return result
 
 
-def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False):
+def dispatch(db, raw, ctx, plan, stack, root, *, lose_checkpoint=False, before_claim=None):
     with store.locked(db, "T2") as tx:
+        if before_claim is not None:
+            before_claim(tx)
         check(tx, "T2", ctx, raw, plan, LEASE)
         attempt = Attempt(str(uuid4()), tx.get("binding"), LEASE, ctx.now)
         tx.add("attempt", asdict(attempt))
@@ -814,14 +828,15 @@ def run_case(case, count, db, ctx, vectors, root, *, fault=None, ordinal=None, c
     return complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, fault=fault, ordinal=ordinal)
 
 
-def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=None, ordinal=None):
+def complete(db, root, qa, ctx, raw, keys, plan, count, confirmations, *, fault=None, ordinal=None,
+             before_claim=None):
     """Continue from the original committed T1/RECEIVE without projecting another I."""
     from backend.oms.qa03 import observe
 
     schema = confirmations.schema
     opening = qa["initial_state"]["cash"]
     with ExitStack() as stack:
-        source, ticket = dispatch(db, raw, ctx, plan, stack, root)
+        source, ticket = dispatch(db, raw, ctx, plan, stack, root, before_claim=before_claim)
         book = open_book(db, source, ticket, ctx, raw, plan, opening)
         baseline = committed(db, ticket)
         for n in range(count):
