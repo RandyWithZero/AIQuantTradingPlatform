@@ -2,6 +2,14 @@
 
 每个实验只有一个 `Gateway`、一个已消费的 T2 尝试和一个独立的合成账户。固定为 SIMULATOR/A、LOCAL_SIM/sim1、journal-1、SYNTH 股票、BUY LIMIT DAY、整股、USD 和零费用。开关必须显式为 false。测试独立传入本地合约目录，合约 ID 为 SYNTH，合成场所为 LOCAL_SIM，最小价位为 1 美分。初始 1000.00 USD、零股，无其他订单或未结。不得将本例的目录、标识或权限用于其他市场。
 
+## S21 空载启动
+
+每个新进程只调用一次 `backend.simulator.startup.start(envelope) -> str`。由受信调用方传入已解码的原输入对象。配置缺失传 `{}`，其余为 `{"configuration": {...}}`。按 v2 原样展开变体，保留外部适配器标签和虚构存在标记。危险开关只出现在待拒输入中。禁止传入真实凭据或把输入写入环境。
+
+只接受 SIMULATOR、A、synthetic、in_process 和原生布尔双关六项。多键、缺键、非原生类型及配置不符均返回 `CONFIG_UNSAFE`，不初始化。通过 `_validate` 和原 `Config.check` 后，才构造一次 `gateway._LocalSimulator`，完成空日志和初始指纹后返回 `READY_OFFLINE`。订单网关也使用该记录器，空载启动不建 Gateway、不接订单与源库。同进程重复调用报 `START_ALREADY_ATTEMPTED`。重启须等首代排空后由全新进程重新取输入并校验。
+
+专项 `tests/simulator/qa03_startup.py::test_s21_config_restart[名称]` 沿用原九个名称。仅在监护、隔离与断言前置齐备后单选。每例在两个顺序启动的独立解释器中检查实参、校验返回、记录器构造和入口实返。这里的 ALLOW_OFFLINE 表示校验成功返回配置，LOCAL_SIM/in_process 取自实际构造入参。只记录当前线程的局部事实。调用方须独立保留两代原件、账态和从导入前到后代排空的监护记录。局部轨迹不能代证 O1、O5、O6 或全域零变更。
+
 ## Relay 接入
 
 可执行样例在 `tests/simulator/conftest.py` 和 `test_gateway.py`。外部事件采用 `contracts/v1/events.schema.json`，以 Core 的 `decode` 校验。业务代码不导入测试模型。所有时间输入用相对 2026-01-05T14:30:00.000Z 的整数毫秒，实验时长小于 24 小时。价格为两位小数字符串，内部以整数美分计算。
