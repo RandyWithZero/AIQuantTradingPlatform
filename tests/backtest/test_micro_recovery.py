@@ -1,5 +1,6 @@
 """Point-in-time corrections and buy-boundary recovery on the original tapes."""
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
@@ -118,6 +119,30 @@ def test_restart_from_buy_only_processes_suffix(route, revised, monkeypatch):
         assert [p.shares for p in recovered.points] == [0, 0, size, size, size if revised else 0]
         assert [p.fees for p in recovered.points] == [0, 0, 100, 100, 100 if revised else 200]
         assert [t.shares for t in recovered.trades] == ([size] if revised else [size, -size])
+
+
+@pytest.mark.parametrize("point_delta,trade_delta", [(1, 1), (1, 0), (0, 1)])
+def test_reject_rechecksummed_buy_cash(route, point_delta, trade_delta, monkeypatch):
+    tape = sample(route)
+    _, state = json.loads(save_after_buy(route, tape[:3]))
+    buy = state["points"][-1]
+    expected = 898880 if route == "US-S" else 898900
+    assert buy["cash"] == buy["trade"]["cash"] == expected
+    buy["cash"] += point_delta
+    buy["trade"]["cash"] += trade_delta
+    payload = json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
+    checkpoint = json.dumps([sha256(payload).hexdigest(), state]).encode()
+
+    def suffix():
+        pytest.fail("read the next event before rejecting inconsistent cash")
+        yield from tape[3:]
+
+    def unexpected_estimate(*args, **kwargs):
+        pytest.fail("re-estimated a fill during cash validation")
+
+    monkeypatch.setattr(micro, "estimate", unexpected_estimate)
+    with pytest.raises(ValueError, match="inconsistent buy cash"):
+        resume(route, checkpoint, suffix())
 
 
 def test_known_before_buy_survives_restart(route):

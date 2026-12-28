@@ -59,8 +59,12 @@ def resume(route, checkpoint, events, *, benchmark=False, cost=1, initial=INITIA
     buy = prefix[-1]
     if (not buy.trade or buy.trade.quote != buy.event or buy.trade.signal != prefix[1].event
             or buy.trade.shares != buy.shares or buy.shares != MARKETS[route].size
-            or buy.cash != buy.trade.cash or buy.fees != buy.trade.fee):
+            or buy.fees != buy.trade.fee):
         raise ValueError("inconsistent buy state")
+    # The one recorded fill already includes spread and slippage in its price.
+    expected_cash = initial - buy.trade.shares * buy.trade.price - buy.trade.fee
+    if buy.cash != expected_cash or buy.trade.cash != expected_cash:
+        raise ValueError("inconsistent buy cash")
     saved = _index(slots, (_event(row) for row in state["history"]))
     if not all(p.event in saved for p in prefix):
         raise ValueError("incomplete checkpoint")
