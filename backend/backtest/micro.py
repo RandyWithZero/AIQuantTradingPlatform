@@ -135,7 +135,7 @@ def invalid(event, slot, tick, *, at=None):
         return "CLOCK_UNTRUSTED"
     if not event.visible_by(at or slot.available):
         return "NOT_VISIBLE"
-    settlement = slot.id in ("U4", "H4") and event.kind == "D"
+    settlement = slot.kind == "B" and slot.id in ("U4", "H4") and event.kind == "D"
     if event.source != slot.source or (event.kind != slot.kind and not settlement):
         return "WRONG_SLOT"
     if settlement:
@@ -221,11 +221,12 @@ def replay(route, events, *, benchmark=False, cost=1, initial=INITIAL):
     return _run(route, events, benchmark, cost, initial)
 
 
-def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=False):
+def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=False, slots=None):
     market = MARKETS[route]
     if type(cost) is not int or cost not in (0, 1, 2) or type(initial) is not int or initial <= 0:
         raise ValueError("invalid experiment")
-    slots = sample(route)
+    if slots is None:
+        slots = sample(route)
     by_id = _index(slots, events)
     cash, shares, fees = initial, 0, 0
     target = None
@@ -240,6 +241,10 @@ def _run(route, events, benchmark, cost, initial, *, prefix=(), stop_at_buy=Fals
         previous = slots[1]
     stop = 3 if stop_at_buy else len(slots)
     for slot in slots[len(prefix):stop]:
+        # Both synthetic equity sessions fit inside their UTC date. A new
+        # session needs fresh bars, but its cash, position and fees carry over.
+        if points and slot.available.date() != points[-1].at.date():
+            previous = pending = None
         event = by_id.get(slot.id)
         if slot.kind == "B" and event and event.kind == "B":
             event = bar_at(slot.id, by_id.values(), slot.available) or event
