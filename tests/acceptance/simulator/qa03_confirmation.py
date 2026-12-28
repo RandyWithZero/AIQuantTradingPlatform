@@ -1,9 +1,11 @@
-"""S01/S02 only. Keep the original pending cursors outside both ACK stores."""
+"""Keep the original pending cursors and callback plan outside both ACK stores."""
 
 from dataclasses import asdict
 from functools import partial
+from hashlib import sha256
 
 from backend.core.ack import AckSender, Attempt, ConsumptionAck
+from backend.core.contracts import decode
 from backend.simulator.consumption import Receipt, Receiver, enroll
 from tests.acceptance.simulator.qa03_v1 import emit
 from tests.oms.conftest import connect
@@ -40,9 +42,19 @@ class Confirmations:
         self.attempts = []
         self.kept = ()
         self.observed = None
+        self.parts_plan = ()
 
-    def start(self, t4, initial):
+    def start(self, t4, initial, *, originals=None):
         assert self.t4 is None
+        case = getattr(t4, "parts", None)
+        if case is not None:
+            from tests.acceptance.simulator.qa03_s11_s12 import ORDER, RESULTS
+            assert t4.ledger_only is False and type(originals) is tuple and len(originals) == 5
+            callbacks = tuple(originals[seq - 1] for seq in ORDER[case])
+            assert callbacks == t4.part_callbacks()
+            self.parts_plan = tuple(zip(callbacks, RESULTS[case], strict=True))
+        else:
+            assert originals is None
         self.t4 = t4
         enroll(self.connect, t4, initial)
 
@@ -71,8 +83,25 @@ class Confirmations:
             assert type(message.n) is int and message.n == n == mark.received
             assert message.operation_id == mark.operation_id
             assert message.intake_xid == mark.intake_xids[-1]
-            assert message.verdict == ("BOOKED" if n == 1 else "DUPLICATE")
+            if self.parts_plan:
+                cb, verdict = self.parts_plan[n - 1]
+                ticket = self.t4.origin.attempt
+                payload = decode(cb.raw, "ExecutionReport")["payload"]
+                expected = ConsumptionAck(
+                    ticket.scope, self.t4.origin.generation, mark.binding, ticket.ref,
+                    ticket.attempt_id, ticket.reservation_id, payload.get("execution_id"),
+                    cb.callback_id, cb.position, sha256(cb.raw).hexdigest(), n,
+                    mark.intake_xids[-1], mark.operation_id, verdict)
+                assert same_message(message, expected)
+            else:
+                assert message.verdict == ("BOOKED" if n == 1 else "DUPLICATE")
         return rows
+
+    def before_replay(self, count):
+        self.require_prefix(count)
+        if count:
+            # Reopen the receiver before requesting the next original callback.
+            assert self._read(self.pending[-1]) == self.kept
 
     def confirm(self, audit):
         pending = self.pending[-1]

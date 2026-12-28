@@ -7,51 +7,18 @@ from hashlib import sha256
 import pytest
 from psycopg.errors import CheckViolation
 
-from backend.core.ack import ConsumptionAck
-from backend.core.contracts import decode
 from backend.core.ledger import HistoryError
 from backend.oms.qa03 import observe, settle
-from backend.simulator.consumption import Receipt, Receiver
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_s11_s12 as parts
 from tests.acceptance.simulator import qa03_v1 as q
-from tests.acceptance.simulator.qa03_confirmation import Confirmations, same_message
+from tests.acceptance.simulator.qa03_confirmation import Confirmations
 from tests.acceptance.simulator.qa03_consumption_ack import _return_after_exit
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
 from tests.core.qa03_ack import financial_rows, slots
 from tests.core.qa03_parts import parts as mapped_parts
 from tests.oms.conftest import connect
 from tests.risk.conftest import ctx, vectors  # noqa: F401
-
-
-class PartConfirmations(Confirmations):
-    """Use the actual sender, fresh receiver process and independent readback."""
-
-    def __init__(self, schema, originals, transport):
-        super().__init__(schema, transport)
-        self.originals = originals
-
-    def _read(self, pending, tip=None):
-        rows = Receiver(self.connect, self.t4, pending, self.kept, final_checkpoint=tip).read()
-        assert len(rows) == len(self.pending) == pending.received
-        assert len({r.receipt_id for r in rows}) == len({r.claim_xid for r in rows}) == len(rows)
-        t, case = self.t4.origin.attempt, self.t4.parts
-        for n, (mark, row) in enumerate(zip(self.pending, rows, strict=True), 1):
-            cb = self.originals[parts.ORDER[case][n - 1] - 1]
-            payload = decode(cb.raw, "ExecutionReport")["payload"]
-            message = ConsumptionAck(
-                t.scope, self.t4.origin.generation, mark.binding, t.ref, t.attempt_id, t.reservation_id,
-                payload.get("execution_id"), cb.callback_id, cb.position, sha256(cb.raw).hexdigest(),
-                n, mark.intake_xids[-1], mark.operation_id, parts.RESULTS[case][n - 1])
-            assert type(row) is Receipt and type(row.claim_xid) is int and row.claim_xid > 0
-            assert same_message(row.message, message)
-        return rows
-
-    def before_replay(self, count):
-        self.require_prefix(count)
-        if count:
-            # Reopen the receiver before asking the gateway for the next delivery.
-            assert self._read(self.pending[-1]) == self.kept
 
 
 def _economic_rows(db):
@@ -168,11 +135,11 @@ def _run(db, ctx, vectors, root, case, fault=None):
         cut, ticket, anchor = source.cut, t4.origin.attempt, t4.oms_anchor
         prior = q.committed(db, ticket)
         assert prior.revision == anchor[0] == 5 and prior.state["status"] == "OPEN"
-        flow = PartConfirmations(database[3], cut.callbacks, transport)
+        flow = Confirmations(schema, transport)
         q.emit(case + "_PARTS", scenario=scenario, fixture=q.CHECKSUM, database=database,
                anchor=anchor, checkpoint=asdict(cut.checkpoint), ticket=asdict(ticket))
         assert initial.cursor.received == initial.cursor.applied == 0
-        flow.start(t4, initial.cursor)
+        flow.start(t4, initial.cursor, originals=cut.callbacks)
         assert _inspect(flow, initial.cursor, database, prior) == (initial, [])
         if fault == "rollback":
             view, physical = _deliver(db, flow, source, cut, database, prior, initial, rollback=True)
