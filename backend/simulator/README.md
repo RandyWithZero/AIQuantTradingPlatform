@@ -13,11 +13,27 @@
 5. `replay(session, ref, sequences=None)` 返回按源序或指定序号元组排列的 Callback。回调 ID、提交位置和原始 JSON 字节固定。用 `verify_callback(session, ref, callback)` 核对原件。原始 ID 与 v1 的 E、M、X 分开保存，STATUS 不产生经济增量。FILL 的 qty_delta 为单笔股数。回报引用放行决定事件、原 correlation_id、intent_id 和 client_order_ref。向 OMS 传原件，收件时另记当时的接受及映射事实。H4–H6 的写入和裁定由下游负责。
 6. `query(session, ref, revision)` 以当前争议版本追加屏障，返回 v2 的七流清单、页及完整提交前缀。每页一行，空流有终页。终局使用已审向量的位置 7 或 2，之前的 MARKER 无经济效果。撮合与终态分别占独立位置。ACK、PARTIAL 和 CANCEL_PENDING 是通知，H7 非终态订单为 OPEN。`snapshot.watermark` 计算收到的连续前缀。核对时必须以 `complete(session, ref, snapshot, revision)` 与源内当前日志重新投影比对，不能单看包内数字或摘要。`reread(session, ref, watermark)` 重取既往屏障的原截面，不推进水位。旧截面可比对历史，不能当作当前证明。
 
+## 源端提交和退出后只读
+
+原表 S01/S02 接线时给原 `Gateway(..., source_dir=root)` 传入本次实验专属的**尚不存在**的子目录。父目录须为受信的本地可写存储，并跨读写进程保留。省略参数仍为内存模式。目录已存在时拒绝第二个写者，退出后也只读，禁止清目录、换目录重试或降级到内存续派。
+
+原 H3 锁内先复比旧前缀，再将每次增量和水位提交到同一 SQLite 事务。源记录及原回调字节在 `source.db`，水位在同文件系统的 `checkpoint.db`，两库使用回滚日志和 FULL 同步。新只读连接复核后才更新实例并返回。持久化或复核失败后该写者停写。提交结果不明时保留预留，禁止调用 submit 或 match 补证。
+
+```python
+from backend.simulator.source import read_committed
+
+cut = read_committed(root, config, origin, resolve, "oms", ticket.ref, retained=prior)
+```
+
+独立保留本次目录、T2 的原 `Origin` 和最新已见水位。首次确认从未观察过时传 `prior=()`，之后传 `prior=(previous.checkpoint,)`。已观察但缺水位时须停，传 `(None,)` 会拒绝。新进程按原域、世代、R 和原绑定独读，无需原实例、OMS 映射或 ACK。核 `cut.outcome` 与首回调后才可交映射，用 `cut.callbacks` 逐字核原回报，用 `project(cut.records, 10)` 核源端成交。重放 I 查原单，E1 只撮合一次，再按源序重取原回调。
+
+两文件同退只能借助独立保留的较新水位识别。没有可信外部上界时，读到的前缀不能证明其后无提交。该入口不提供跨进程写者恢复、独立监护、持久调用计数或账本证明。专项见 `tests/simulator/test_source.py`。
+
 ## 可注入故障及限制
 
 - 通过鉴权的 `refresh` 若抛错，在释放 H3 锁前永久阻止本次 T2 新增接受，并向调用方原样抛出异常。`fence_reason(session)` 需 read 权限，返回首次持续拒因或 None。时钟缺失记为 CLOCK_UNTRUSTED。即使恢复同版输入，原尝试仍报 FENCED。时钟、租约世代与风险版本各自保留已读整数高水位，任一回退报 FENCE_REGRESSED。上游仍须在失效时推进版本。此标记不代表封存，不能用于释放预留。先接受则原终局和回报保持不变。
 
 - 构造时选 BEFORE_ACCEPT 模拟已进入接口但未接受，LOSE_ACK 模拟已接受后丢失回执并断线，REJECT 模拟已收单后 SIM_REJECT。重连须显式 refresh。H7 可指定 timeout=True、omit_page（从 0 计）或 omit_position（从 1 计）。每个实验仅用原实例恢复。
-- 实验假定本地受信输入与源日志可靠。单进程锁只对经过该实例的变化排序。进程退出会丢失记录。禁止重建实例续派或用恢复后的映射补造旧证据。历史重投与校验成本随日志增长，仅适合小型样本。
-- 完整仅指网关当前截面。查询为空、超时、缺页或标识冲突均保留未决状态。调用方仍需独立核对连续前缀、历史确认、争议时序、原授权、成交明细及全账。未接真实共享事务和跨进程存储，不能据此释放资金、补账或解除冻结。30 秒升级、阻断新键、普通意图重放次数和唯一记账批次须由 OMS 与账本联测。
+- 实验假定本地受信输入与源日志可靠。单进程锁只对经过该实例的变化排序。内存模式进程退出会丢失记录。禁止重建实例续派或用恢复后的映射补造旧证据。历史重投与校验成本随日志增长，仅适合小型样本。
+- 完整仅指网关当前截面。查询为空、超时、缺页或标识冲突均保留未决状态。调用方仍需独立核对连续前缀、历史确认、争议时序、原授权、成交明细及全账。未接 OMS 与账本共享事务，不能据此释放资金、补账或解除冻结。30 秒升级、阻断新键、普通意图重放次数和唯一记账批次须由 OMS 与账本联测。
 - 在项目规定的断网只读容器内执行 `python -m pytest tests/simulator -vv -rs -p no:cacheprovider`。回退先停新增风险，导出原始事件、尝试、预留和审计，冻结未决项，另提独立复核的回退 PR。
