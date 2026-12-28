@@ -16,7 +16,6 @@ from backend.risk.dispatch import existing_access
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_v1 as q
 from tests.acceptance.simulator.qa03_v1 import db  # noqa: F401
-from tests.core.qa03_s23 import StockRead
 from tests.oms.conftest import connect, trial  # noqa: F401
 from tests.risk.conftest import ctx, vectors  # noqa: F401
 
@@ -139,14 +138,22 @@ def test_s23_oms_report_boundary(db, ctx, deliveries, tmp_path):
 
 
 def test_s23_oms_quarantine(db, ctx, deliveries, tmp_path, reporter):
-    """Only local quarantine and stock deltas. Dual-position acceptance stays blocked."""
+    """Compare both holdings at opening and after each locally quarantined report."""
     _report_path(db, ctx, deliveries, tmp_path, reporter)
 
 
 def _report_path(db, ctx, deliveries, tmp_path, reporter):
     from backend.core import t4
+    from backend.core.s23 import contract
     from backend.simulator.source import _Writer
+    from tests.acceptance.simulator import qa03_s17
+    from tests.core.qa03_s23 import PositionRead, StockRead
 
+    # Project the original O for identity only. PA and preview size are not holdings.
+    instrument = json.loads(qa03_s17._project(0)[3])
+    del instrument["qty"], instrument["premium"]
+    if instrument != contract() or instrument["instrument_id"] != deliveries[0][1]["option"]:
+        raise RuntimeError("BLOCKED:S23_POSITION_BINDING")
     database = recovery._database(db)
     initial = recovery._empty(db, tmp_path / "gateway")
     tables = ("t4_batch", "t4_control", "t4_inbox", "t4_receipt", "t4_ack_slot")
@@ -159,14 +166,18 @@ def _report_path(db, ctx, deliveries, tmp_path, reporter):
     with db.transaction():
         db.execute(t4._DDL)  # Original empty relations only, no binding or ticket.
         original = relations(db)
-        assert all(original)
-    pin = StockRead.bind(ctx, database, original[0])
+        if not all(original):
+            raise RuntimeError("BLOCKED:S23_POSITION_ORIGIN")
+        pin = StockRead.bind(ctx, database, original[0])
+        # S23's explicit opening belongs to this one account and creation xid.
+        positions = PositionRead.open(db, ctx, pin, contracts=0)
 
     # Fresh account with no execution capabilities. No fake ticket or source.
     orders = stock.Orders(db, observe=None, source=None, clock=lambda: ctx.now,
                           reconnect=lambda: connect(database[3]))
     prefix = []
     xids = []
+    readers = []
     before = initial[5]
     forbidden = {fn.__code__ for fn in (q.Gateway.submit, _Writer._insert, q.Ledger.consume,
                                         t4.T4.receive, t4.T4.settle, stock._release)}
@@ -180,11 +191,16 @@ def _report_path(db, ctx, deliveries, tmp_path, reporter):
             denials.append((frame.f_locals["ok"], frame.f_locals["reason"]))
 
     def readback(state, expected):
-        with connect(database[3]) as reader, reader.transaction():
+        with positions.cut(len(prefix)), connect(database[3]) as reader, reader.transaction():
             reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            assert recovery._database(reader) == database and relations(reader) == original
-            assert reader.info.backend_pid != db.info.backend_pid
+            pid = reader.info.backend_pid
+            if pid == db.info.backend_pid or pid in readers or recovery._database(reader) != database:
+                raise RuntimeError("BLOCKED:S23_POSITION_READER")
             tx = t4._account(reader, readonly=True)
+            # Latch nonzero observations before checking the rest of this same cut.
+            shares, contracts = positions.read(ctx, reader, tx)
+            if relations(reader) != original:
+                raise RuntimeError("BLOCKED:S23_POSITION_ORIGIN")
             assert tx.revision == len(prefix) and q.wire(tx.state) == q.wire(state)
             assert q.wire(tx.facts) == q.wire(expected)
             rows = reader.execute("SELECT xmin::text,* FROM oms_audit ORDER BY seq").fetchall()
@@ -194,7 +210,6 @@ def _report_path(db, ctx, deliveries, tmp_path, reporter):
             additions = {(kind, key): row[0] for row in rows for kind, key in row[-1]["additions"]}
             assert {(kind, key): xid for kind, key, xid in reader.execute(
                 "SELECT kind,identity,xmin::text FROM oms_fact")} == additions
-            shares = pin.read(ctx, reader, tx, len(prefix))
             batches = reader.execute("SELECT debit_cents, shares FROM t4_batch").fetchall()
             assert batches == []
             for table in (*tables[1:], "data01.intake", "data01.event_key", "data01.inbox",
@@ -202,15 +217,17 @@ def _report_path(db, ctx, deliveries, tmp_path, reporter):
                 assert reader.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), table
             # Only a reconstruction from the opening and this schema's original batches.
             cash = ctx.portfolio.cash_cents - sum(debit for debit, _ in batches)
-            measured = dict(cash_cents=cash, shares=shares, batches=len(batches),
+            measured = dict(cash_cents=cash, shares=shares, contracts=contracts, batches=len(batches),
                             reserved_cents=tx.state["reserved"], releases=len(tx.facts.get("release", {})))
+        readers.append(pid)
         xids[:] = versions
         return measured, tx.facts
 
     previous, _ = readback(initial[3], {})
-    assert previous == dict(cash_cents=100000, shares=0, batches=0, reserved_cents=0, releases=0)
+    assert previous == dict(cash_cents=100000, shares=0, contracts=0, batches=0, reserved_cents=0, releases=0)
     q.emit("S23_OMS_INITIAL", database=database, relations=original, reconstructed=previous,
-           option_position="UNKNOWN", dual_positions="BLOCKED")
+           seq=0, reader_pid=readers[-1], opening=positions.option.opening, instrument=instrument,
+           position_origin=positions.option.origin, independent_csl="UNKNOWN", o5=["UNKNOWN", "UNKNOWN"])
     assert deliveries[0][2] == deliveries[2][2] != deliveries[1][2]
     stream = iter((reporter, raw) for _, _, raw in deliveries)
     for n, (action, event, raw) in enumerate(deliveries, 1):
@@ -239,11 +256,15 @@ def _report_path(db, ctx, deliveries, tmp_path, reporter):
             binding = {k: v for k, v in binding.items() if k != "raw_hex"}
         q.emit("S23_OMS_BOUNDARY" if reporter is None else "S23_OMS_QUARANTINE",
                action=action, input_sha256=sha256(raw).hexdigest(), transactions=xids,
-               seq=n, result=result, fingerprint=after, reconstructed=current, option_position="UNKNOWN",
-               dual_positions="BLOCKED", delta={k: current[k] - previous[k] for k in current},
+               seq=n, result=result, fingerprint=after, reconstructed=current, reader_pid=readers[-1],
+               opening=positions.option.opening, instrument=instrument,
+               delta={k: current[k] - previous[k] for k in current},
                assignment_alarm=facts.get("alarm", "UNKNOWN"), assignment_binding=binding or "BLOCKED:NO_ATTEMPT",
                independent_csl="UNKNOWN", o5=["UNKNOWN", "UNKNOWN"])
         before, previous = after, current
+    assert positions.next == len(readers) == 4 and len(xids) == 3
+    if reporter is not None:
+        assert len(facts["alarm"]) == 1 and len(facts["quarantine"]) == 3
 
 
 def _read_oms(db):
