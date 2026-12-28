@@ -119,9 +119,12 @@ def _restore(journal, raw, origin):
 
 
 def _frames(db, origin, retained=()):
+    return _read_log(db, _key(origin), retained)
+
+
+def _read_log(db, key, retained=()):
     # One experiment has exactly one bound stream. Include every row so that
     # a conflicting binding or a tail with no checkpoint cannot be filtered out.
-    key = _key(origin)
     head = db.execute("SELECT env,account,source,instance,generation,ref,binding,rev,tip "
                       "FROM guard.head").fetchall()
     require(type(retained) is tuple and len(retained) <= 1, "SOURCE_NO_CHECKPOINT")
@@ -151,6 +154,25 @@ def _load(db, origin, retained=()):
     return journal, rev, tip
 
 
+def _create_log(db, key):
+    columns = """env TEXT, account TEXT, source TEXT, instance TEXT, generation TEXT,
+                 ref TEXT, binding TEXT, rev INTEGER"""
+    db.execute(f"""CREATE TABLE frames({columns}, body BLOB,
+                PRIMARY KEY(env,account,source,instance,generation,ref,rev)) WITHOUT ROWID""")
+    db.execute(f"""CREATE TABLE guard.head({columns}, tip TEXT,
+                PRIMARY KEY(env,account,source,instance,generation,ref)) WITHOUT ROWID""")
+    db.execute("INSERT INTO guard.head VALUES (?,?,?,?,?,?,?,?,?)", (*key, 0, digest(key)))
+
+
+def _append_log(db, key, rev, tip, raw):
+    db.execute("INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?)", (*key, rev, raw))
+    changed = db.execute("""UPDATE guard.head SET rev=?, tip=?
+        WHERE env=? AND account=? AND source=? AND instance=? AND generation=?
+          AND ref=? AND binding=? AND rev=? AND tip=?""",
+                         (rev, digest([tip, rev, raw.hex()]), *key, rev - 1, tip))
+    require(changed.rowcount == 1, "SOURCE_HEAD_MOVED")
+
+
 class _Writer:
     def __init__(self, directory, origin):
         self.root = Path(directory).absolute()
@@ -159,15 +181,8 @@ class _Writer:
         self.pid = os.getpid()
         self.stopped = False
         self.revision = 0
-        key = _key(origin)
-        columns = """env TEXT, account TEXT, source TEXT, instance TEXT, generation TEXT,
-                     ref TEXT, binding TEXT, rev INTEGER"""
         with _transaction(self.root, "rwc") as db:
-            db.execute(f"""CREATE TABLE frames({columns}, body BLOB,
-                        PRIMARY KEY(env,account,source,instance,generation,ref,rev)) WITHOUT ROWID""")
-            db.execute(f"""CREATE TABLE guard.head({columns}, tip TEXT,
-                        PRIMARY KEY(env,account,source,instance,generation,ref)) WITHOUT ROWID""")
-            db.execute("INSERT INTO guard.head VALUES (?,?,?,?,?,?,?,?,?)", (*key, 0, digest(key)))
+            _create_log(db, _key(origin))
 
     def _current(self, db, local):
         durable, rev, tip = _load(db, self.origin)
@@ -198,13 +213,7 @@ class _Writer:
         self.stopped = False
 
     def _insert(self, db, tip, raw):
-        key, rev = _key(self.origin), self.revision + 1
-        db.execute("INSERT INTO frames VALUES (?,?,?,?,?,?,?,?,?)", (*key, rev, raw))
-        changed = db.execute("""UPDATE guard.head SET rev=?, tip=?
-            WHERE env=? AND account=? AND source=? AND instance=? AND generation=?
-              AND ref=? AND binding=? AND rev=? AND tip=?""",
-                             (rev, digest([tip, rev, raw.hex()]), *key, self.revision, tip))
-        require(changed.rowcount == 1, "SOURCE_HEAD_MOVED")
+        _append_log(db, _key(self.origin), self.revision + 1, tip, raw)
 
 
 def read_committed(directory, config, origin, resolve, session, ref, *, retained):

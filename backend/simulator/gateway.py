@@ -74,10 +74,16 @@ class Gateway:
         self._high = {}
         self._install(local, review)
         self._source = None
+        self._observe_entry = None
         if source_dir is not None:
+            from .ready import Registration, _ReadyWriter
             from .source import _Writer
             self._check_local()
-            self._source = _Writer(source_dir, origin)
+            if type(source_dir) is Registration:
+                self._source = _ReadyWriter(source_dir, origin)
+                self._observe_entry = self._source.enter
+            else:
+                self._source = _Writer(source_dir, origin)
 
     def _authorize(self, session, action):
         _authorize(self._resolve, session, action, self._ticket.owner)
@@ -229,6 +235,8 @@ class Gateway:
         """Only the opt-in S14 gateway persists a pending attempt."""
 
     def submit(self, session, ticket):
+        if self._observe_entry is not None:
+            self._observe_entry()
         with self._lock:
             self._calls.append("ENTERED")
             try:
