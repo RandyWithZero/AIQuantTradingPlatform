@@ -64,7 +64,7 @@ checked = Receiver(connect, t4, pending, kept, final_checkpoint=tip).read()
 
 ## S11/S12 同单五投的消费 ACK
 
-联接 #67 的输入、#68 的分笔 T4 和 OMS 联合结算。入口沿用上节 `enroll`、`Receiver.deliver` 与 `Receiver.read`。只接受显式 `parts="S11"` 或 `parts="S12"`，不得带 recovery。保留无 parts 时的单成交限制。必须使用同一实验的原输入、完整撮合检查点、首次投递前的空游标和逐投原 pending。
+联接 #67 的输入、#68 的分笔 T4 和 OMS 联合结算。入口沿用上节 `enroll`、`Receiver.deliver` 与 `Receiver.read`。只接受显式 `parts="S11"` 或 `parts="S12"` 且 `ledger_only=False`，不得带 recovery。接收端用 `t4.observe` 核分次耗用和完整账审。保留无 parts 时的单成交限制及原读口。必须使用同一实验的原输入、完整撮合检查点、首次投递前的空游标和逐投原 pending。
 
 | 案例 | 到达投次 D1–D5 对应源序 | 消息 execution_id | 裁定 |
 |---|---|---|---|
@@ -80,6 +80,7 @@ checked = Receiver(connect, t4, pending, kept, final_checkpoint=tip).read()
 | 节点 | 参数 ID |
 |---|---|
 | `test_original_plan_before_intake` | `[S11]`、`[S12]`，仅核原件与实例账，不建收件库 |
+| `test_enrollment_before_delivery` | `[joint]`、`[ledger-only]`，核初始准入和独立账务模式建目录前拒绝，依赖 #68 |
 | `test_five_confirmations_after_exit` | `[S11]`、`[S12]`，依赖联合路径 |
 | `test_stop_before_next` | `[same-fill-old-op]`、`[ack-with-fill-key]`、`[ack-return-lost]`、`[partial-for-p1]`、`[filled-with-fill-key]`、`[p1-for-partial]`、`[partial-return-lost]`，依赖联合路径 |
 

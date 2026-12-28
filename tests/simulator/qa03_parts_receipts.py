@@ -68,10 +68,28 @@ def test_original_plan_before_intake(db, ctx, vectors, tmp_path, case):
     assert originals(t4, case) == plan
 
 
+@pytest.mark.parametrize("ledger_only", [False, True], ids=["joint", "ledger-only"])
+def test_enrollment_before_delivery(db, ctx, vectors, tmp_path, ledger_only):
+    from tests.core.qa03_parts import parts as initialized
+
+    connect = factory(db)
+    with initialized(db, ctx, vectors, tmp_path / "gate", "S12", ledger_only=ledger_only) as state:
+        t4, source, view, _ = state
+        before = financial_rows(db)
+        directory = t4.root / "consumption"
+        if ledger_only:
+            with pytest.raises(ValueError, match="^PART_ACK_JOINT_REQUIRED$"):
+                enroll(connect, t4, view.cursor)
+            assert not directory.exists()
+        else:
+            enroll(connect, t4, view.cursor)
+            assert (directory / "source.db").is_file() and (directory / "checkpoint.db").is_file()
+        assert not slots(db) and financial_rows(db) == before
+
+
 @pytest.mark.parametrize("case", ["S11", "S12"])
 def test_five_confirmations_after_exit(db, ctx, vectors, tmp_path, case):
     connect = factory(db)
-    schema, = db.execute("SELECT current_schema()").fetchone()
     with _order(db, ctx, vectors, tmp_path / case, case) as (base, source, _):
         t4 = replace(base, parts=case)
         view = t4.initialize(db)
@@ -83,13 +101,19 @@ def test_five_confirmations_after_exit(db, ctx, vectors, tmp_path, case):
             callback = source.request("replay_part", seq)
             assert callback == cut.callbacks[seq - 1]
             pending = t4.receive(db, view.cursor, callback)
-            view = q.read_after_exit(schema, t4, pending) if n == 1 else settle(db, t4, pending)
+            view = settle(db, t4, pending)
             before = financial_rows(db)
+            previous = slots(db)
+            assert len(previous) == n and previous[-1][:3] == (n, pending.operation_id, None)
             inbox = Receiver(connect, t4, pending, kept)
             attempt = AckSender(connect, inbox.deliver).send(t4, pending)
             rows = Receiver(connect, t4, pending, kept).read()
             check_return(attempt, rows[-1])
             assert len(rows) == n and rows[:-1] == kept
+            claimed = slots(db)
+            assert claimed[:-1] == previous[:-1]
+            xid = rows[-1].claim_xid
+            assert claimed[-1] == (n, pending.operation_id, str(xid), str(xid & 0xffffffff))
             message = rows[-1].message
             payload = decode(callback.raw, "ExecutionReport")["payload"]
             assert (message.n, message.operation_id, message.intake_xid) == (
@@ -168,7 +192,9 @@ def test_stop_before_next(db, ctx, vectors, tmp_path, case, stop, reason):
                 sender.send(t4, pending)
             with pytest.raises(ValueError, match="^ACK_UNCONFIRMED$"):
                 inbox.read()
-        assert not sender.attempt.returned and len(slots(db)) == stop
+        claimed = slots(db)
+        assert not sender.attempt.returned and len(claimed) == stop
+        assert claimed[-1][:2] == (stop, pending.operation_id) and claimed[-1][2] is not None
         assert len(kept) == stop - 1 and financial_rows(db) == prior
         assert q.counts(db) == ((1, 1, 0) if stop == 2 else (2, 2, 0))
         local = q.committed(db, t4.origin.attempt)

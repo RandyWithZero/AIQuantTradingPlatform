@@ -46,6 +46,7 @@ class Delivery:
 
 def check_parts(t4):
     case = t4.parts
+    require(getattr(t4, "ledger_only", None) is False, "PART_ACK_JOINT_REQUIRED")
     require(type(case) is str and case in _ORDER and t4.recovery is None
             and t4.execution_id == _FILLS[_ORDER[case][0]][0]
             and callable(getattr(t4, "part_callbacks", None)), "PART_ACK_CONTEXT")
@@ -119,7 +120,7 @@ def deliveries(t4, final_checkpoint=None):
     check_parts(t4)
     plan = originals(t4, t4.parts, final_checkpoint)
     ordered = t4.part_callbacks(final_checkpoint=final_checkpoint)
-    require(type(ordered) in (tuple, list) and len(ordered) == len(plan), "PART_ACK_CALLBACK")
+    require(type(ordered) is tuple and len(ordered) == len(plan), "PART_ACK_CALLBACK")
     for delivery, actual in zip(plan, ordered, strict=True):
         delivery.verify_callback(actual)
     return plan

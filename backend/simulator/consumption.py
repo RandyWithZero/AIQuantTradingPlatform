@@ -35,6 +35,13 @@ def _root(t4):
     return t4.root.absolute() / "consumption"
 
 
+def _observe(reader, t4, cursor, final_checkpoint=None):
+    if getattr(t4, "parts", None) is not None:
+        # The joint parts reader checks every OMS spend, audit and T4 slot.
+        return t4.observe(reader, cursor, final_checkpoint=final_checkpoint)
+    return observe(reader, t4, cursor, final_checkpoint=final_checkpoint)
+
+
 def enroll(connect, t4, initial):
     """Only immediately after T4.initialize, before the first intake."""
     root = _root(t4)
@@ -42,7 +49,7 @@ def enroll(connect, t4, initial):
             and initial == Cursor(initial.binding, 0, 0),
             "ACK_INITIAL")
     with closing(connect()) as db:
-        require(db.autocommit and not observe(db, t4, initial).receipts
+        require(db.autocommit and not _observe(db, t4, initial).receipts
                 and not db.execute("SELECT n FROM t4_ack_slot").fetchall(), "ACK_INITIAL")
     if getattr(t4, "parts", None) is not None:
         deliveries(t4)
@@ -77,7 +84,7 @@ def _evidence(connect, t4, pending, final_checkpoint):
     current = replace(pending, applied=pending.received)
     with closing(connect()) as reader:
         require(reader.autocommit, "ACK_READER")
-        view = observe(reader, t4, current, final_checkpoint=final_checkpoint)
+        view = _observe(reader, t4, current, final_checkpoint)
         # Plain SELECT: the sender holds the claimed slot FOR UPDATE until
         # deliver returns. This reader never attempts to acquire that lock.
         slots = reader.execute("""SELECT n,operation_id,claimed_xid::text,xmin::text
