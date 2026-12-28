@@ -116,28 +116,55 @@ def _unit(db, database):
 
 
 def _orders(db, database, viewer, original, reads):
-    # The two DATA methods receive scope, not an authenticated user or an audit sink.
+    from backend.data import order_reads
+
     assert not reads
-    denied = []
-    with db.transaction():
+    denied, ids = [], []
+    with order_reads.denials(db, viewer, original) as pair:
         store.committed(db)
         session, xid = _unit(db, database)
+        assert pair.origin == (session.datid, session.pid, session.backend_start, xid)
+        viewer_ref = pair.viewer_ref
+        assert type(viewer_ref) is UUID and viewer_ref.int
         for method, args in ((outbox.pending, ()), (outbox.replay, (json.loads(original),))):
             assert viewer == api.Session(SCOPE, "VIEWER", frozenset({"account:read"}))
             assert _unit(db, database) == (session, xid)
             try:
-                method(db, TARGET, *args)
+                method(db, TARGET, *args, viewer=viewer, audit=pair)
             except ValueError as error:
                 assert type(error) is ValueError and error.args == ("FORBIDDEN",)
                 assert not vars(error) and error.__cause__ is error.__context__ is None
+                # Keep each INSERT RETURNING ID before the next call can run.
+                current = pair.request_ids
+                assert len(current) == len(ids) + 1 and current[:-1] == tuple(ids), method.__name__
+                assert type(current[-1]) is UUID and current[-1].int and current[-1] not in (*ids, viewer_ref)
+                ids.append(current[-1])
                 denied.append((method.__name__, error.args))
             else:
                 raise AssertionError("B_ORDER_RETURNED")
             assert _unit(db, database) == (session, xid)
-    assert reads == [("pending", True, TARGET, None), ("replay", True, TARGET, original)]
-    assert denied == [("pending", ("FORBIDDEN",)), ("replay", ("FORBIDDEN",))]
-    return dict(session=asdict(session), xid=xid, scope=TARGET, calls=denied,
-                replay_sha256=sha256(original).hexdigest(), independent_call_audits="UNKNOWN")
+        assert reads == [("pending", True, TARGET, None), ("replay", True, TARGET, original)]
+        assert denied == [("pending", ("FORBIDDEN",)), ("replay", ("FORBIDDEN",))]
+        assert pair.viewer_ref == viewer_ref
+    result = dict(session=asdict(session), xid=xid, scope=TARGET, calls=denied,
+                  replay_sha256=sha256(original).hexdigest(), viewer_ref=viewer_ref, request_ids=tuple(ids))
+    return pair, result
+
+
+def _require_audit_ids(issued, viewer_ref):
+    # R2 requires three action IDs plus both DATA calls. Neither a viewer
+    # reference nor an OMS revision, transaction or fingerprint is an audit UUID.
+    required = ("attempt_submit", "read_orders_B", "pending", "replay", "read_balance_B")
+    seen = set()
+    for name, value in issued.items():
+        assert name in required and type(value) in (str, UUID)
+        key = UUID(str(value))
+        assert key.int and key != viewer_ref and key not in seen, name
+        seen.add(key)
+    missing = [name for name in required if name not in issued]
+    if missing:
+        raise RuntimeError("BLOCKED:S19_MISSING_AUDIT_UUID:" + ",".join(missing))
+    assert len(seen) == 5
 
 
 async def _balance(viewer, ledger, binding):
@@ -169,8 +196,8 @@ async def _balance(viewer, ledger, binding):
     assert str(UUID(entry["request_id"])) == entry["request_id"] and entry["time"].endswith("Z")
     assert entry == dict(request_id=entry["request_id"], time=entry["time"], action="account:read",
                          result="FORBIDDEN", role=None, scope=None)
-    return dict(path=response.request.url.path, status=response.status_code, audit=entry,
-                binding=asdict(binding), ledger_reads=(before, after))
+    return resolved[0], dict(path=response.request.url.path, status=response.status_code, audit=entry,
+                             binding=asdict(binding), ledger_reads=(before, after))
 
 
 def _audit(reader, initial, xid, ctx, reason):
@@ -196,6 +223,11 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
     expected = tuple(oracle.pop(k) for k in ("calls", "submissions", "ledger_business_events"))
     assert expected == (0, 0, 0)
     root = tmp_path / "gateway"
+    pair = None
+    if case == "S19":
+        from backend.data import order_reads
+
+        order_reads.initialize(db)
     database = recovery._database(db)
     initial = recovery._empty(db, root)
     keys = Keys(*(str(uuid4()) for _ in range(4)))
@@ -230,6 +262,15 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
                           "data01.inbox", "data01.outbox"):
                 assert not reader.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall()
             recovery._no_dispatch(reader, root)
+            if case == "S19":
+                # Recheck both originals on the order and balance post-reads.
+                rows = reader.execute("SELECT request_id FROM qa03_order_read_audit ORDER BY ordinal").fetchall()
+                if stage in ("INITIAL", "attempt_submit"):
+                    assert not rows and pair is None
+                else:
+                    assert pair.viewer_ref == orders["viewer_ref"]
+                    assert pair.verify(reader) == orders["request_ids"]
+                    assert rows == [(key,) for key in orders["request_ids"]]
             audit = None
             if stage == "INITIAL":
                 assert recovery._empty(reader, root) == initial
@@ -272,10 +313,11 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
                             live_enabled=False, allow_options=False)
             viewer = api.Session(opening.scope, "VIEWER", frozenset({"account:read"}))
             assert ledger.empty_read_attempts(binding) == 0
-            orders = _orders(db, database, viewer, original, reads)
+            pair, orders = _orders(db, database, viewer, original, reads)
             assert len(bindings) == 1 and bindings[0] is viewer
             check("read_orders_B", viewer, orders)
-            balance = asyncio.run(_balance(viewer, ledger, binding))
+            resolved, balance = asyncio.run(_balance(viewer, ledger, binding))
+            assert resolved is bindings[0] is viewer
             assert len(bindings) == 2 and bindings[1] is ledger
             check("read_balance_B", viewer, balance)
             assert ledger.empty_read_attempts(binding) == 0
@@ -283,6 +325,12 @@ def _exercise(db, ctx, vectors, tmp_path, case, index):
         else:
             assert not reads and not bindings
     assert len(history) == (4 if case == "S19" else 2)
+    if case == "S19":
+        pending, replay = orders["request_ids"]
+        # oms_audit has a numeric seq only. Denials gives child IDs only.
+        # Fail closed at the evidence boundary even when all local checks agree.
+        _require_audit_ids(dict(pending=pending, replay=replay,
+                                read_balance_B=balance["audit"]["request_id"]), orders["viewer_ref"])
 
 
 def test_s19_intent_account_b(db, ctx, vectors, tmp_path):
