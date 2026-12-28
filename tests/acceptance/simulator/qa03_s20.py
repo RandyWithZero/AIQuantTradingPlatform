@@ -77,13 +77,13 @@ def e1(ctx, vectors):
 
 
 @contextmanager
-def observe(inbox, *extra_writers):
-    """Observe the synchronous v1 writers, including work undone before return."""
+def observe(inbox):
+    """Check v1 book creation and writer calls, not arbitrary dict mutations."""
     forbidden = {stock._release.__code__, store.Locked.add.__code__,
-                 ledger._Delivery.capture.__func__.__code__, ledger._Book.apply.__code__,
+                 ledger._Delivery.capture.__func__.__code__,
+                 ledger._Book.__init__.__code__, ledger._Book.apply.__code__,
                  ledger.Ledger._commit.__code__, Gateway.submit.__code__,
                  Gateway.match.__code__, Gateway._commit.__code__}
-    forbidden.update(writer.__code__ for writer in extra_writers)
     calls, writes = [], []
 
     def trace(frame, event, arg):
@@ -110,34 +110,48 @@ def observe(inbox, *extra_writers):
 
 
 def test_s20_transient_keys(e1):
-    """Control for the writer observer only. Never touch business state."""
-    event = json.loads(e1[1])
-    keys = event["event_id"], event["payload"]["report_id"], event["payload"]["execution_id"]
-    scratch, inbox = {}, []
+    """Empty intake cannot rebuild the _Book that owns events, messages and fills."""
+    ref, _, changed, _, _ = e1
+    book, binding = empty_ledger(ref, changed)
+    before = empty_state(book)
+    with observe(book._inbox) as (calls, _):
+        with pytest.raises(ledger.HistoryError, match="^NO_BOUND_ORDER$"):
+            book.account()
+    assert not calls and book._attempts == 0 and book._empty == binding
+    assert empty_state(book) == before
 
-    def claim_then_delete():
-        for key in keys:
-            scratch[key] = 1
-            del scratch[key]
-
-    with pytest.raises(AssertionError, match="claim_then_delete"):
-        with observe(inbox, claim_then_delete):
-            claim_then_delete()
+    # Only the list probe exercises a transient mutation. No fabricated key store.
+    inbox = []
     with pytest.raises(AssertionError, match="inbox.append"):
         with observe(inbox):
-            inbox.append(keys)
+            inbox.append(binding.callback_id)
             inbox.pop()
-    assert scratch == {} and inbox == []
+    assert inbox == []
 
 
 def empty_state(book):
     # Empty mode has no account view. Only an order can reserve funds and
     # only committed receipts can change opening cash or create positions.
+    assert type(book._empty) is ledger.EmptyIntake
     assert book._order is None and book._mismatch is None
+    assert not any(isinstance(value, ledger._Book) for value in vars(book).values())
+    assert not any(hasattr(book, key) for key in ("events", "messages", "fills"))
     assert book._inbox == [] and book._journal == () and book._committed == 0
     assert book._opening == {"USD": 100000}
     return dict(cash=ledger.amount(book._opening["USD"]), ledger_business_events=len(book._journal),
                 inbox=len(book._inbox), order=book._order)
+
+
+def empty_ledger(ref, raw):
+    binding = ledger.EmptyIntake(
+        pin=("memory", "qa03", str(uuid4()), *q.sim.DOMAIN, q.sim.GENERATION),
+        ref=ref, caller_id=q.sim.DOMAIN[3], receiver_id=str(uuid4()), call_id=str(uuid4()),
+        callback_id=str(uuid4()), raw_sha256=sha256(raw).hexdigest(),
+    )
+    book = ledger.Ledger(intent=None, decision=None, accepted=None, empty=binding,
+                         cash={"USD": "1000.00"}, live_enabled=False, allow_options=False)
+    assert book._quarantine == [] and book._attempts == 0
+    return book, binding
 
 
 @pytest.mark.parametrize("foreign,source,reason", [
@@ -148,14 +162,7 @@ def empty_state(book):
 def test_s20_empty_consumer(e1, foreign, source, reason):
     ref, control, changed, portfolio, oracle = e1
     raw = changed if foreign else control
-    binding = ledger.EmptyIntake(
-        pin=("memory", "qa03", str(uuid4()), *q.sim.DOMAIN, q.sim.GENERATION),
-        ref=ref, caller_id=q.sim.DOMAIN[3], receiver_id=str(uuid4()), call_id=str(uuid4()),
-        callback_id=str(uuid4()), raw_sha256=sha256(raw).hexdigest(),
-    )
-    book = ledger.Ledger(intent=None, decision=None, accepted=None, empty=binding,
-                         cash={"USD": "1000.00"}, live_enabled=False, allow_options=False)
-    assert book._quarantine == [] and book._attempts == 0
+    book, binding = empty_ledger(ref, raw)
     before = empty_state(book)
     q.emit("before", state=before, ref=ref, run=binding.pin[2], call=binding.call_id,
            callback=binding.callback_id, source=source, raw=binding.raw_sha256)
