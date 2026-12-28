@@ -50,17 +50,21 @@ def test_s02_ack_stops_before_next(db, ctx, vectors, tmp_path, fault, stop):
     else:
         error = ValueError
         reason = "ACK_UNCONFIRMED" if fault == "return-only" else "ACK_RETURN_MISMATCH"
-    with pytest.raises(error, match=f"^{reason}$") as caught:
+    with pytest.raises(error) as caught:
         q.run_case("S02", 3, db, ctx, vectors, tmp_path / fault, confirmations=flow)
+    # pytest's match includes exception notes. Check the original message separately.
+    assert str(caught.value) == reason
+    if fault in ("lost", "both"):
+        assert caught.value is first
+    expected_notes = ["ACK readback unavailable: ValueError"] if fault == "both" else []
+    assert getattr(caught.value, "__notes__", []) == expected_notes
     assert [m.n for m in calls] == list(range(1, stop + 1))
     assert len(flow.pending) == len(flow.attempts) == stop and len(flow.kept) == stop - 1
     assert all(a.message is m for a, m in zip(flow.attempts, calls, strict=True))
     last = flow.attempts[-1]
     assert last.receiver_status == "UNKNOWN"
     if fault in ("lost", "both"):
-        assert caught.value is first and last.returned is False and last.response is None
-        if fault == "both":
-            assert "ACK readback unavailable: ValueError" in first.__notes__
+        assert last.returned is False and last.response is None
     else:
         assert last.returned is True
         if fault == "wrong-type":
