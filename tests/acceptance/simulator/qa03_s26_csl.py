@@ -1,13 +1,14 @@
 """S26 independent cuts. Run separately from #99, in a fresh exclusive lab."""
 
 import json
+import shutil
 from dataclasses import asdict, replace
 from hashlib import sha256
 
 import pytest
 
 from backend.core.contracts import SCOPE, digest
-from backend.simulator import s26
+from backend.simulator import ready, s26
 from backend.simulator.evidence import Config
 from tests.acceptance.simulator import qa03_s05 as recovery
 from tests.acceptance.simulator import qa03_s15 as prior
@@ -70,9 +71,15 @@ class Cut:
         self.run = pin.run
         current = s26.read_ready(pin, config, q.SESSIONS.get, "oms",
                                  binding=self.binding, **_reference(origin))
-        self.source = current
-        self.count("C", current.calls)
-        self.count("S", current.submissions)
+        self._publish_source(current, root, directories, previous)
+
+    def _publish_source(self, current, root, directories, previous):
+        # A verified frame can establish a violation even if directory identity
+        # is lost next. Withhold zeros in both representations until verified.
+        for key, value in (("C", current.calls), ("S", current.submissions)):
+            if type(value) is int and value > 0:
+                self.count(key, value)
+        self.source = replace(current, calls=self.counts["C"], submissions=self.counts["S"])
         if current.writer is True:
             self.failures.append("writer")
         if type(current.writer) is not bool or current.entries is None or current.source is None:
@@ -82,6 +89,12 @@ class Cut:
         if ((_directory(root.parent), _directory(root)) != directories
                 or list(root.parent.iterdir()) != [root]):
             self.gaps.append("directory changed")
+            return
+        if current.entries is not None and current.calls == 0:
+            self.count("C", current.calls)
+        if current.source is not None and current.submissions == 0:
+            self.count("S", current.submissions)
+        self.source = replace(current, calls=self.counts["C"], submissions=self.counts["S"])
 
     def read_batches(self, window, origin, revision):
         try:
@@ -121,7 +134,7 @@ class Cut:
             raise RuntimeError("BLOCKED:S26_CSL", report) from first
 
 
-def _exercise(db, ctx, vectors, tmp_path, index, fault=None):
+def _exercise(db, ctx, vectors, tmp_path, index, fault=None, *, window_type=RefusalWindow):
     root = tmp_path / "only-source" / "gateway"
     root.parent.mkdir()
     fixture, case, original, ctx = prior._start(db, ctx, vectors, root, "S26")
@@ -148,7 +161,7 @@ def _exercise(db, ctx, vectors, tmp_path, index, fault=None):
         opening.read_source(pin, config, origin, root, directories)
         if not opening.gaps and not opening.failures and None not in (opening.counts["C"], opening.counts["S"]):
             phase = "RefusalWindow"
-            window = RefusalWindow(db, original, origin, index, ctx, actor)
+            window = window_type(db, original, origin, index, ctx, actor)
             phase = "RefusalWindow.observe"
             opening.read_batches(window, origin, 0)
     except Exception as error:
@@ -169,7 +182,7 @@ def _exercise(db, ctx, vectors, tmp_path, index, fault=None):
         if isinstance(error, AssertionError):
             closing.failures.append("local")
 
-    # The negative controls change only the handoff, never the retained lock sample.
+    # Handoff controls never change the retained lock sample.
     if not errors:
         try:
             if _binding(original, origin, index, variant, actor) != binding or pin.run != opening.run:
@@ -188,6 +201,13 @@ def _exercise(db, ctx, vectors, tmp_path, index, fault=None):
             errors.append(("handoff", error))
             if isinstance(error, AssertionError):
                 closing.failures.append("unexpected write")
+
+    if fault == "replacement":
+        # Closed logs, identical registration and run, different root inode.
+        held = root.rename(tmp_path / "retained")
+        shutil.copytree(held, root)
+        assert _directory(root.parent) == parent and _directory(root) != directories[1]
+        assert list(root.parent.iterdir()) == [root]
 
     # Attempt both independent reads even on a local error or a lost lane.
     try:
@@ -210,15 +230,64 @@ def test_s26_csl(db, ctx, vectors, tmp_path, index):
 
 @pytest.mark.parametrize("fault", ["missing", "epoch", "session"])
 def test_s26_t1_handoff(db, ctx, vectors, tmp_path, fault):
+    calls, returned = [], []
+
+    class TracedWindow(RefusalWindow):
+        def observe(self, origin, stage, *, revision):
+            calls.append((stage, revision))
+            value = super().observe(origin, stage, revision=revision)
+            returned.append((stage, value))
+            return value
+
     with pytest.raises(RuntimeError) as stopped:
-        _exercise(db, ctx, vectors, tmp_path, 5, fault)
+        _exercise(db, ctx, vectors, tmp_path, 5, fault, window_type=TracedWindow)
     code, report = stopped.value.args
     assert code == "BLOCKED:S26_CSL" and report["stage"] == "AFTER_ATTEMPT"
     reason = "MISSING_XID" if fault == "missing" else "T1_MISBOUND"
     assert stopped.value.__cause__.args == ("BLOCKED:S26_" + reason,)
     assert len(report["locked"]) == 1 and report["verified"] is None
+    assert calls == [("INITIAL", 0), ("AFTER_ATTEMPT", 1)]
+    assert returned == [("INITIAL", 0), ("AFTER_ATTEMPT", 0)]
+    assert all(type(value) is int for _, value in returned)
     assert report["counts"] == dict(C=0, S=0, L=None)
     assert len(report["missing"]) == 2 and "L" in report["missing"]
+
+
+def test_s26_replaced_directory(db, ctx, vectors, tmp_path):
+    with pytest.raises(RuntimeError) as stopped:
+        _exercise(db, ctx, vectors, tmp_path, 5, "replacement")
+    code, report = stopped.value.args
+    assert code == "BLOCKED:S26_CSL" and report["stage"] == "AFTER_ATTEMPT"
+    assert report["missing"] == ["directory changed", "C", "S"]
+    assert report["counts"] == dict(C=None, S=None, L=0)
+    source = report["source"]
+    assert source["calls"] is source["submissions"] is None
+    assert source["entries"]["revision"] == source["source"]["revision"] == 0
+
+
+@pytest.mark.parametrize("column", ["empty", "C", "S"])
+def test_s26_directory_error(tmp_path, column):
+    # Classification only. Lose the directory after a frame read, before
+    # publication. Do not emit these values as source observations.
+    root = tmp_path / "gateway"
+    root.mkdir()
+    directories = _directory(root.parent), _directory(root)
+    root.rename(tmp_path / "retained")
+    cut = Cut("CLASSIFICATION_ONLY", {})
+    calls, submissions = int(column == "C"), int(column == "S")
+    current = ready.Cut(calls, submissions, column != "empty",
+                        ready.Checkpoint(calls, "classification-C"),
+                        ready.Checkpoint(submissions, "classification-S"))
+    with pytest.raises(FileNotFoundError) as lost:
+        cut._publish_source(current, root, directories, None)
+    cut.gaps.append(str(lost.value))
+    with pytest.raises(RuntimeError if column == "empty" else AssertionError) as stopped:
+        cut.require({}, lost.value)
+    assert stopped.value.__cause__ is lost.value
+    assert stopped.value.args[0] == ("BLOCKED:S26_CSL" if column == "empty" else "FAIL:S26_CSL")
+    assert cut.failures == ([] if column == "empty" else [column, "writer"])
+    expected = (1 if column == "C" else None, 1 if column == "S" else None)
+    assert (cut.counts["C"], cut.counts["S"]) == (cut.source.calls, cut.source.submissions) == expected
 
 
 @pytest.mark.parametrize("column", ["C", "S", "L"])
