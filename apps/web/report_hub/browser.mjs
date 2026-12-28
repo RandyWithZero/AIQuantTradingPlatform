@@ -4,6 +4,10 @@ import {join} from 'node:path'
 import {chromium} from 'playwright-core'
 
 const dist = new URL('../dist/',import.meta.url)
+const costs = process.env.HUB_PROFILE === 'costs'
+const costDetail = '.costs,.cost-note,.summary caption'
+const metrics = ['net','fills','buy','sell','total','turnover','spread','slippage',
+  'fees','shares','drawdown','peak','trough']
 const allowed = new Set(['index.html','skipped.html','app.css','app.js'].map(path => new URL(path,dist).href))
 const titles = {
   backtest:['股票回测','Stock backtest'],
@@ -38,7 +42,7 @@ async function suite(browser,width) {
     assert.deepEqual(await page.evaluate(() => {
       const bad = []
       if (document.documentElement.scrollWidth > innerWidth) bad.push('document')
-      for (const el of document.querySelectorAll('button, h1, h2, td, th, .notice, .jump a, .return span')) {
+      for (const el of document.querySelectorAll('button, h1, h2, td, th, .notice, .jump a, .return span, #cost-label, .cost-note')) {
         const r = el.getBoundingClientRect()
         if (!r.width || !r.height || r.left < -1 || r.right > innerWidth+1 ||
             el.scrollWidth > el.clientWidth+1) bad.push(el.tagName)
@@ -63,10 +67,14 @@ async function suite(browser,width) {
     assert.deepEqual(await cells('[data-market]'),en ? ['US market USD','Hong Kong market HKD']
       : ['美国市场 USD','香港市场 HKD'])
     assert.deepEqual(await cells('[data-product]'),en ? [
-      'Single-day stocksRevisions, fills and fees','Overnight stocksNine observations and drawdown',
+      'Single-day stocksRevisions, fills and fees',
+      costs ? 'Overnight stocksThree cost levels, equity and drawdown' : 'Overnight stocksNine observations and drawdown',
       'Option replayCall and put event histories',
-    ] : ['单日股票修订时点、逐笔成交与费用','跨日股票九点权益与最大回撤','期权回放看涨、看跌合约的事件明细'])
+    ] : ['单日股票修订时点、逐笔成交与费用',costs ? '跨日股票三档成本、权益与最大回撤' : '跨日股票九点权益与最大回撤',
+      '期权回放看涨、看跌合约的事件明细'])
+    assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer').count(),0)
+    assert.doesNotMatch(await text('#app'),/\d/)
     await layout()
   }
   async function open(market,kind,state) {
@@ -88,11 +96,36 @@ async function suite(browser,width) {
     await find('[data-state="'+state+'"]').waitFor()
     const labels = state === 'skipped' ? ['未运行','Not run'] : ['报告缺失或无效','Report missing or invalid']
     assert.equal(await text('.notice'),labels[Number(en)])
+    assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('section,table,ol,.scenarios,.jump,time,.explanation,footer,dd').count(),0)
     await layout()
   }
-  async function ready(market,kind,en,mode=kind === 'backtest' ? 'original' : 'full') {
+  async function costTable(en,mode,cost,legs) {
+    const label = en ? 'Cost multiplier' : '成本倍数'
+    assert.equal(await text('#cost-label'),label)
+    assert.equal(await text('.summary caption'),label+' · '+cost+'×')
+    assert.deepEqual(await cells('.costs button'),['0×','1×','2×'])
+    assert.deepEqual(await cells('.costs [aria-pressed=true]'),[cost+'×'])
+    assert.deepEqual(await cells('.scenarios [aria-pressed=true]'),[
+      mode === 'gap' ? (en ? 'Missing opening quote' : '缺开盘价') : (en ? 'Complete quotes' : '正常行情'),
+    ])
+    assert.deepEqual(await cells('.summary thead th'),en ? ['Metric','Strategy','Buy & hold'] : ['指标','策略','买入持有'])
+    const rows = await find('.summary tbody tr').evaluateAll(list => list.map(row => [
+      row.dataset.metric,...Array.from(row.cells).slice(1).map(td => td.querySelector('time')?.dateTime ?? td.textContent),
+    ]))
+    assert.deepEqual(rows,metrics.map(key => [key,...legs.map(leg => String(leg[key]))]))
+    assert.deepEqual(await find('.points tbody tr').evaluateAll(list => list.map(row =>
+      [row.dataset.event,row.querySelector('time').dateTime])),legs[0].points.map(p => [p.id,p.at]))
+    if (cost === 0) {
+      for (const leg of legs) assert.deepEqual([leg.spread,leg.slippage,leg.fees],['0.00','0.00','0.00'])
+    }
+  }
+  async function ready(market,kind,en,mode=kind === 'backtest' ? 'original' : 'full',cost=1) {
     const options = kind === 'option_replay'
+    const tiered = costs && kind === 'overnight'
+    if (!tiered) assert.equal(await find(costDetail).count(),0)
+    assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
+    assert.equal((await text('#app')).includes(market === 'US' ? 'HKD' : 'USD'),false)
     const ids = options ? [market+'-C',market+'-P'] : [market+'-S']
     assert.equal(await text('h1'),titles[kind][Number(en)])
     assert.deepEqual(await find('section').evaluateAll(rows => rows.map(r => r.id)),ids)
@@ -106,12 +139,17 @@ async function suite(browser,width) {
       assert.equal(await page.evaluate(() => document.activeElement.id),market+'-P-heading')
       assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
     } else {
-      const pair = data.markets[ids[0]].scenarios[mode]
+      const scenario = data.markets[ids[0]].scenarios[mode]
+      const pair = tiered ? scenario[cost] : scenario
       const legs = [pair.strategy,pair.hold]
+      if (tiered) await costTable(en,mode,cost,legs)
       assert.deepEqual(await cells('[data-metric="net"] td'),legs.map(l => l.net ?? '—'))
       if (kind === 'overnight') {
         const gap = mode === 'gap'
-        for (const leg of legs) assert.equal(leg.points.length,9)
+        for (const leg of legs) {
+          assert.equal(leg.points.length,9)
+          assert.equal(leg.points[4].equity === 'NA',gap)
+        }
         assert.deepEqual(await cells('.points td b'),pair.strategy.points.flatMap((_,i) =>
           legs.map(l => l.points[i].equity)))
         assert.deepEqual(await cells('.points td small span'),pair.strategy.points.flatMap((_,i) =>
@@ -132,6 +170,41 @@ async function suite(browser,width) {
     await layout()
   }
 
+  async function overnightSwitches(market,en,id) {
+    const kind = 'overnight'
+    const tier = async (mode,cost) => {
+      await page.getByRole('button',{name:cost+'×',exact:true}).click()
+      await ready(market,kind,en,mode,cost)
+    }
+    // Start on full/1×. Exercise both directions without losing the other control.
+    if (costs) {
+      await tier('full',0)
+      await tier('full',2)
+    }
+    const cost = costs ? 2 : 1
+    await page.getByRole('button',{name:en ? 'Missing opening quote' : '缺开盘价',exact:true}).click()
+    await ready(market,kind,en,'gap',cost)
+    await capture(id+(costs ? '-gap-2x' : '-gap'))
+    await language(!en)
+    await ready(market,kind,!en,'gap',cost)
+    await language(en)
+    await ready(market,kind,en,'gap',cost)
+    if (!costs) return
+    await tier('gap',0)
+    await tier('gap',1)
+    await tier('gap',2)
+    await back(market,kind,en)
+    const other = market === 'US' ? 'HK' : 'US'
+    await open(other,kind,'ready')
+    await ready(other,kind,en,'full',1)
+    await page.getByRole('button',{name:'0×',exact:true}).click()
+    await ready(other,kind,en,'full',0)
+    await back(other,kind,en)
+    // Return to the original market without retaining the other market's tier.
+    await open(market,kind,'ready')
+    await ready(market,kind,en,'full',1)
+  }
+
   async function staleScenario(market,kind,en,fault) {
     const remove = fault === 'remove-slot'
     const day = kind === 'backtest'
@@ -147,18 +220,20 @@ async function suite(browser,width) {
     assert.ok((await cells('[data-metric="net"] td')).some(v => /\d/.test(v)))
     assert.ok((await cells('section time')).some(v => /\d/.test(v)))
     const before = page.url()
-    await find('script#'+kind).evaluate((node,route) => {
+    await find('script#'+kind).evaluate((node,{route,fault}) => {
       const raw = node.textContent
       window.restoreReportSlot = () => {
         node.textContent = raw
         if (!node.isConnected) document.body.append(node)
       }
-      if (!route) return node.remove()
+      if (fault === 'remove-slot') return node.remove()
       const data = JSON.parse(raw)
-      delete data.markets[route]
+      if (fault === 'remove-hold') delete data.markets[route].scenarios.gap[2].hold
+      else delete data.markets[route]
       node.textContent = JSON.stringify(data)
-    },remove ? null : market+'-S')
-    await select(remove ? alternate : original)
+    },{route:market+'-S',fault})
+    if (fault === 'remove-hold') await select(['2×','2×'])
+    else await select(remove ? alternate : original)
     await empty(en,'missing')
     assert.equal(page.url(),before)
     // The missing view contains no digits. Also catch orphan amounts or
@@ -187,16 +262,9 @@ async function suite(browser,width) {
         await open(market,kind,'ready')
         await ready(market,kind,en)
         await capture(id)
-        if (kind === 'overnight') {
-          await page.getByRole('button',{name:en ? 'Missing opening quote' : '缺开盘价',exact:true}).click()
-          await ready(market,kind,en,'gap')
-          await capture(id+'-gap')
-          await language(!en)
-          await ready(market,kind,!en,'gap')
-          await language(en)
-          await ready(market,kind,en,'gap')
-        }
+        if (kind === 'overnight') await overnightSwitches(market,en,id)
         await back(market,kind,en)
+        if (kind === 'overnight' && costs) await staleScenario(market,kind,en,'remove-hold')
         if (kind !== 'option_replay') {
           await staleScenario(market,kind,en,'remove-slot')
           await staleScenario(market,kind,en,'remove-market')

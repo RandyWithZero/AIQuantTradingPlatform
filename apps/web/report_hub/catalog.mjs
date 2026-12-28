@@ -1,4 +1,5 @@
 import {readContracts} from '../option_replay/history.mjs'
+import {selectCost} from '../overnight/view.jsx'
 
 export const products = {
   backtest:'Single-day stocks',
@@ -35,6 +36,17 @@ export async function openReport(market, product) {
     if (report.source !== (product === 'backtest' ? 'micro-129-v1' : 'overnight-v1')) return missing
     const stock = report.markets[market+'-S']
     if (stock?.currency !== markets[market]) return missing
+    if (product === 'overnight' && selectCost) {
+      // Both revisions use overnight-v1. Only the pinned selector can accept
+      // the cost grid. Never infer the profile from the incoming data.
+      if (report.strategy !== 'trend-2-v1') return missing
+      for (const mode of ['full','gap']) {
+        for (const cost of [0,1,2]) {
+          if (!selectCost(report,market+'-S',stock.currency,mode,cost)) return missing
+        }
+      }
+      return {state:'ready', report, current}
+    }
     const modes = product === 'backtest' ? ['original','corrected','at-cutoff','late'] : ['full','gap']
     for (const mode of modes) {
       const pair = stock.scenarios[mode]

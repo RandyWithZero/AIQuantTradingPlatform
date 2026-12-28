@@ -6,19 +6,26 @@
 
 ## 准备与使用
 
-只在本组合另获批准、真实材料匹配且独立监护就绪后使用。已有单份报告批准不能移用。从获准的导航提交根目录导出，`STAGE` 指向仓外全新目录的绝对路径。仅使用本地已有对象，提交完整值见 `stage.sh`。缺件、版本变化或任一步失败均停步并保留原目录与输出。
+本分支从 #47 `e4d6643c` 分出。三档成本版在导出、生成和检查时均需显式指定 `--costs`。原 #47 及单份报告的批准、材料和产物不能移用。从获准的导航提交根目录导出，`STAGE` 指向仓外全新目录的绝对路径。仅使用本地已有对象，提交完整值见 `stage.sh`。缺件、版本变化或任一步失败均停步并保留原目录与输出。
 
 ```bash
-bash apps/web/report_hub/stage.sh "$STAGE"
+bash apps/web/report_hub/stage.sh --costs "$STAGE"
 ```
 
-在指定断网 Docker 中用上述输入的全新临时可写副本，根文件系统只读，非特权用户。使用固定 Python 3.12、jsonschema、psycopg、时区数据、Node 24.15.0、npm 11.16.0 和已核离线缓存。#38 需要临时盘中的 SQLite 游标。将导出的 `ops/simulator/isolation.sh` 只读挂到 `/check.sh`。固定 MODE=SIMULATOR、ACCOUNT_ID=A、LIVE_ENABLED=false、ALLOW_OPTIONS=false。HUB_CHECK_LOG 和 HUB_CHECK_EXIT 分别取本批管理员核验的原始记录路径与退出码。脚本不签发批准，也不能替代独立监护。
+成本版校验 #48 `69b92bd5` 与 #41 的祖先关系、#45 `23c7bc9d` 的父提交 #40，并按 `costs.sha256` 核两份来源的 12 件文件。省略参数仅选择原 #41 / #40 适配，沿用原 JSX、生成器摘要和 HUB_CHECK_LOG、HUB_CHECK_EXIT。两种导出必须分目录。两版数据都使用 overnight-v1，不能据此推断版本或降级读取。
 
-先在副本根目录执行无浏览器步骤，逐段保留双流和退出码。生成时先调用三个上游，再用原依赖锁离线打包。
+仅在适用授权、指定断网 Docker 和本次独立监护就绪后，在全新临时可写副本根目录操作。只读根文件系统、非特权用户，固定 MODE=SIMULATOR、ACCOUNT_ID=A、LIVE_ENABLED=false、ALLOW_OPTIONS=false。逐段保留双流和退出码。先用已核 Python 3.12 和 pytest 在独立的跨日目录跑无浏览器回测。
 
 ```sh
-sh apps/web/report_hub/offline.sh generate
-sh apps/web/report_hub/offline.sh unit
+(cd overnight && python -B -m backend.backtest.overnight_costs)
+(cd overnight && python -B -m pytest -q -p no:cacheprovider tests/backtest/test_overnight_costs.py)
+```
+
+页面生成和后续检查另须本版真实材料匹配。用固定 jsonschema、psycopg、时区数据、Node 24.15.0、npm 11.16.0 和已核离线缓存。#38 需要临时盘中的 SQLite 游标。将导出的 `ops/simulator/isolation.sh` 只读挂到 `/check.sh`。COST_HUB_CHECK_LOG 和 COST_HUB_CHECK_EXIT 分别取本批管理员核验的原始记录路径与退出码。脚本不签发批准，也不能替代独立监护。生成时先调用三个上游，再用原依赖锁离线打包。
+
+```sh
+sh apps/web/report_hub/offline.sh --costs generate
+sh apps/web/report_hub/offline.sh --costs unit
 ```
 
 生成成功的入口为 `apps/web/dist/index.html`，与 app.js、app.css 保持同目录。页面阶段另需获准的固定浏览器、运行库、字体与隔离图形环境。查看命令如下。
@@ -32,23 +39,26 @@ LD_LIBRARY_PATH="$CHROME_LIBS" "$CHROME_PATH" "file://$PWD/apps/web/dist/index.h
 | 选择 | 原入口 | 独立工作目录 | 查看内容 |
 |---|---|---|---|
 | 单日股票 | #37 与 #36 | backtest | 四种修订时点、三点权益、费用及成交 |
-| 跨日股票 | #41 与 #40 | overnight | 两个交易日九点权益及回撤 |
+| 跨日股票 | 成本版 #48 与 #45，原版 #41 与 #40 | overnight | 两个交易日九点权益及回撤 |
 | 期权回放 | #39 与 #38 | option_replay | 每市场 2 份合约、13 步事件 |
 
 - 各自在新进程调用原 `apps.web.<目录名>.generate`，只读本次各自的 `apps/web/dist/<目录名>/index.html` 内嵌 JSON。两个版本的 micro.py 分目录加载。已有输出目录拒绝复用。任一生成器失败不发布统一入口。
 - 三份草稿未导出页面组件。仅在临时副本核对 JSX 摘要后，移除独立挂载和重复顶栏，传入所选市场及已生成结果。复用 #31 语言偏好、#37 顶栏与各自明细。源结构变化须重新核对适配。前端不计算盈亏。
 - **报告缺失或无效**。进入时应有的数据段丢失、重复或摘要不符时隐藏明细。换语和单日、跨日股票切换情景前，复核当前市场已校验的整段数据及清单。若缺失或变动，当次撤下明细并显示提示。期权先检查四份完整历史再筛选市场。同页摘要用于发现错放或损坏，不能证明来源可信。
-- **未运行**。仅显式跳过的报告显示此状态。如单独在另一份新副本执行 `sh apps/web/report_hub/offline.sh generate --skip overnight`。不回查旧文件。完整回归须用未跳过的生成结果。
+- **三档成本**。跨日页默认正常行情、1×。0×、1×、2× 同步切换本市场策略与买入持有的 13 项指标和九点明细。#48 在同次回放上调用 #45 的 `summary`。两市、两情景、三档、两账共 24 份汇总。真零费用为 0.00。进入时本市场任一档缺账或字段不完整即隐藏结果。切档前与切情景前一样复核整段，变化即撤显。换语保留情景和档位，返回再进入恢复默认。
+- **未运行**。仅显式跳过的报告显示此状态。如单独在另一份新副本执行 `sh apps/web/report_hub/offline.sh --costs generate --skip overnight`。不回查旧文件。完整回归须用未跳过的生成结果。
 - **缺开盘价**。在跨日页选择该情景。第 5 点权益、回撤及峰谷时间显示 NA，保留费用和后续有效估值、末值净收益。
 
 ## 导航专项
 
-`unit` 对照各原始输出字节、摘要、两市数据点、缺价、26 步事件、跳过路径、六列词表与组件版本。页面授权齐备后，在同一完整副本执行以下命令。可选 HUB_SHOTS 指向获准取证范围内尚不存在的目录。
+`unit` 对照各原始输出字节、摘要、两市数据点、缺价、26 步事件、跳过路径、六列词表与组件版本。成本版另跑 #48 的回放对照与选档专项，交叉拒绝另一版组件。页面授权齐备后，在同一完整副本执行以下命令。可选 HUB_SHOTS 指向获准取证范围内尚不存在的目录。
 
 ```sh
-sh apps/web/report_hub/offline.sh browser
+sh apps/web/report_hub/offline.sh --costs browser
 ```
 
 浏览器专项在 1280、360、320 像素核双语选择、查看、返回、切换、英语刷新与无横向溢出。用真实生成结果核股票净收益、权益及期权事件 ID。在内存移除期权数据、错放股票数据，另由原跳过路径生成 skipped.html。
+
+成本版逐档对照两账汇总、九点 UTC、权益与累计费用。缺价 2× 切换语言再切回，返回后换市场再返回原市场，检查币种、档位、情景和明细。另在缺价 1× 移除 2× 持有账后直接切档，检查同页立即清空。单日及期权页均不显示成本控件。
 
 两市股票分别在已显示金额和时间后移除整段，再直接点「提前修订」或「缺开盘价」。反向用例先正常切入该情景，仅移除当前市场后切回。两例都在换语或返回前核对缺失提示、原地址和金额时点清空。有效缺价情景另核第 6 至 9 点权益及全程累计费用。页面请求检查和截图不能证明全树零外联或连续实帧。回退时停用本批目录，以反向提交撤回本增量。

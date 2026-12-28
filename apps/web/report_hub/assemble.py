@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from hashlib import sha256
@@ -10,6 +11,8 @@ from shutil import copyfile
 
 WEB = Path(__file__).resolve().parents[1]
 ROOT = WEB.parents[1]
+COSTS = os.environ.get("HUB_PROFILE") == "costs"
+COST_VIEW = "9cd3b87415788ce670a778196bb54b142a271e0dc468772588f071bd382a6603"
 VIEWS = {
     "backtest": "ba7631c78a7037783a77d3b3fbc5c9eedbd0a62b46dd77f79eb9c6112609aefd",
     "overnight": "ac90b44a0ecc126dd9e3337be347b2e91ba68eec33c7dab830e195ab1c3bd35e",
@@ -17,9 +20,26 @@ VIEWS = {
 }
 
 
-def component(name, raw):
+def cost_body(body):
+    # #48 already supplies report to Market. Remove its standalone DOM reader
+    # and use the hub's verified snapshot for both interaction types.
+    body = body[:body.index("function readReport(")] + body[body.index("function Utc("):]
+    for old, new in (
+        ("  // Read once per interaction for both markets, including language changes.\n"
+         "  const report = readReport()\n", ""),
+        ("select({scenario:key,cost})", "canSelectScenario() && select({scenario:key,cost})"),
+        ("select({scenario,cost:level})", "canSelectScenario() && select({scenario,cost:level})"),
+    ):
+        if body.count(old) != 1:
+            raise ValueError("unexpected cost view handler or reader")
+        body = body.replace(old, new)
+    return body
+
+
+def component(name, raw, costs=COSTS):
     """The draft apps have no exports. Adapt only their pinned mounting code."""
-    if sha256(raw).hexdigest() != VIEWS[name]:
+    tiered = costs and name == "overnight"
+    if sha256(raw).hexdigest() != (COST_VIEW if tiered else VIEWS[name]):
         raise ValueError(f"{name}: unexpected view revision")
     source = raw.decode()
     # Drop standalone root, storage and DOM reads. Keep the original App body,
@@ -33,14 +53,19 @@ def component(name, raw):
     if name == "option_replay":
         body = body.replace("function App(", "export function App(")
     else:
-        click = "onClick={() => select(key)}"
-        if body.count(click) != 1:
-            raise ValueError(f"{name}: unexpected scenario handler")
         body = (body.replace("function App({locale})", "export function App({locale, report, market, canSelectScenario})")
-                .replace(click, "onClick={() => canSelectScenario() && select(key)}")
-                .replace("function Market({route,", "function Market({report, route,")
-                .replace("routes.map(", "routes.filter(([id]) => id === market+'-S').map(")
-                .replace("<Market key=", "<Market report={report} key="))
+                .replace("routes.map(", "routes.filter(([id]) => id === market+'-S').map("))
+        if tiered:
+            body = cost_body(body)
+        else:
+            click = "onClick={() => select(key)}"
+            if body.count(click) != 1:
+                raise ValueError(f"{name}: unexpected scenario handler")
+            body = (body.replace(click, "onClick={() => canSelectScenario() && select(key)}")
+                    .replace("function Market({route,", "function Market({report, route,")
+                    .replace("<Market key=", "<Market report={report} key="))
+    if name == "overnight":
+        body += "export const selectCost = " + ("selectedPair" if tiered else "null") + "\n"
     if name == "backtest":
         body += ("export function Bar({locale, preference, render}) {\n"
                  "  const t = key => reportText(locale, key)\n  return (\n" + header + "  )\n}\n")
@@ -60,6 +85,8 @@ def prepare(name):
         copyfile(src / filename, dst / filename)
     if name == "option_replay":
         copyfile(src / "history.mjs", dst / "history.mjs")
+    if name == "overnight" and COSTS:
+        copyfile(src / "results.mjs", dst / "results.mjs")
     css = (src / "style.css").read_text(encoding="utf-8")
     if name != "backtest":
         css = "@scope (." + name + ") {\n" + css + "\n}\n"

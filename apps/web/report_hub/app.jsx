@@ -2,7 +2,7 @@ import {createRoot} from 'react-dom/client'
 import {languagePreference} from '../src/locale.ts'
 import {Icon} from '../src/Navigation.tsx'
 import {App as Day, Bar} from '../backtest/view.jsx'
-import {App as Night} from '../overnight/view.jsx'
+import {App as Night, selectCost} from '../overnight/view.jsx'
 import {App as Options} from '../option_replay/view.jsx'
 import {reportText} from '../backtest/locale.mjs'
 import {markets, products, openReport} from './catalog.mjs'
@@ -18,7 +18,7 @@ const preference = languagePreference(() => window.localStorage)
 const views = {backtest:Day,overnight:Night,option_replay:Options}
 const descriptions = {
   backtest:'Revisions, fills and fees',
-  overnight:'Nine observations and drawdown',
+  overnight:selectCost ? 'Three cost levels, equity and drawdown' : 'Nine observations and drawdown',
   option_replay:'Call and put event histories',
 }
 const marketNames = {US:'US market',HK:'Hong Kong market'}

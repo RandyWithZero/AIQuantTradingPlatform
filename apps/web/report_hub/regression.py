@@ -5,7 +5,7 @@ import re
 import unittest
 from hashlib import sha256
 
-from .assemble import ROOT, VIEWS, WEB, collect, component, document
+from .assemble import COSTS, ROOT, VIEWS, WEB, collect, component, document
 
 
 def slots(page):
@@ -44,16 +44,34 @@ class Navigation(unittest.TestCase):
             self.assertEqual((day[route]["currency"], night[route]["currency"]), (currency, currency))
             for leg in ("strategy", "hold"):
                 self.assertEqual(len(day[route]["scenarios"]["original"][leg]["marks"]), 3)
-                pair = night[route]["scenarios"]
-                full, gap = pair["full"][leg], pair["gap"][leg]
-                self.assertEqual(len(full["points"]), 9)
-                self.assertEqual(len(gap["points"]), 9)
-                self.assertNotEqual(full["points"][4]["equity"], "NA")
-                self.assertEqual(gap["points"][4]["equity"], "NA")
-                self.assertEqual(gap["net"], full["net"])
+                scenarios = night[route]["scenarios"]
+                for cost in ((0, 1, 2) if COSTS else (None,)):
+                    with self.subTest(route=route, book=leg, cost=cost):
+                        full, gap = self.books(scenarios, route, leg, cost)
+                        self.assertEqual(len(full["points"]), 9)
+                        self.assertEqual(len(gap["points"]), 9)
+                        self.assertNotEqual(full["points"][4]["equity"], "NA")
+                        self.assertEqual(gap["points"][4]["equity"], "NA")
+                        self.assertEqual(gap["points"][5:], full["points"][5:])
+                        self.assertEqual(gap["net"], full["net"])
         self.assertEqual([(c["contract_id"], len(c["events"]))
                           for c in json.loads(data["option_replay"])["contracts"]],
                          [("US-C", 4), ("US-P", 9), ("HK-C", 4), ("HK-P", 9)])
+
+    def books(self, scenarios, route, leg, cost):
+        for mode in ("full", "gap"):
+            pair = scenarios[mode]
+            if cost is not None:
+                self.assertEqual(set(pair), {"0", "1", "2"})
+                pair = pair[str(cost)]
+                self.assertEqual(set(pair), {"strategy", "hold"})
+                row = pair[leg]
+                self.assertEqual((row["route"], row["book"], row["scenario"], row["cost"]),
+                                 (route, leg, mode, cost))
+                self.assertEqual(row["fees"], row["points"][-1]["fees"])
+                if cost == 0:
+                    self.assertEqual([row[k] for k in ("spread", "slippage", "fees")], ["0.00"] * 3)
+            yield pair[leg]
 
     def test_skip_never_picks_up_existing_results(self):
         page = collect(set(VIEWS))
@@ -70,6 +88,14 @@ class Navigation(unittest.TestCase):
             self.assertEqual(adapter, component(name, raw))
             self.assertNotIn("createRoot(", adapter)
             self.assertNotIn("getElementById(", adapter)
+            if name == "overnight":
+                with self.assertRaises(ValueError):
+                    component(name, raw, costs=not COSTS)
+                self.assertNotIn("readReport(", adapter)
+                self.assertEqual(adapter.count("canSelectScenario() && select("), 2 if COSTS else 1)
+                if COSTS:
+                    self.assertEqual((WEB / name / "results.mjs").read_bytes(),
+                                     (ROOT / name / "apps/web" / name / "results.mjs").read_bytes())
 
 
 if __name__ == "__main__":
