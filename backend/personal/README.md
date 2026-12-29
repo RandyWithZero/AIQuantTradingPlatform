@@ -18,7 +18,7 @@ python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 
 首次用 `--db-mode new` 独占创建，已有文件即停。原进程退出、核实原库后用 `python -B -m backend.personal --db /work/demo.sqlite3 --db-mode existing`，缺库、空库或对账失败即停。两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径，不补建或切换模式。旧调用省略 `--db-mode` 时仍按路径是否存在选择，不能据此保证只重开。外层须核对原库身份、持续独占目录并投送同版产物。
 
-同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、GET /api/broker-reports、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -38,6 +38,17 @@ python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 
 ```sh
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_broker_reports_fail_closed tests/personal/test_http.py::test_http_broker_reports_isolated
+```
+
+## 美港期权只读回放
+
+同源无参、无请求体的 `GET /api/option-replay` 返回 [report()](../../tools/option_replay/__main__.py) 的完整 JSON。四条[固定合成历史](../options/lifecycle/README.md)依次为 US-C、US-P、HK-C、HK-P，各 4、9、4、9 步。金额为本币整数分。张数、乘数、每张交割股数分列。两地 PUT 的第 5 步按 `target` 冲回第 4 步，原行以 `reversed_by` 反指，第 6 步另计。缺件或错绑时返回 503 和 `{"error":"OPTION_REPLAY_UNAVAILABLE"}`，调用方应清除整批旧值。
+
+每次读取在可写临时盘 `/tmp` 新建并清理 SQLite 页游标，不传入股票库或引擎。与券商样本、交易账和策略绩效分开，期权保持禁用。沿用串行服务，核对股票账时先暂停自动步进。仅在获准、独立监护就绪的指定隔离环境中从仓库根逐市执行，独占回环端口 8765。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.py -k US
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.py -k HK
 ```
 
 ## 首帧报价时效

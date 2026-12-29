@@ -1,6 +1,7 @@
 """Local synthetic desk. One event loop serializes controls and order steps."""
 import argparse
 import json
+import sqlite3
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -51,6 +52,17 @@ class Desk(BaseHTTPRequestHandler):
             return self._send(403, {})
         if self.path == "/api/state":
             return self._send(200, self.server.engine.state())
+        if self.path == "/api/option-replay":
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, {})
+            try:
+                # No engine, account path or request fields enter the replay.
+                from tools.option_replay.__main__ import report
+
+                history = report()
+            except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
+                return self._send(503, {"error": "OPTION_REPLAY_UNAVAILABLE"})
+            return self._send(200, history)
         if self.path == "/api/broker-reports":
             if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
                 return self._send(400, {})
