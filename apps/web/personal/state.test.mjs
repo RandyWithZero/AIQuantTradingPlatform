@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {controller} from './control.mjs'
+import {exitProblem,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = (_,cn) => cn
@@ -15,13 +16,13 @@ function snapshot(status='PAUSED') {
     allowed_actions:['configure','start','pause','stop'],
     config:{strategy:'demo',model:'offline',route:'US-S',qty:1,max_shares:2,
       max_order_minor:5000,stop_loss_bps:500},
-    accounts:[{currency:'USD',cash_minor:999900,reserved_minor:0,shares:1},
-      {currency:'HKD',cash_minor:1000000,reserved_minor:0,shares:0}],
+    accounts:[{currency:'USD',cash_minor:999900,reserved_minor:0,shares:1,reserved_shares:0},
+      {currency:'HKD',cash_minor:1000000,reserved_minor:0,shares:0,reserved_shares:0}],
     quotes:[{route:'US-S',at,price_minor:100}],
-    orders:[{...buy,status:'FILLED',reason:null}],
+    orders:[{...buy,side:'BUY',status:'FILLED',reason:null}],
     fills:[{...buy,execution_id:'one-fill',fee_minor:0}],
     metrics:[{strategy:'demo',currency:'USD',net_minor:0,fees_minor:0,return_bps:0,
-      win_rate_bps:null,max_drawdown_bps:0}], logs:[],
+      win_rate_bps:null,max_drawdown_bps:0,realized_minor:0,closed_trades:0}], logs:[],
   }
 }
 
@@ -31,7 +32,7 @@ test('keep cents and basis points exact, including real zero and missing observa
   const data = snapshot()
   assert.equal(readState(data).metrics[0].win_rate_bps,null)
   for (const t of [zh,en]) assert.deepEqual(metricRow(data.metrics[0],t),
-    ['demo','USD','0.00','0.00%','0.00','—','0.00%'])
+    ['demo','USD','0.00','0.00%','0.00','—','0.00%','0.00',0])
   data.fills[0].currency = 'HKD'
   assert.throws(() => readState(data))
   data.fills = []
@@ -61,7 +62,7 @@ test('five shares at the second mark break even after fees, including the reopen
   for (const frame of [paused,data]) {
     const state = readState(frame)
     for (const t of [zh,en]) {
-      assert.deepEqual(metricRow(state.metrics[0],t),['demo','USD','0.00','0.00%','1.00','—','0.01%'])
+      assert.deepEqual(metricRow(state.metrics[0],t),['demo','USD','0.00','0.00%','1.00','—','0.01%','0.00',0])
       const view = accountView(state.accounts[0],state,t)
       assert.equal(view.asOf,'2026-03-09T13:30:01.000Z')
       assert.equal(view.timeLabel,t === zh ? '报价截至' : 'Quote as of')
@@ -83,7 +84,7 @@ test('a bad quote replaces the prior valuation even on a fresh read after restar
   const paint = state => {latest=state.data}
   const desk = controller(async () => frames.shift(),paint)
   await desk.update()
-  assert.deepEqual(metricRow(latest.metrics[0],en),['demo','USD','−1.00','−0.01%','1.00','—','0.01%'])
+  assert.deepEqual(metricRow(latest.metrics[0],en),['demo','USD','−1.00','−0.01%','1.00','—','0.01%','0.00',0])
   const reopened = controller(async () => JSON.parse(JSON.stringify(review)),paint)
   for (const reader of [desk,reopened]) {
     await reader.update()
@@ -93,9 +94,9 @@ test('a bad quote replaces the prior valuation even on a fresh read after restar
     assert.deepEqual(latest.orders,before.orders)
     assert.deepEqual(latest.quotes,before.quotes)
     for (const [t,unknown] of [[zh,'未知'],[en,'Unknown']]) {
-      assert.deepEqual(metricRow(latest.metrics[0],t),['demo','USD',unknown,unknown,'1.00','—',unknown])
+      assert.deepEqual(metricRow(latest.metrics[0],t),['demo','USD',unknown,unknown,'1.00','—',unknown,'0.00',0])
       const book = accountView(latest.accounts[0],latest,t)
-      assert.deepEqual(book.fields.map(([,value]) => value),['9899.00','0.00',10,'10.00'])
+      assert.deepEqual(book.fields.map(([,value]) => value),['9899.00','0.00',10,0,'10.00'])
       assert.equal(book.asOf,'2026-03-09T13:30:00.000Z')
       assert.equal(book.timeLabel,t === zh ? '末次估值截至' : 'Last valuation as of')
       assert.ok(book.warning)
@@ -121,13 +122,13 @@ test('HK bad quote keeps the HK mark only, and a non-price review retains booked
   const [metric] = data.metrics
   metric.currency = 'HKD'
   assert.deepEqual(metricRow(readState(data).metrics[0],en),
-    ['demo','HKD','−1.00','−0.01%','1.00','—','0.01%'])
+    ['demo','HKD','−1.00','−0.01%','1.00','—','0.01%','0.00',0])
   data.valuation_invalid = true
   Object.assign(metric,{net_minor:null,return_bps:null,max_drawdown_bps:null})
   for (const [t,unknown] of [[en,'Unknown'],[zh,'未知']]) {
-    assert.deepEqual(metricRow(readState(data).metrics[0],t),['demo','HKD',unknown,unknown,'1.00','—',unknown])
+    assert.deepEqual(metricRow(readState(data).metrics[0],t),['demo','HKD',unknown,unknown,'1.00','—',unknown,'0.00',0])
     const hk = accountView(data.accounts[1],data,t)
-    assert.deepEqual(hk.fields.map(([,value]) => value),['5999.00','0.00',200,'20.00'])
+    assert.deepEqual(hk.fields.map(([,value]) => value),['5999.00','0.00',200,0,'20.00'])
     assert.equal(hk.asOf,at)
     assert.equal(accountView(data.accounts[0],data,t).asOf,undefined)
   }
@@ -145,7 +146,7 @@ test('unresolved opening keeps reserved cash inside the total without a fill or 
       assert.deepEqual(us.fields.slice(0,2),t === zh ?
         [['总现金','10000.00'],['其中预留','100.00']] :
         [['Total cash','10000.00'],['Of which reserved','100.00']])
-      assert.deepEqual(hk.fields.map(([,value]) => value),['10000.00','0.00',0,'—'])
+      assert.deepEqual(hk.fields.map(([,value]) => value),['10000.00','0.00',0,0,'—'])
       assert.equal(us.asOf,undefined)
       assert.equal(us.warning,null)
     }
@@ -160,6 +161,194 @@ function stopped(reason) {
   data.allowed_actions = []
   return data
 }
+
+function pausedExit() {
+  return {...bought(),status:'PAUSED',exit_id:'first',allowed_actions:['start','configure','exit','stop']}
+}
+
+function partialExit() {
+  const data = pausedExit()
+  const at = '2026-03-09T13:30:01.000Z'
+  const sale = {order_id:'two',strategy:'demo',side:'SELL',route:'US-S',currency:'USD',at,qty:4,price_minor:1018}
+  data.orders.push({...sale,exit_id:'first',status:'FILLED',reason:null})
+  data.fills.push({...sale,execution_id:'second-fill',fee_minor:100})
+  data.quotes.push({route:'US-S',price_minor:1020,at})
+  Object.assign(data.accounts[0],{cash_minor:993872,shares:6})
+  Object.assign(data.metrics[0],{realized_minor:-68,fees_minor:200,net_minor:-8,return_bps:0})
+  data.exit_id = 'second'
+  return data
+}
+
+const sell = {action:'exit',exit_id:'first',qty:4}
+
+test('an exit requires explicit permission, a current decision and whole market lots',() => {
+  const data = pausedExit()
+  for (const patch of [{allowed_actions:['stop']},{exit_id:''},{quotes:[]},{status:'RUNNING'},
+    {status:'STOPPED'},{status:'COMPLETE'},{status:'REVIEW'}])
+    assert.equal(permitted({...data,...patch},'exit'),false)
+  data.config.route = 'HK-S'
+  assert.equal(permitted(data,'exit'),false)
+  data.quotes = [{route:'HK-S',at:'2026-03-09T05:00:00.000Z',price_minor:2000}]
+  data.accounts[1].shares = 200
+  assert.equal(exitProblem(data,99),'QUANTITY_INVALID')
+  assert.equal(exitProblem(data,300),'INSUFFICIENT_SHARES')
+  assert.equal(exitProblem(data,100),null)
+  assert.equal(exitProblem(data,200),null)
+  data.accounts[1].reserved_shares = 100
+  assert.equal(permitted(data,'exit'),false)
+})
+
+test('sell once per explicit paused decision, partial then flat, no sample then zero wins',async () => {
+  const flat = partialExit()
+  const at = '2026-03-09T13:30:02.000Z'
+  const last = {order_id:'three',strategy:'demo',side:'SELL',route:'US-S',currency:'USD',at,qty:6,price_minor:988}
+  flat.orders.push({...last,exit_id:'second',status:'FILLED',reason:null})
+  flat.fills.push({...last,execution_id:'third-fill',fee_minor:100})
+  flat.quotes.push({route:'US-S',price_minor:990,at})
+  Object.assign(flat.accounts[0],{cash_minor:999700,shares:0})
+  Object.assign(flat.metrics[0],{realized_minor:-300,net_minor:-300,return_bps:-3,fees_minor:300,
+    win_rate_bps:0,closed_trades:1,max_drawdown_bps:3})
+  flat.exit_id = 'third'
+  const frames = [pausedExit(),partialExit(),flat]
+  let latest
+  const posts = []
+  const desk = controller(async command => {
+    if (command) posts.push(command)
+    return frames.shift()
+  },state => {latest=state})
+  await desk.update()
+  for (const qty of [0,-1,1.5,'4',11]) await desk.update({...sell,qty})
+  await desk.update({...sell,exit_id:'stale'})
+  assert.deepEqual(posts,[])
+  const first = desk.update(sell)
+  assert.equal(latest.outcome,'pending')
+  await desk.update(sell)
+  await first
+  await desk.update(sell)
+  assert.deepEqual(posts,[sell])
+  assert.equal(latest.outcome,'filled')
+  for (const t of [zh,en]) {
+    const {data} = latest
+    assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9938.72','0.00',6,0,'10.20'])
+    assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−0.08','0.00%','2.00','—','0.01%','−0.68',0])
+  }
+  const rest = {action:'exit',exit_id:'second',qty:6}
+  await desk.update(rest)
+  assert.equal(latest.outcome,'filled')
+  assert.equal(exitProblem(latest.data,1),'NO_POSITION')
+  await desk.update({...sell,exit_id:'third'})
+  assert.deepEqual(posts,[sell,rest])
+  for (const t of [zh,en]) {
+    const {data} = latest
+    assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9997.00','0.00',0,0,'9.90'])
+    assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−3.00','−0.03%','3.00','0.00%','0.03%','−3.00',1])
+  }
+})
+
+test('declined sales show the supplied reason and never become booked',async () => {
+  for (const [code,cn,english] of [
+    ['NO_POSITION','当前无持仓','No shares held'],
+    ['INSUFFICIENT_SHARES','卖出股数超过持仓','Quantity exceeds position'],
+    ['LIMIT_EXCEEDED','超过风控限额','Risk limit exceeded'],
+    ['NO_NEXT_QUOTE','没有下一帧报价','No next quote'],
+  ]) {
+    assert.equal(reasonLabel(code,zh),cn)
+    assert.equal(reasonLabel(code,en),english)
+  }
+  const denied = pausedExit()
+  denied.orders.push({...denied.orders[0],order_id:'two',side:'SELL',qty:4,
+    exit_id:'first',status:'REJECTED',reason:'LIMIT_EXCEEDED'})
+  denied.exit_id = 'second'
+  let latest
+  const desk = controller(async command => command ? denied : pausedExit(),state => {latest=state})
+  await desk.update()
+  const before = latest.data
+  await desk.update(sell)
+  assert.equal(latest.outcome,'rejected')
+  assert.equal(latest.reason,'LIMIT_EXCEEDED')
+  for (const key of ['accounts','metrics','quotes','fills']) assert.deepEqual(latest.data[key],before[key])
+  const order = latest.data.orders.at(-1)
+  assert.equal(orderLabel(order.status,zh),'已拒绝')
+  assert.equal(orderLabel(order.status,en),'Rejected')
+})
+
+test('missing sale receipt cannot resend, resume, or take credit for a different exit',async () => {
+  const other = partialExit()
+  other.orders[1].exit_id = 'unrelated'
+  const frames = [pausedExit(),other,partialExit()]
+  let latest
+  const sent = []
+  const desk = controller(async command => {
+    if (command) { sent.push(command); throw new Error('offline') }
+    return frames.shift()
+  },state => {latest=state})
+  await desk.update()
+  await desk.update(sell)
+  assert.equal(latest.data,null)
+  await desk.update()
+  assert.equal(latest.outcome,'unknown')
+  assert.equal(latest.exitPending,true)
+  await desk.update({action:'start'})
+  await desk.update({...sell,exit_id:'second'})
+  await desk.update()
+  assert.equal(latest.exitPending,false)
+  assert.equal(latest.outcome,'unknown')
+  assert.equal(latest.data.accounts[0].shares,6)
+  assert.deepEqual(sent,[sell])
+})
+
+test('manual stop and stop-loss priority leave the unsold balance intact',async () => {
+  for (const manual of [true,false]) {
+    const before = partialExit()
+    before.quotes.push({route:'US-S',at:'2026-03-09T13:30:02.000Z',price_minor:990})
+    Object.assign(before.metrics[0],{net_minor:-188,return_bps:-2,max_drawdown_bps:2})
+    const terminal = {...structuredClone(before),status:'STOPPED',stop_reason:manual ? 'STOP' : 'STOP_LOSS',
+      allowed_actions:[],exit_id:null}
+    if (!manual) {
+      terminal.quotes.push({route:'US-S',at:'2026-03-09T13:30:03.000Z',price_minor:950})
+      Object.assign(terminal.metrics[0],{net_minor:-428,return_bps:-4,max_drawdown_bps:4})
+    }
+    const sent = []
+    let latest
+    const desk = controller(async command => {
+      if (!command) return before
+      sent.push(command)
+      return terminal
+    },state => {latest=state})
+    await desk.update()
+    const rest = {action:'exit',qty:6,exit_id:'second'}
+    await desk.update(manual ? {action:'stop'} : rest)
+    await desk.update(rest)
+    assert.deepEqual(sent,[manual ? {action:'stop'} : rest])
+    assert.equal(latest.outcome,manual ? 'confirmed' : 'halted')
+    assert.equal(latest.exitPending,false)
+    assert.equal(latest.data.accounts[0].shares,6)
+    assert.deepEqual(latest.data.fills,before.fills)
+    assert.deepEqual(latest.data.orders,before.orders)
+    assert.equal(accountView(latest.data.accounts[0],latest.data,en).asOf,terminal.quotes.at(-1).at)
+    assert.equal(permitted(latest.data,'exit'),false)
+  }
+})
+
+test('review keeps reserved stock inside the position, bad fills and closed samples fail closed',() => {
+  const review = pausedExit()
+  Object.assign(review,{status:'REVIEW',allowed_actions:[],exit_id:null})
+  review.orders.push({...partialExit().orders[1],status:'ATTEMPTED'})
+  review.accounts[0].reserved_shares = 4
+  assert.equal(permitted(readState(review),'exit'),false)
+  for (const t of [zh,en])
+    assert.deepEqual(accountView(review.accounts[0],review,t).fields.slice(2,4).map(([,v]) => v),[10,4])
+  for (const change of [
+    d => {d.accounts[0].reserved_shares = 7}, d => {delete d.metrics[0].realized_minor},
+    d => {d.metrics[0].win_rate_bps = 0}, d => {d.metrics[0].closed_trades = 1},
+    d => {delete d.fills[1].side}, d => {d.fills.pop()}, d => {d.fills[1].qty = 3},
+    d => {d.fills.push({...d.fills[1],execution_id:'extra'})},
+  ]) {
+    const data = partialExit()
+    change(data)
+    assert.throws(() => readState(data))
+  }
+})
 
 test('stop cause and open position survive reconciliation, an automatic stop cannot confirm a manual one',() => {
   for (const [reason,cn,english] of [
@@ -202,7 +391,7 @@ test('tightened stop at the final mark reports a stop, never a successful resume
   await desk.update()
   const book = accountView(latest.data.accounts[0],latest.data,en)
   assert.equal(book.asOf,at)
-  assert.equal(book.fields[3][1],'9.40')
+  assert.equal(book.fields[4][1],'9.40')
   assert.ok(book.warning)
   assert.equal(permitted(latest.data,'start'),false)
 })

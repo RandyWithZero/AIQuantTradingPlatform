@@ -1,6 +1,6 @@
-// Relay personal demo v1. Only formatter conversions happen in the browser.
+// Relay personal demo. Only formatter conversions happen in the browser.
 export const currency = {'US-S':'USD','HK-S':'HKD'}
-export const actions = ['configure','start','pause','stop']
+export const actions = ['configure','start','pause','stop','exit']
 const integer = Number.isSafeInteger
 const natural = n => integer(n) && n >= 0
 const positive = n => natural(n) && n > 0
@@ -29,7 +29,8 @@ export function metricRow(m,t) {
   const percent = value => value === null ? unknown : hundredths(value)+'%'
   return [m.strategy,m.currency,m.net_minor === null ? unknown : hundredths(m.net_minor),
     percent(m.return_bps),hundredths(m.fees_minor),
-    m.win_rate_bps === null ? '—' : percent(m.win_rate_bps),percent(m.max_drawdown_bps)]
+    m.win_rate_bps === null ? '—' : percent(m.win_rate_bps),percent(m.max_drawdown_bps),
+    hundredths(m.realized_minor),m.closed_trades]
 }
 
 export function accountView(account,data,t) {
@@ -43,7 +44,8 @@ export function accountView(account,data,t) {
     fields:[
       [t('Total cash','总现金'),hundredths(account.cash_minor)],
       [t('Of which reserved','其中预留'),hundredths(account.reserved_minor)],
-      [t('Position (shares)','持仓（股）'),account.shares],
+      [t('Remaining shares','剩余持仓（股）'),account.shares],
+      [t('Of which reserved for sale','其中卖出冻结（股）'),account.reserved_shares],
       [t('Historical quote','历史报价'),last ? hundredths(last.price_minor) : '—'],
     ],
     asOf:last?.at,
@@ -93,17 +95,34 @@ export function readState(data) {
   const {accounts,quotes,orders,fills,metrics,logs} = data
   if (!rows(accounts,a => a.currency) || accounts.length !== 2 ||
       !accounts.every(a => local(a) && natural(a.cash_minor) && natural(a.shares) &&
-        natural(a.reserved_minor) && a.reserved_minor <= a.cash_minor) ||
+        natural(a.reserved_minor) && a.reserved_minor <= a.cash_minor &&
+        natural(a.reserved_shares) && a.reserved_shares <= a.shares) ||
       !rows(quotes) || !quotes.every(q => route(q.route) &&
         utc(q.at) && (q.price_minor === null || positive(q.price_minor))) ||
       !rows(orders,o => o.order_id) || !orders.every(o => transaction(o) &&
+        (o.side === 'BUY' || (o.side === 'SELL' && name(o.exit_id))) &&
         name(o.status) && (o.reason === null || typeof o.reason === 'string')) ||
       !rows(fills,f => f.execution_id) || !fills.every(f => transaction(f) &&
+        (f.side === undefined || f.side === 'BUY' || f.side === 'SELL') &&
         name(f.execution_id) && natural(f.fee_minor)) ||
       !rows(metrics,m => JSON.stringify([m.strategy,m.currency])) ||
       !metrics.every(m => local(m) && name(m.strategy) && natural(m.fees_minor) &&
-        [m.net_minor,m.return_bps,m.win_rate_bps,m.max_drawdown_bps].every(nullable)) ||
+        integer(m.realized_minor) && natural(m.closed_trades) &&
+        (m.closed_trades === 0 ? m.win_rate_bps === null : natural(m.win_rate_bps) && m.win_rate_bps <= 10000) &&
+        [m.net_minor,m.return_bps,m.max_drawdown_bps].every(nullable)) ||
       !rows(logs) || !logs.every(l => name(l.code) && utc(l.at))) throw new Error('snapshot')
+  const sales = orders.filter(o => o.side === 'SELL')
+  if (new Set(sales.map(o => o.exit_id)).size !== sales.length) throw new Error('duplicate exit')
+  for (const fill of fills) {
+    const order = orders.find(o => o.order_id === fill.order_id)
+    // The original nine-field BUY fill has no side. A sale must explicitly say SELL.
+    if (order?.status !== 'FILLED' || order.side !== (fill.side ?? 'BUY') ||
+        !['route','strategy','currency','qty','at','price_minor'].every(k => fill[k] === order[k]))
+      throw new Error('unmatched fill')
+  }
+  if (sales.some(o => o.status === 'FILLED' &&
+      (o.reason !== null || fills.filter(f => f.order_id === o.order_id).length !== 1)))
+    throw new Error('unmatched sale')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
   return data
@@ -111,6 +130,10 @@ export function readState(data) {
 
 export function permitted(data,action) {
   if (!data?.allowed_actions.includes(action) || data.status === 'REVIEW') return false
+  if (action === 'exit') return data.status === 'PAUSED' && name(data.exit_id) &&
+    data.quotes.at(-1)?.route === data.config.route && positive(data.quotes.at(-1).price_minor) &&
+    data.orders.every(o => ['REJECTED','FILLED'].includes(o.status) && o.exit_id !== data.exit_id) &&
+    data.accounts.every(a => !a.reserved_shares && !a.reserved_minor)
   if (action === 'stop') return data.status !== 'STOPPED'
   if (action === 'pause') return data.status === 'RUNNING'
   return data.status === 'PAUSED' && ['start','configure'].includes(action)

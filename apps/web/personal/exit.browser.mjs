@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict'
+
+// The first pause must precede the second frame. Never retry a missed window.
+export async function exerciseExit(page,paused,press) {
+  assert.equal(paused.status,'PAUSED')
+  assert.equal(paused.quotes.length,1)
+  assert.ok(paused.allowed_actions.includes('exit'))
+  const route = paused.config.route
+  const us = route === 'US-S'
+  const currency = us ? 'USD' : 'HKD'
+  const first = us ? 4 : 100
+  const rest = us ? 6 : 100
+  const form = page.getByRole('region',{name:'模拟减仓'})
+  const quantity = form.getByRole('spinbutton')
+  const button = form.getByRole('button')
+  const book = page.locator('.book').filter({hasText:route})
+  const cells = (name,selector) => page.getByRole('table',{name,exact:true}).locator(selector)
+  await quantity.fill(us ? '11' : '300')
+  await form.getByText('卖出股数超过持仓',{exact:true}).waitFor()
+  assert.ok(await button.isDisabled())
+
+  // The next quote exceeds this cap for a full sale but allows both smaller orders.
+  const cap = us ? 10000 : 400000
+  await page.getByRole('spinbutton',{name:/单笔限额/}).fill(String(cap))
+  const limited = await press('应用配置')
+  assert.equal(limited.config.max_order_minor,cap)
+  await quantity.fill(String(first+rest))
+  const denied = await press('提交模拟卖出')
+  const refusal = denied.orders.at(-1)
+  assert.deepEqual([refusal.exit_id,refusal.side,refusal.status,refusal.reason],
+    [limited.exit_id,'SELL','REJECTED','LIMIT_EXCEEDED'])
+  for (const key of ['accounts','metrics','quotes','fills']) assert.deepEqual(denied[key],paused[key])
+  await cells('订单与风控','tbody tr').nth(1).waitFor()
+  for (const lang of ['zh-CN','en','zh-CN']) {
+    if (await page.locator('html').getAttribute('lang') !== lang)
+      await page.locator('button[lang="'+lang+'"]').click()
+    const en = lang === 'en'
+    const result = cells(en ? 'Orders and risk checks' : '订单与风控','tbody tr:last-child td')
+    assert.deepEqual((await result.allTextContents()).slice(7,9),en ?
+      ['Rejected','Risk limit exceeded · LIMIT_EXCEEDED'] : ['已拒绝','超过风控限额 · LIMIT_EXCEEDED'])
+    assert.equal(await cells(en ? 'Booked fills' : '已入账成交','tbody tr').count(),1)
+  }
+
+  let before = denied
+  for (const [i,qty] of [first,rest].entries()) {
+    await quantity.fill(String(qty))
+    const after = await press('提交模拟卖出')
+    assert.equal(after.status,'PAUSED')
+    assert.equal(after.orders.length,i+3)
+    assert.equal(after.fills.length,i+2)
+    assert.deepEqual(after.fills.slice(0,-1),before.fills)
+    const order = after.orders.at(-1)
+    const fill = after.fills.at(-1)
+    assert.deepEqual([order.exit_id,order.side,order.status,fill.order_id,fill.qty,fill.fee_minor],
+      [before.exit_id,'SELL','FILLED',order.order_id,qty,100])
+    await cells('已入账成交','tbody tr').nth(i+1).waitFor()
+    const stats = i === 0 ?
+      ['demo',currency,us ? '−0.08' : '68.00',us ? '0.00%' : '0.68%','2.00','—','0.01%',us ? '−0.68' : '28.50','0'] :
+      ['demo',currency,'−3.00','−0.03%','3.00','0.00%',us ? '0.03%' : '0.71%','−3.00','1']
+    for (const lang of ['zh-CN','en','zh-CN']) {
+      if (await page.locator('html').getAttribute('lang') !== lang)
+        await page.locator('button[lang="'+lang+'"]').click()
+      const en = lang === 'en'
+      assert.deepEqual(await cells(en ? 'Strategy results' : '策略表现','td').allTextContents(),stats)
+      assert.deepEqual(await book.locator('dd').allTextContents(),[
+        i ? '9997.00' : us ? '9938.72' : '8028.00','0.00',i ? '0' : String(rest),'0',
+        i ? (us ? '9.90' : '19.80') : (us ? '10.20' : '20.40')])
+      const prices = us ? ['10.18','9.88'] : ['20.30','19.70']
+      const sale = cells(en ? 'Booked fills' : '已入账成交','tbody tr:last-child td')
+      assert.deepEqual((await sale.allTextContents()).slice(0,9),
+        [fill.execution_id,order.order_id,'demo',route,currency,en ? 'Sell' : '卖出',String(qty),prices[i],'1.00'])
+      const result = cells(en ? 'Orders and risk checks' : '订单与风控','tbody tr:last-child td')
+      assert.deepEqual((await result.allTextContents()).slice(7,9),[en ? 'Filled' : '已成交','—'])
+      if (i) await page.getByText(en ? 'No shares held' : '当前无持仓',{exact:true}).waitFor()
+    }
+    before = after
+  }
+  assert.ok(await button.isDisabled())
+}

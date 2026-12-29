@@ -5,12 +5,15 @@ import {createHash} from 'node:crypto'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {exerciseBacktest} from './backtest.browser.mjs'
+import {exerciseExit} from './exit.browser.mjs'
 
 const [route,reason,reopen] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
+const exiting = reason === 'EXIT'
 if (offline) assert.equal(process.argv.length,3)
 else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS'].includes(reason))
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT'].includes(reason))
+  if (exiting) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
@@ -44,7 +47,7 @@ function checkTerminal(data) {
   assert.ok(manual ? count >= 1 && count < tape.length : count === tape.length)
   assert.deepEqual(data.quotes,tape.slice(0,count))
   assert.deepEqual(data.accounts.find(a => a.currency === currency),
-    {currency,cash_minor:cash,reserved_minor:0,shares:qty})
+    {currency,cash_minor:cash,reserved_minor:0,shares:qty,reserved_shares:0})
   // The one permitted difference on the first restart is the reconciliation log.
   if (reopen) assert.equal(data.logs.at(-1)?.code,'RECONCILED')
   const logs = reopen ? data.logs.slice(0,-1) : data.logs
@@ -63,7 +66,7 @@ async function checkPage(page,data,en) {
   const last = data.quotes.at(-1)
   const at = last.at.replace('T',' ').replace('Z',' UTC')
   assert.deepEqual(await book.locator('dd').allTextContents(),
-    [us ? '9899.00' : '5999.00','0.00',String(qty),(last.price_minor/100).toFixed(2)])
+    [us ? '9899.00' : '5999.00','0.00',String(qty),'0',(last.price_minor/100).toFixed(2)])
   assert.equal(await book.locator('time').getAttribute('datetime'),last.at)
   assert.equal(await book.locator('small').textContent(),(en ? 'Last valuation as of ' : '末次估值截至 ')+at)
   const warning = book.locator('.position-warning')
@@ -133,6 +136,14 @@ async function exercise(page) {
     assert.equal(data.accounts.find(a => a.currency === currency).shares,qty)
     const bought = data
     await page.getByRole('table',{name:'已入账成交'}).locator('tbody tr').waitFor()
+    if (exiting) {
+      const paused = await press('暂停')
+      assert.deepEqual(paused.fills,bought.fills)
+      await exerciseExit(page,paused,press)
+      assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
+      assert.deepEqual(faults,[])
+      return
+    }
     if (manual) {
       data = await press('紧急停止')
       await page.getByText('紧急停止 · 已确认',{exact:true}).waitFor()
@@ -171,4 +182,5 @@ try {
   await browser.close()
 }
 if (offline) console.log('BACKTEST · 3 responses')
+else if (exiting) console.log(route,'EXIT · 2 sales')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
