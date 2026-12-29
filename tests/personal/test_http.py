@@ -18,9 +18,16 @@ from backend.personal import exits
 from backend.personal.__main__ import HOST, ORIGIN, PORT
 
 
-@contextmanager
-def service(path):
+def service_command(path, db_mode=None):
     command = [sys.executable, "-B", "-m", "backend.personal", "--api-only", "--db", str(path)]
+    if db_mode is not None:
+        command.extend(["--db-mode", db_mode])
+    return command
+
+
+@contextmanager
+def service(path, db_mode=None):
+    command = service_command(path, db_mode)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
         try:
             # A busy port must fail startup, never send controls to another listener.
@@ -146,13 +153,42 @@ def durable_exit(path, state, command):
     return oms["orders"], head, journal
 
 
+def assert_open_refused(path, db_mode, error):
+    child = subprocess.run(service_command(path, db_mode), stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=15)
+    assert child.returncode == 1 and child.stdout == b""
+    assert child.stderr.splitlines()[-1].startswith(error)
+
+
+def test_http_existing_requires_database(tmp_path):
+    path = tmp_path / "missing.sqlite3"
+    assert_open_refused(path, "existing", b"FileNotFoundError:")
+    assert not list(tmp_path.iterdir())
+    path.touch()
+    assert_open_refused(path, "existing", b"ValueError: EMPTY_DATABASE")
+    assert path.read_bytes() == b"" and list(tmp_path.iterdir()) == [path]
+
+
+def test_http_new_preserves_existing_database(tmp_path):
+    path = tmp_path / "desk.sqlite3"
+    with service(path, "new"):
+        stopped = exchange({"action": "stop"})
+        assert stopped["status"] == "STOPPED"
+    evidence = durable(path, stopped)
+    original, contents = path.stat(), path.read_bytes()
+    assert_open_refused(path, "new", b"FileExistsError:")
+    after = path.stat()
+    assert samestat(original, after) and after.st_mtime_ns == original.st_mtime_ns
+    assert path.read_bytes() == contents and durable(path, stopped) == evidence
+
+
 @pytest.mark.parametrize("route,ccy,qty,part,price,cash,realized", [
     ("US-S", "USD", 10, 4, 1018, 993872, -68),
     ("HK-S", "HKD", 200, 100, 2030, 802800, 2850),
 ], ids=["US-S", "HK-S"])
 def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash, realized):
     path = tmp_path / "exit.sqlite3"
-    with service(path):
+    with service(path, "new"):
         original_file = path.stat()
         initial = exchange()
         assert initial["status"] == "PAUSED" and not initial["orders"]
@@ -186,7 +222,7 @@ def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash,
     # service waits for the first child to exit before the next writer can open this file.
     assert samestat(original_file, path.stat())
     assert durable_exit(path, reduced, command) == evidence
-    with service(path):
+    with service(path, "existing"):
         assert samestat(original_file, path.stat())
         reopened = exchange()
         assert reopened["logs"][-1]["code"] == "RECONCILED"

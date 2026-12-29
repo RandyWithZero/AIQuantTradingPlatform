@@ -351,6 +351,29 @@ def test_fixed_scope(tmp_path, change):
         assert demo.state() == before
 
 
+def test_existing_disappears_before_sqlite_open(tmp_path, monkeypatch):
+    path = tmp_path / "desk #1.sqlite3"
+    moved = tmp_path / "preserved.sqlite3"
+    with closing(Engine(path, db_mode="new")) as demo:
+        demo.control({"action": "stop"})
+    contents = path.read_bytes()
+    connect = sqlite3.connect
+
+    def move_before_connect(*args, **kwargs):
+        path.rename(moved)
+        return connect(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", move_before_connect)
+        with pytest.raises(sqlite3.OperationalError) as error:
+            Engine(path, db_mode="existing")
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+    assert not path.exists() and moved.read_bytes() == contents
+    moved.rename(path)
+    with closing(Engine(path, db_mode="existing")) as reopened:
+        assert reopened.state()["stop_reason"] == "STOP"
+
+
 def test_existing_database_is_not_reset(tmp_path):
     path = tmp_path / "demo.db"
     with closing(Engine(path)) as demo:
