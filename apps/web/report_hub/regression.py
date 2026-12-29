@@ -2,6 +2,7 @@
 
 import json
 import re
+import subprocess
 import unittest
 from hashlib import sha256
 
@@ -15,7 +16,41 @@ def slots(page):
     return dict(pairs)
 
 
+def float_signal(raw):
+    """Change one token in the actual #46 canonical payload for both consumers."""
+    evidence = json.loads(raw)
+    point = evidence["groups"]["US-S/full/strategy"]["second"][1]
+    if point["event"] != "U2" or type(point["signal"]) is not int or point["signal"] != 10:
+        raise ValueError("expected U2 integer signal 10")
+    point["signal"] = 10.0
+    damaged = json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    token = '"signal":10.0,'
+    if damaged.count(token) != 1 or damaged.replace(token, '"signal":10,') != raw:
+        raise ValueError("expected only one U2 signal type change")
+    return damaged
+
+
 class Navigation(unittest.TestCase):
+    def test_cli_signal_type(self):
+        original = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))["comparison"]
+        for raw, code in ((original, 0), (float_signal(original), 1)):
+            with self.subTest(expected_exit=code):
+                result = subprocess.run(["node", WEB / "report_hub/compare-cli.mjs"],
+                                        input=raw.encode(), stdout=subprocess.PIPE, check=False)
+                self.assertEqual(result.returncode, code)
+                if code:
+                    self.assertIn(b'"signal":10.0,', result.stdout)
+                plan, *rows = map(json.loads, result.stdout.splitlines())
+                self.assertEqual(plan["plan"], json.loads(original)["plan"])
+                self.assertEqual(len(rows), 8)
+                self.assertEqual(rows[0]["key"], "US-S/full/strategy")
+                self.assertEqual(rows[0]["result"], dict(state="diff", point="U2", path="second", field="signal")
+                                 if code else dict(state="match"))
+                signal = rows[0]["rows"]["second"][1]["signal"]
+                self.assertIs(type(signal), float if code else int)
+                self.assertEqual(signal, 10)
+                self.assertEqual([row["result"] for row in rows[1:]], [dict(state="match")] * 7)
+
     def test_navigation_words(self):
         home = WEB / "report_hub"
         rows = (home / "messages.tsv").read_text(encoding="utf-8").splitlines()
@@ -199,6 +234,8 @@ if __name__ == "__main__":
         out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
+    with (WEB / "dist/comparison-float.html").open("x", encoding="utf-8") as out:
+        out.write(document({**data, "comparison": float_signal(data["comparison"])}))
     for case in ("drift", "incomplete", "not-run"):
         evidence = json.loads(data["comparison"])
         target = evidence["groups"]["US-S/full/strategy"]

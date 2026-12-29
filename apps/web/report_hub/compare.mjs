@@ -7,8 +7,24 @@ const digest = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value
 const integer = Number.isSafeInteger
 const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
 
+// #46 emits only integer numbers in this experiment. Reading a float as a
+// Number would erase the distinction between 10 and 10.0. Keep noncanonical
+// tokens intact for both the ordered comparison and the CLI's JSON output.
+export function parseComparison(raw) {
+  if (typeof JSON.rawJSON !== 'function' || typeof JSON.isRawJSON !== 'function')
+    throw new Error('Raw JSON numbers unavailable')
+  return JSON.parse(raw, (_key,value,context) => {
+    if (typeof value !== 'number') return value
+    if (typeof context?.source !== 'string') throw new Error('Missing JSON number source')
+    return integer(value) && String(value) === context.source ? value : JSON.rawJSON(context.source)
+  })
+}
+
 function difference(a,b,key) {
-  if (a === b) return null
+  // Check even the baseline against itself, including nested trade and basis
+  // fields. An invalid token in all three runs is still invalid.
+  if (JSON.isRawJSON(a) || JSON.isRawJSON(b)) return key
+  if (a === b && (a === null || typeof a !== 'object')) return null
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object' ||
       Array.isArray(a) !== Array.isArray(b)) return key
   for (const child of new Set([...Object.keys(a),...Object.keys(b)])) {
@@ -69,6 +85,8 @@ export function compare(data,route,mode,book,cost=1,display) {
       for (const path of paths) {
         const actual = group[path][i]
         if (!Object.hasOwn(actual,key)) return {state:'missing',point,path,field:key}
+        if (key === 'signal' && actual.signal !== null && !integer(actual.signal))
+          return {state:'diff',point,path,field:key}
         const field = difference(row[key],actual[key],key)
         if (field) return {state:'diff',point,path,field}
       }

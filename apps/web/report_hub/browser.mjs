@@ -50,7 +50,7 @@ for (const market of ['US','HK']) {
     }
   }
 }
-const comparisons = ['drift','incomplete','not-run']
+const comparisons = ['drift','float','incomplete','not-run']
 const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file),
   ...comparisons.map(c => 'comparison-'+c+'.html'),
   ...invalidEquities.map(c => c.file),...invalidCloses.map(c => c.file),...invalidDays.map(c => c.file)]
@@ -705,27 +705,46 @@ async function suite(browser,width) {
     await page.goto(new URL('comparison-'+caseName+'.html#US/overnight',dist).href)
     await find('[data-state=ready]').waitFor()
     const before = requests
-    for (const en of [false,true]) {
-      await language(en)
-      const states = caseName === 'not-run' ? []
-        : [caseName === 'drift' ? 'diff' : 'missing','match']
+    const floating = caseName === 'float'
+    const diff = caseName === 'drift' || floating
+    const states = caseName === 'not-run' ? [] : [diff ? 'diff' : 'missing','match']
+    if (floating) {
+      const raw = await text('script#comparison')
+      const original = readFileSync(new URL('index.html',dist),'utf8')
+        .split('id="comparison">')[1].split('</script>')[0]
+      assert.equal(JSON.parse(await text('script#plan')).comparison,createHash('sha256').update(raw).digest('hex'))
+      assert.notEqual(raw,original)
+      assert.equal(raw.replace('"signal":10.0,','"signal":10,'),original)
+    }
+    async function checkDefault(en) {
+      assert.equal(await text('.replay-check strong'),(en ? 'Replay comparison' : '回放一致性')+' · 1×')
       assert.deepEqual(await find('[data-check]').evaluateAll(rows => rows.map(r => r.dataset.check)),states)
-      const diff = caseName === 'drift'
       if (caseName === 'not-run') {
         assert.equal(await text('.replay-check p'),en ? 'Not run' : '未运行')
       } else {
         assert.equal(await text('[data-book=strategy] span'),diff
           ? (en ? 'First difference' : '首个差异') : (en ? 'No complete result' : '无完整结果'))
       }
-      if (diff) assert.equal(await text('[data-book=strategy] small'),
-        (en ? 'After restart' : '收盘后恢复')+' · U5 · cash')
-      if (costs) {
-        await page.getByRole('button',{name:'2×',exact:true}).click()
-        await ready('US','overnight',en,'full',2)
-        await page.getByRole('button',{name:'1×',exact:true}).click()
-        assert.deepEqual(await find('[data-check]').evaluateAll(rows => rows.map(r => r.dataset.check)),states)
+      if (diff) assert.equal(await text('[data-book=strategy] small'),floating
+        ? (en ? 'Second run' : '第二次回放')+' · U2 · signal'
+        : (en ? 'After restart' : '收盘后恢复')+' · U5 · cash')
+      if (floating) {
+        assert.doesNotMatch(await text('[data-book=strategy]'),/All 9 points match|九点全部一致/)
+        assert.equal(await text('[data-book=hold] span'),en ? 'All 9 points match' : '九点全部一致')
       }
       await layout()
+    }
+    await checkDefault(await find('html').getAttribute('lang') === 'en')
+    for (const en of [false,true,false]) {
+      await language(en)
+      await checkDefault(en)
+      if (!costs) continue
+      for (const cost of floating ? [0,2] : [2]) {
+        await page.getByRole('button',{name:cost+'×',exact:true}).click()
+        await ready('US','overnight',en,'full',cost)
+        await page.getByRole('button',{name:'1×',exact:true}).click()
+        await checkDefault(en)
+      }
     }
     assert.equal(requests,before)
   }

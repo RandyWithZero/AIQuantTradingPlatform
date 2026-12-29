@@ -1,6 +1,7 @@
 import {readContracts} from '../option_replay/history.mjs'
 import {selectCost} from '../overnight/view.jsx'
 import {validSettlement} from '../backtest/delisting.mjs'
+import {parseComparison} from './compare.mjs'
 
 export const products = {
   backtest:'Single-day stocks',
@@ -168,7 +169,7 @@ export async function openReport(market, product) {
       let comparison
       if (plan.comparison === null && !document.querySelector('script#comparison')) comparison = null
       if (evidence && await sha256(evidence) === plan.comparison) {
-        try { comparison = JSON.parse(evidence) ?? undefined } catch { /* unavailable */ }
+        try { comparison = parseComparison(evidence) ?? undefined } catch { /* unavailable */ }
       }
       const unchanged = () => current() && evidence === readSlot('comparison')
       return unchanged() ? {state:'ready', report, comparison, current:unchanged} : missing

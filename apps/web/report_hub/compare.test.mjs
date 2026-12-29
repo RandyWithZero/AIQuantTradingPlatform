@@ -1,14 +1,29 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
-import {compare} from './compare.mjs'
+import {compare,parseComparison} from './compare.mjs'
 
 // Exercise the actual staged output, including the original report beside it.
 const html = readFileSync(new URL('../dist/index.html',import.meta.url),'utf8')
-const slot = id => JSON.parse(html.split('type="application/json" id="'+id+'">')[1].split('</script>')[0])
-const data = slot('comparison')
-const night = slot('overnight')
+const slot = id => html.split('type="application/json" id="'+id+'">')[1].split('</script>')[0]
+const data = parseComparison(slot('comparison'))
+const night = JSON.parse(slot('overnight'))
 const runs = ['first','second','resumed']
+
+test('numeric token errors respect point order, including an invalid baseline', () => {
+  const key = 'US-S/full/strategy'
+  const copy = structuredClone(data)
+  const group = copy.groups[key]
+  const check = () => compare(parseComparison(JSON.stringify(copy)),'US-S','full','strategy')
+  group.resumed[4].fees++
+  group.second[1].signal = JSON.rawJSON('10.0')
+  assert.deepEqual(check(),{state:'diff',point:'U2',path:'second',field:'signal'})
+  group.resumed[0].cash++
+  assert.deepEqual(check(),{state:'diff',point:'U1',path:'resumed',field:'cash'})
+  group.resumed[0].cash--
+  for (const path of runs) group[path][1].signal = JSON.rawJSON('10.0')
+  assert.deepEqual(check(),{state:'diff',point:'U2',path:'first',field:'signal'})
+})
 
 for (const route of ['US-S','HK-S']) {
   for (const mode of ['full','gap']) {

@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs'
-import {books,compare,routes} from './compare.mjs'
+import {books,compare,parseComparison,routes} from './compare.mjs'
 
-const data = JSON.parse(readFileSync(0,'utf8'))
+const data = parseComparison(readFileSync(0,'utf8'))
 console.log(JSON.stringify({plan:data.plan}))
 for (const route of routes) {
   for (const mode of ['full','gap']) {
