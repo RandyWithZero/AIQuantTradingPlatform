@@ -180,6 +180,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   assert.equal(data.status,'PAUSED')
   if (synthetic) assert.deepEqual(data,sample)
   else {
+    assert.equal(initial.status(),200)
     assert.deepEqual(data.allowed_actions,['configure','start','stop'])
     assert.equal(data.config.qty,10)
     for (const key of ['quotes','orders','fills','metrics','logs']) assert.deepEqual(data[key],[])
@@ -343,8 +344,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       }
     }
   }
-  const final = await poll()
-  assert.deepEqual(readState(await final.json()),data)
+  const checkpoint = await poll()
+  assert.deepEqual(readState(await checkpoint.json()),data)
   await preserved(true)
   if (synthetic) {
     async function cleared(en) {
@@ -442,6 +443,14 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await discard.click()
       await checkSize('US-S','10',false)
     }
+    // Wait for a new page poll after both widths, not a late response to an earlier GET.
+    const request = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+    const response = await request.response()
+    assert.equal(response?.status(),200)
+    const final = readState(await response.json())
+    assert.equal(final.status,'PAUSED')
+    for (const key of ['config','orders','fills','accounts'])
+      assert.deepEqual(final[key],data[key],key+' changed after navigation')
   }
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.intervals,1)
