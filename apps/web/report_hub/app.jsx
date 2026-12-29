@@ -7,6 +7,7 @@ import {App as Options} from '../option_replay/view.jsx'
 import {reportText} from '../backtest/locale.mjs'
 import {markets, products, openReport} from './catalog.mjs'
 import {Session} from './session.jsx'
+import {Comparison} from './comparison.jsx'
 import zh from './messages.json'
 import '../src/status.css'
 import '../backtest/style.css'
@@ -64,6 +65,8 @@ function Viewer({t,locale,market,product,result}) {
     </div>
     {result.state === 'ready'
       ? <View locale={locale} market={market} report={result.report} contracts={result.contracts} t={t}
+          comparison={(mode,cost) => <Comparison data={result.comparison} t={t} mode={mode} cost={cost}
+            route={market+'-S'} grid={result.report.markets[market+'-S'].scenarios[mode]} tiered={!!selectCost}/>}
           canSelectScenario={() => canSelectScenario(result)}/>
       : <main><h1>{t(products[product])}</h1><p className="notice" role="status">{t(status[result.state])}</p></main>}
   </div>

@@ -12,8 +12,13 @@ export const products = {
 export const markets = {US:'USD', HK:'HKD'}
 
 function readSlot(id) {
-  const nodes = document.querySelectorAll('script[type="application/json"]#'+id)
-  return nodes.length === 1 ? nodes[0].textContent : undefined
+  const nodes = document.querySelectorAll('script#'+id)
+  return nodes.length === 1 && nodes[0].type === 'application/json' ? nodes[0].textContent : undefined
+}
+
+async function sha256(raw) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
+  return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('')
 }
 
 function exactKeys(value,keys) {
@@ -141,8 +146,7 @@ export async function openReport(market, product) {
     if (plan[product] === null && slots.length === 0) return {state:'skipped'}
     const raw = readSlot(product)
     if (!raw || slots.length !== 1) return missing
-    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
-    const actual = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('')
+    const actual = await sha256(raw)
     const current = () => raw === readSlot(product) && manifest === readSlot('plan') &&
       document.querySelectorAll('script#'+product).length === 1
     if (actual !== plan[product] || !current()) return missing
@@ -159,7 +163,15 @@ export async function openReport(market, product) {
     const stock = report.markets[market+'-S']
     if (stock?.currency !== markets[market]) return missing
     if (product === 'overnight') {
-      return validOvernight(report) ? {state:'ready', report, current} : missing
+      if (!validOvernight(report)) return missing
+      const evidence = readSlot('comparison')
+      let comparison
+      if (plan.comparison === null && !document.querySelector('script#comparison')) comparison = null
+      if (evidence && await sha256(evidence) === plan.comparison) {
+        try { comparison = JSON.parse(evidence) ?? undefined } catch { /* unavailable */ }
+      }
+      const unchanged = () => current() && evidence === readSlot('comparison')
+      return unchanged() ? {state:'ready', report, comparison, current:unchanged} : missing
     }
     return report.strategy === 'trend-2-v1' && validDay(stock,market+'-S')
       ? {state:'ready', report, current} : missing

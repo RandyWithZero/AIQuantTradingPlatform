@@ -1,4 +1,15 @@
 pages	component	state	shot	en-key	zh-CN
+hub	replay	overnight	report	Replay comparison	回放一致性
+hub	replay	overnight	report	Not compared at this cost	此成本档未比较
+hub	replay	overnight	report	Two fresh runs and one restart after close	两次从头回放，一次收盘后恢复
+hub	replay	overnight	report	First run	首次回放
+hub	replay	overnight	report	Second run	第二次回放
+hub	replay	overnight	report	After restart	收盘后恢复
+hub	replay	overnight	report	Displayed report	页面报告
+hub	replay	overnight	report	All 9 points match	九点全部一致
+hub	replay	overnight	report	First difference	首个差异
+hub	replay	overnight	report	No complete result	无完整结果
+hub	replay	overnight	report	Point 5: MISSING quote, equity NA	第 5 点缺开盘价（MISSING），权益为 NA
 hub	split	ready	none	Stock split	股票拆股
 hub	split	ready	none	Shares and cash across the split	拆股前后股数与现金
 hub	split	ready	none	Notice on time	公告按时可用

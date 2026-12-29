@@ -50,7 +50,9 @@ for (const market of ['US','HK']) {
     }
   }
 }
+const comparisons = ['drift','incomplete','not-run']
 const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file),
+  ...comparisons.map(c => 'comparison-'+c+'.html'),
   ...invalidEquities.map(c => c.file),...invalidCloses.map(c => c.file),...invalidDays.map(c => c.file)]
   .map(path => new URL(path,dist).href))
 const titles = {
@@ -109,6 +111,7 @@ async function suite(browser,width) {
   }
   async function menu(en) {
     await find('.picker').waitFor()
+    assert.equal(await find('.replay-check').count(),0)
     assert.equal(await text('h1'),en ? 'Offline reports' : '离线报告')
     assert.equal(await text('.view'),en ? 'View report →' : '查看报告 →')
     assert.deepEqual(await cells('legend'),en ? ['Market','Report type'] : ['市场','报告品种'])
@@ -144,6 +147,7 @@ async function suite(browser,width) {
   }
   async function empty(en,state) {
     await find('[data-state="'+state+'"]').waitFor()
+    assert.equal(await find('.replay-check').count(),0)
     const labels = state === 'skipped' ? ['未运行','Not run'] : ['报告缺失或无效','Report missing or invalid']
     assert.equal(await text('.notice'),labels[Number(en)])
     assert.equal(await find(costDetail).count(),0)
@@ -222,6 +226,7 @@ async function suite(browser,width) {
       legs.map(l => l.points[i].equity)))
   }
   async function ready(market,kind,en,mode=kind === 'backtest' ? 'original' : 'full',cost=1) {
+    if (kind !== 'overnight') assert.equal(await find('.replay-check').count(),0)
     const options = kind === 'option_replay'
     const tiered = costs && kind === 'overnight'
     if (!tiered) assert.equal(await find(costDetail).count(),0)
@@ -248,6 +253,17 @@ async function suite(browser,width) {
       assert.deepEqual(await cells('[data-metric="net"] td'),legs.map(l => l.net ?? '—'))
       if (kind === 'overnight') {
         const gap = mode === 'gap'
+        const label = en ? 'Replay comparison' : '回放一致性'
+        assert.equal(await text('.replay-check strong'),label+' · '+cost+'×')
+        if (cost !== 1) {
+          assert.equal(await find('[data-check]').count(),0)
+          assert.deepEqual(await cells('.replay-check p'),[en ? 'Not compared at this cost' : '此成本档未比较'])
+        } else {
+          assert.deepEqual(await cells('[data-check] b'),en ? ['Strategy','Buy & hold'] : ['策略','买入持有'])
+          assert.deepEqual(await cells('[data-check=match] span'),Array(2).fill(en ? 'All 9 points match' : '九点全部一致'))
+          assert.equal((await text('.replay-check')).includes('MISSING'),gap)
+          assert.equal((await text('.replay-check')).includes('NA'),gap)
+        }
         for (const leg of legs) {
           assert.equal(leg.points.length,9)
           assert.equal(leg.points[4].equity === 'NA',gap)
@@ -483,6 +499,10 @@ async function suite(browser,width) {
     if (!costs) return
     await tier('gap',0)
     await tier('gap',1)
+    await language(!en)
+    await ready(market,kind,!en,'gap',1)
+    await language(en)
+    await ready(market,kind,en,'gap',1)
     await tier('gap',2)
     await back(market,kind,en)
     const other = market === 'US' ? 'HK' : 'US'
@@ -681,6 +701,50 @@ async function suite(browser,width) {
     }
   }
 
+  async function checkComparison(caseName) {
+    await page.goto(new URL('comparison-'+caseName+'.html#US/overnight',dist).href)
+    await find('[data-state=ready]').waitFor()
+    const before = requests
+    for (const en of [false,true]) {
+      await language(en)
+      const states = caseName === 'not-run' ? []
+        : [caseName === 'drift' ? 'diff' : 'missing','match']
+      assert.deepEqual(await find('[data-check]').evaluateAll(rows => rows.map(r => r.dataset.check)),states)
+      const diff = caseName === 'drift'
+      if (caseName === 'not-run') {
+        assert.equal(await text('.replay-check p'),en ? 'Not run' : '未运行')
+      } else {
+        assert.equal(await text('[data-book=strategy] span'),diff
+          ? (en ? 'First difference' : '首个差异') : (en ? 'No complete result' : '无完整结果'))
+      }
+      if (diff) assert.equal(await text('[data-book=strategy] small'),
+        (en ? 'After restart' : '收盘后恢复')+' · U5 · cash')
+      if (costs) {
+        await page.getByRole('button',{name:'2×',exact:true}).click()
+        await ready('US','overnight',en,'full',2)
+        await page.getByRole('button',{name:'1×',exact:true}).click()
+        assert.deepEqual(await find('[data-check]').evaluateAll(rows => rows.map(r => r.dataset.check)),states)
+      }
+      await layout()
+    }
+    assert.equal(requests,before)
+  }
+
+  async function loseComparison() {
+    await page.goto(new URL('index.html#HK/overnight',dist).href)
+    await find('[data-state=ready]').waitFor()
+    await language(true)
+    await ready('HK','overnight',true)
+    await find('script#comparison').evaluate(node => node.remove())
+    await language(false)
+    await empty(false,'missing')
+    await back('HK','overnight',false)
+    await open('HK','overnight','ready')
+    assert.deepEqual(await cells('[data-check=missing] span'),['无完整结果','无完整结果'])
+    assert.equal(await find('[data-check=match]').count(),0)
+    assert.equal(await find('.points tbody tr').count(),9)
+  }
+
   await page.goto(new URL('index.html',dist).href)
   await menu(false)
   const first = requests
@@ -768,6 +832,8 @@ async function suite(browser,width) {
     await back('HK',kind,true)
   }
   assert.equal(requests,skipped)
+  for (const name of comparisons) await checkComparison(name)
+  await loseComparison()
   for (const fixture of invalidDays) await checkDayFirstLoad(fixture)
   for (const fixture of invalidGrids) await checkFirstLoad(fixture)
   for (const fixture of invalidCloses) await checkCloseFirstLoad(fixture)

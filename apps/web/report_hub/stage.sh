@@ -6,6 +6,9 @@ profile=classic
 if [[ ${1:-} == --costs ]]; then
   profile=costs
   shift
+elif [[ ${1:-} == --comparison-only ]]; then
+  profile=comparison
+  shift
 fi
 test "$#" = 1
 out=${1:?new staging directory required}
@@ -15,10 +18,35 @@ day=8bd804699bb4184d8a61dd20b63a5e146ae22b27
 night=f3ed8f5e001ed7ab4c3ab97d75a687a0f3c8553e
 options=6814f885f5cfac12d0adfc5e0bc0fca88239b6e3
 single=28ffeb4aa580d32bb0fe532e83c952843ede4899
+multi=e65785ed5166e0096c21ab937ce7c43c7d3a4e68
+record=ea7aa60b24e54a5eddcdbdd8921ba903a6cf3750
+restore=33b6ce852fb382be9405d9de13259ce9cc2bfcc1
+git merge-base --is-ancestor 1058af24555ac3f962bd6619cd6c08d5944865f5 HEAD
+test "$(git rev-parse "$record^")" = "$multi"
+test "$(git rev-parse "$restore~2")" = "$multi"
+for source in "$record" "$restore"; do
+  git diff --exit-code "$multi" "$source" -- backend/backtest/{micro,overnight}.py
+done
+
+export_comparison() {
+  git archive "$record" backend/backtest/overnight_record.py | tar -xf - -C "$out/overnight"
+  git archive "$restore" backend/backtest/{overnight_recovery,recovery}.py | tar -xf - -C "$out/overnight"
+  (cd "$out" && sha256sum -c apps/web/report_hub/replay.sha256)
+}
+
+if [[ $profile == comparison ]]; then
+  mkdir -- "$out"
+  mkdir "$out/overnight"
+  git archive HEAD apps/web/report_hub/{compare.sh,compare-cli.mjs,compare.mjs,replay_rows.py,replay.sha256} \
+    | tar -xf - -C "$out"
+  git archive "$multi" backend/backtest/{micro,overnight}.py | tar -xf - -C "$out/overnight"
+  export_comparison
+  exit 0
+fi
+
 git merge-base --is-ancestor b7de5345afebaf16a79d144ad0892381fb105117 HEAD
 test "$(git rev-parse "$day~2")" = "$base_day"
 test "$(git rev-parse "$single~2")" = e89ff3e4da7d7db9a1c48b30c4a6273395ebe3d8
-multi=e65785ed5166e0096c21ab937ce7c43c7d3a4e68
 events=52f1dfdad0a5259b0912bd160b4827dedf82fe11
 half=6db8dc4164322bf9bffd27db0fcb74955782e7a2
 test "$(git show -s --format=%P "$half")" = "$multi"
@@ -62,6 +90,8 @@ else
     | tar -xf - -C "$out/overnight"
   git archive "$multi" backend/backtest/{micro,overnight}.py | tar -xf - -C "$out/overnight"
 fi
+# #42 and #46 use the same #40 ledger under both profiles.
+export_comparison
 # Keep the overnight generator's shared vocabulary at its original revision.
 git archive "$base_day" apps/web/backtest/messages.json | tar -xf - -C "$out/overnight"
 (cd "$out" && sha256sum -c apps/web/report_hub/day.sha256)

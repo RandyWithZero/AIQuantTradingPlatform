@@ -35,6 +35,9 @@ class Navigation(unittest.TestCase):
         self.assertEqual(set(data), set(REPORTS))
         for name, payload in data.items():
             self.assertEqual(sha256(payload.encode()).hexdigest(), plan[name])
+            if name == "comparison":
+                self.assertEqual(len(json.loads(payload)["groups"]), 8)
+                continue
             if name not in VIEWS:
                 self.assertEqual(payload, (ROOT / name / "report.json").read_text(encoding="utf-8"))
                 continue
@@ -113,6 +116,8 @@ class Navigation(unittest.TestCase):
                 self.assertEqual((WEB / name / "delisting.mjs").read_bytes(),
                                  (ROOT / name / "apps/web" / name / "delisting.mjs").read_bytes())
             if name == "overnight":
+                self.assertIn("canSelectScenario, comparison})", adapter)
+                self.assertEqual(adapter.count("{comparison(scenario," + ("cost" if COSTS else "1") + ")}"), 1)
                 with self.assertRaises(ValueError):
                     component(name, raw, costs=not COSTS)
                 self.assertNotIn("readReport(", adapter)
@@ -194,6 +199,16 @@ if __name__ == "__main__":
         out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
+    for case in ("drift", "incomplete", "not-run"):
+        evidence = json.loads(data["comparison"])
+        target = evidence["groups"]["US-S/full/strategy"]
+        if case == "drift":
+            target["resumed"][4]["cash"] += 1
+        if case == "incomplete":
+            del target["second"]
+        raw = None if case == "not-run" else json.dumps(evidence, allow_nan=False)
+        with (WEB / "dist" / f"comparison-{case}.html").open("x", encoding="utf-8") as out:
+            out.write(document({**data, "comparison": raw}))
     for kind, fixtures in (("backtest", invalid_days), ("overnight", invalid_grids), ("split", invalid_equities),
                            ("half_day", invalid_closes)):
         for name, report in fixtures(data[kind]):

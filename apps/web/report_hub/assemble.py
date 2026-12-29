@@ -18,7 +18,7 @@ VIEWS = {
     "overnight": "ac90b44a0ecc126dd9e3337be347b2e91ba68eec33c7dab830e195ab1c3bd35e",
     "option_replay": "12213daa4cfd739a01c3c3e333d3b01a1dbbe5898925de7e02ed38becd5db14e",
 }
-REPORTS = (*VIEWS, "half_day", "split")
+REPORTS = (*VIEWS, "half_day", "split", "comparison")
 
 
 def day_body(body):
@@ -86,6 +86,12 @@ def component(name, raw, costs=COSTS):
                     .replace("function Market({route,", "function Market({report, route,")
                     .replace("<Market key=", "<Market report={report} key="))
     if name == "overnight":
+        anchor = '      <div className="markets">'
+        if body.count(anchor) != 1:
+            raise ValueError("unexpected overnight layout")
+        body = body.replace("market, canSelectScenario})", "market, canSelectScenario, comparison})")
+        level = "cost" if tiered else "1"
+        body = body.replace(anchor, "      {comparison(scenario," + level + ")}\n" + anchor)
         body += "export const selectCost = " + ("selectedPair" if tiered else "null") + "\n"
     if name == "backtest":
         body += ("export function Bar({locale, preference, render}) {\n"
@@ -118,6 +124,12 @@ def prepare(name):
 
 def generate(name):
     # A distinct interpreter and working directory per backend version.
+    if name == "comparison":
+        raw = subprocess.check_output([sys.executable, "-I", "-B", WEB / "report_hub/replay_rows.py"],
+                                      cwd=ROOT / "overnight", text=True)
+        if "<" in raw or not isinstance(json.loads(raw), dict):
+            raise ValueError("invalid comparison")
+        return raw.strip()
     job = ROOT / name
     if name not in VIEWS:
         subprocess.run([sys.executable, "-I", "-B", WEB / "report_hub/session_report.py"],
@@ -162,6 +174,8 @@ def document(results):
 
 
 def collect(skipped):
+    if "overnight" in skipped:
+        skipped = set(skipped) | {"comparison"}
     return document({name: None if name in skipped else generate(name) for name in REPORTS})
 
 
