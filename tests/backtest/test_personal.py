@@ -121,3 +121,81 @@ def test_no_signal_on_malformed_or_failed_prediction(config, monkeypatch):
     monkeypatch.setattr(personal, "_offline", failing)
     with pytest.raises(ValueError, match="^MODEL_ERROR$"):
         personal.frame(route, 0, config)
+
+
+def test_standalone_prediction_and_strategy_size(config):
+    route = config["route"]
+    at = "2026-03-09T13:30:00.000Z" if route == "US-S" else "2026-03-09T05:00:00.000Z"
+    for threshold, action in [(101, "BUY"), (102, "HOLD")]:
+        model = dict(model="offline", min_move_bps=threshold)
+        decision = personal.predict(route, 0, model)
+        assert decision == dict(route=route, at=at, action=action)
+        decision["qty"] = 999
+        assert personal.predict(route, 0, model) == dict(route=route, at=at, action=action)
+        # A 2% rise on the next observation is a model BUY but a strategy HOLD.
+        assert personal.predict(route, 1, model)["action"] == "BUY"
+        assert personal.frame(route, 1, dict(config, **model))["signal"] == dict(action="HOLD", qty=0)
+    assert personal.predict(route, 0, {"model": "offline"})["action"] == "BUY"
+    assert personal.predict(route, 5, {"model": "offline"}) is None
+
+
+@pytest.mark.parametrize("settings", [
+    None, {}, {"model": "remote"}, {"model": "offline", "qty": 1},
+    {"model": "offline", "min_move_bps": True}, {"model": "offline", "min_move_bps": 101.0},
+    {"model": "offline", "min_move_bps": -1}, {"model": "offline", "min_move_bps": 10001},
+])
+def test_model_config_is_closed(settings):
+    with pytest.raises(ValueError, match="^INVALID_CONFIG$"):
+        personal.predict("US-S", 0, settings)
+
+
+@pytest.mark.parametrize("fault", ["exception", "old_slot", "wrong_market", "quantity"])
+def test_failed_prediction_never_reuses_previous_buy(config, monkeypatch, fault):
+    route = config["route"]
+    model = dict(model="offline", min_move_bps=101)
+    previous = personal.predict(route, 0, model)
+    assert previous["action"] == personal.frame(route, 0, config)["signal"]["action"] == "BUY"
+
+    def faulty(market, at, *args):
+        if fault == "exception":
+            raise RuntimeError("private model details")
+        if fault == "old_slot":
+            return previous
+        if fault == "wrong_market":
+            return dict(previous, route="HK-S" if market == "US-S" else "US-S", at=at)
+        return dict(previous, at=at, qty=config["qty"])
+
+    code = "MODEL_ERROR" if fault == "exception" else "INVALID_SIGNAL"
+    with monkeypatch.context() as patch:
+        patch.setattr(personal, "_offline", faulty)
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            personal.predict(route, 1, model)
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            personal.frame(route, 1, dict(config, **model))
+    assert personal.predict(route, 2, model)["action"] == "HOLD"
+
+
+def test_strategy_passes_only_model_settings_and_rechecks_result(config, monkeypatch):
+    route = config["route"]
+    model = dict(model="offline", min_move_bps=101)
+    good = personal.predict(route, 0, model)
+    other = "HK-S" if route == "US-S" else "US-S"
+    settings = dict(config, **model)
+    invalid = [None, dict(good, route=other), dict(good, at=good["at"].replace(".000", ".001")),
+               dict(good, qty=config["qty"])]
+    responses = iter([good, ValueError("MODEL_ERROR"), *invalid])
+
+    def substitute(market, index, parameters):
+        assert (market, index, parameters) == (route, 0, model)
+        result = next(responses)
+        if isinstance(result, ValueError):
+            raise result
+        return result
+
+    monkeypatch.setattr(personal, "predict", substitute)
+    assert personal.frame(route, 0, settings)["signal"] == dict(action="BUY", qty=config["qty"])
+    with pytest.raises(ValueError, match="^MODEL_ERROR$"):
+        personal.frame(route, 0, settings)
+    for _ in invalid:
+        with pytest.raises(ValueError, match="^INVALID_SIGNAL$"):
+            personal.frame(route, 0, settings)

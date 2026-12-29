@@ -11,6 +11,9 @@ class _Tape:
     reference: int
     prices: tuple[int, ...]
 
+    def at(self, index):
+        return f"{self.minute}:{index:02d}.000Z"
+
 
 # Frame zero matches the stock handoff clock and raw ask. The reference is
 # a synthetic previous close, never a fill or an extra step in the cursor.
@@ -21,21 +24,26 @@ _TAPES = {
 _FIELDS = {"strategy", "model", "route", "qty", "max_shares", "max_order_minor", "stop_loss_bps"}
 
 
-def _settings(route, config, lot):
+def _tape(route, index):
+    if type(route) is not str or route not in _TAPES:
+        raise ValueError("INVALID_ROUTE")
+    if type(index) is not int or index < 0:
+        raise ValueError("INVALID_CURSOR")
+    return _TAPES[route]
+
+
+def _strategy_qty(route, config, lot):
     if type(config) is not dict or set(config) not in (_FIELDS, _FIELDS | {"min_move_bps"}):
         raise ValueError("INVALID_CONFIG")
-    if config["route"] != route or config["model"] != "offline" or config["strategy"] != "demo":
+    if config["route"] != route or config["strategy"] != "demo":
         raise ValueError("INVALID_CONFIG")
     for key in ("qty", "max_shares", "max_order_minor", "stop_loss_bps"):
         if type(config[key]) is not int or config[key] <= 0:
             raise ValueError("INVALID_CONFIG")
-    threshold = config.get("min_move_bps", 0)
-    if type(threshold) is not int or not 0 <= threshold <= 10_000:
-        raise ValueError("INVALID_CONFIG")
     if config["qty"] % lot or config["stop_loss_bps"] > 10_000:
         raise ValueError("INVALID_CONFIG")
     # Never resize to a limit here. The risk gate must see the actual request.
-    return config["qty"], threshold
+    return config["qty"]
 
 
 def _offline(route, at, previous, price, threshold):
@@ -43,31 +51,24 @@ def _offline(route, at, previous, price, threshold):
     return {"route": route, "at": at, "action": "BUY" if rising else "HOLD"}
 
 
-def _signal(route, at, previous, price, threshold, qty, opening):
-    try:
-        result = _offline(route, at, previous, price, threshold)
-    except Exception:
-        # A failed model call must not fall back to the previous decision.
-        raise ValueError("MODEL_ERROR") from None
+def _checked_signal(result, route, at):
     if (type(result) is not dict or set(result) != {"route", "at", "action"}
             or any(type(value) is not str for value in result.values())
             or result["route"] != route or result["at"] != at
             or result["action"] not in ("BUY", "HOLD")):
         raise ValueError("INVALID_SIGNAL")
-    # A later rise is a mark only. No retry after rejection, no pyramiding.
-    if opening and result["action"] == "BUY":
-        return {"action": "BUY", "qty": qty}
-    return {"action": "HOLD", "qty": 0}
+    return {"route": route, "at": at, "action": result["action"]}
 
 
-def frame(route, index, config):
-    """Return one deterministic step, None at EOF, or ValueError before any signal escapes."""
-    if type(route) is not str or route not in _TAPES:
-        raise ValueError("INVALID_ROUTE")
-    if type(index) is not int or index < 0:
-        raise ValueError("INVALID_CURSOR")
-    tape = _TAPES[route]
-    qty, threshold = _settings(route, config, tape.lot)
+def predict(route, index, config):
+    """Evaluate a fixed synthetic observation. Only the strategy can assign size."""
+    tape = _tape(route, index)
+    if (type(config) is not dict or set(config) not in ({"model"}, {"model", "min_move_bps"})
+            or type(config["model"]) is not str or config["model"] != "offline"):
+        raise ValueError("INVALID_CONFIG")
+    threshold = config.get("min_move_bps", 0)
+    if type(threshold) is not int or not 0 <= threshold <= 10_000:
+        raise ValueError("INVALID_CONFIG")
     if index >= len(tape.prices):
         return None
 
@@ -76,6 +77,26 @@ def frame(route, index, config):
     for value in (previous, price):
         if type(value) is not int or value <= 0 or value % tape.tick:
             raise ValueError("INVALID_QUOTE")
-    at = f"{tape.minute}:{index:02d}.000Z"
-    signal = _signal(route, at, previous, price, threshold, qty, index == 0)
-    return {"at": at, "price_minor": price, "signal": signal}
+    at = tape.at(index)
+    try:
+        result = _offline(route, at, previous, price, threshold)
+    except Exception:
+        raise ValueError("MODEL_ERROR") from None
+    return _checked_signal(result, route, at)
+
+
+def frame(route, index, config):
+    """Apply the opening-only strategy to the current model signal."""
+    tape = _tape(route, index)
+    qty = _strategy_qty(route, config, tape.lot)
+    model = {"model": config["model"], "min_move_bps": config.get("min_move_bps", 0)}
+    result = predict(route, index, model)
+    if index >= len(tape.prices):
+        return None
+
+    # Bind the response to the requested slot before applying any strategy quantity.
+    at = tape.at(index)
+    decision = _checked_signal(result, route, at)
+    buy = index == 0 and decision["action"] == "BUY"
+    signal = {"action": "BUY", "qty": qty} if buy else {"action": "HOLD", "qty": 0}
+    return {"at": at, "price_minor": tape.prices[index], "signal": signal}
