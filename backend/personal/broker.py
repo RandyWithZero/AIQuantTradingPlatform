@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from backend.data.market_quotes import screen
 from backend.data.outbox import SCOPE, digest
 from backend.oms import market, proof
 from backend.options.chain import Context
@@ -59,8 +60,9 @@ def submission(config, tick, key, ref):
 class Simulator:
     """One original SIM-03 source per intent. The engine holds the exclusive account lock."""
 
-    def __init__(self, config, tick, key, ref, read, account, *, fault=None):
-        self.config, self.now, self.ref = config, tick["at"], ref
+    def __init__(self, config, tick, key, ref, read, account, *, fault=None, decision_at=None):
+        self.config, self.ref = config, ref
+        self.now = tick["at"] if decision_at is None else decision_at
         self.read, self.account = read, account
         self.route = config["route"]
         self.sub = submission(config, tick, key, ref)
@@ -97,7 +99,8 @@ class Simulator:
             return Locked(SCOPE, True, True, self.now, self.identity, (), (), (), None, None, None, None)
         issued, work = row["issued"], row["work"]
         original = digest(row["origin"])
-        require(original == issued["original_hash"] == work["binding_hash"]
+        require(row["decision_at"] == self.now
+                and original == issued["original_hash"] == work["binding_hash"]
                 and row["state"]["reserved"] == issued["hold"]["reserved_cents"]
                 and row["state"]["lease"] == asdict(self.lease), "BINDING_CHANGED")
         attempted = stage != "T2"
@@ -116,7 +119,7 @@ class Simulator:
     def issue(self):
         with self.source.lock:
             result = self.issuer.check("T1", self.route, self.sub)
-        row = dict(audit=[asdict(result.audit)], raw=self.sub.order.raw.decode())
+        row = dict(audit=[asdict(result.audit)], raw=self.sub.order.raw.decode(), decision_at=self.now)
         if result.audit.primary != "SIM_ISSUED":
             return dict(row, status="REJECTED", reason=result.audit.primary)
         issued = result.issued
@@ -200,6 +203,15 @@ def verified_fill(row):
     """Replay only the original verified seven streams. Never call submit on recovery."""
     accepted = row["accepted"]
     ticket, origin = accepted["ticket"], row["origin"]
+    # Legacy orders always executed at the quote instant. Never infer a missing
+    # replay time from the callback being checked.
+    now = row.get("decision_at", row["at"])
+    quote = screen(row["route"], now, row["raw"].encode())
+    tick = {k: row[k] for k in ("route", "at", "price_minor")}
+    require(quote.as_of == row["at"] and quote.snapshot_id == digest(tick)
+            and now == origin["approval"]["valid_from"] == ticket["attempt"]["claimed_at"]
+            and [a["stage"] for a in row["audit"]] == ["T1", "T2", "CALL", "H3"]
+            and all(a["at"] == now for a in row["audit"]), "CLOCK_MISMATCH")
     require(row["fee_minor"] == FEE and row["order_id"] == "I" + row["key"]
             and row["execution_id"] == "X" + row["key"]
             and origin["request"]["key"] == row["key"] and origin["request"]["quote"] == row["raw"]
@@ -220,6 +232,7 @@ def verified_fill(row):
                 and msg["authorization_id"] == ticket["authorization_id"]
                 and msg["order_id"] == accepted["order_id"] and msg["sequence"] == seq
                 and msg["status"] == status and msg["order_ref"] == row["order_id"]
+                and msg["occurred_at"] == now
                 and msg["contract_id"] == row["route"] and msg["binding"] == origin["binding"]
                 and msg["attempt_id"] == row["consumption"]["consumed_by"]
                 and msg["order_digest"] == row["issued"]["order_hash"]
@@ -227,6 +240,7 @@ def verified_fill(row):
                 and msg["callback_id"] == digest([accepted["order_id"], seq]), "CALLBACK_MISMATCH")
     require(msg["execution_id"] == event["execution_id"] and msg["qty_delta"] == event["qty_delta"] == row["qty"]
             and msg["price_minor"] == event["price_minor"] == row["price_minor"]
-            and msg["occurred_at"] == row["at"] and event["currency"] == row["currency"], "FILL_MISMATCH")
-    return {k: row[k] for k in ("strategy", "route", "currency", "order_id", "execution_id", "at",
-                                "qty", "price_minor", "fee_minor")}
+            and event["currency"] == row["currency"], "FILL_MISMATCH")
+    fill = {k: row[k] for k in ("strategy", "route", "currency", "order_id", "execution_id",
+                               "qty", "price_minor", "fee_minor")}
+    return dict(fill, at=msg["occurred_at"])

@@ -30,6 +30,12 @@ python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
 
+## 首帧报价时效
+
+开仓时，内部合成回放提供一次判定时点 `decision_at`，默认与信号和报价同刻。控制接口、配置和启动参数均不接收该值。报价原文、信号所属帧、订单键与 MARK 沿用原时点。各阶段在账户事务内重读持仓，按判定时点复核时效。网关 ACK 和成交回报均须匹配该时点。延迟成交时同事务先记原报价 MARK 再记 BUY，同刻仍先 BUY 后 MARK。旧库缺判定字段仅按同刻核对，不能用回报反推或补写判定时间。
+
+获准后在仓库根运行 `python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_opening_quote_age tests/personal/test_demo.py::test_opening_clock_recovery`。美港各自分库，4999 ms 预期成交一次，重开不重账。此时一秒间隔的下一帧早于成交，继续自动步进须停在 REVIEW。5000 ms 预期 T1 首拒 QUOTE_STALE，提交和撮合均为零，拒单仅留零金额 MARK。另核旧库同刻与延迟成交失证。以上均 **NOT RUN**。
+
 ## 显式退出的待验路径
 
 冻结版 `627eb4e6` 的两项测试授权仅适用于原快照。退出增量、页面与新测试另待批准。以下均为手算预期。

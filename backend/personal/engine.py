@@ -51,6 +51,16 @@ def intent(config, tick):
     return digest([*SCOPE, config["strategy"], config["route"], tick["at"]])
 
 
+def _replay_tick(state, point):
+    # A delayed opening can finish after the next slot on this short tape.
+    # Do not trade or value an existing position on a pre-fill event.
+    if state["orders"] and state["orders"][0]["status"] == "FILLED":
+        opening = state["orders"][0]
+        require(instant(point["at"]) >= instant(opening.get("decision_at", opening["at"])),
+                "CLOCK_REGRESSED")
+    return dict(route=state["config"]["route"], at=point["at"], price_minor=point.get("price_minor"))
+
+
 def position(snapshot, tick):
     ccy = CURRENCY[tick["route"]]
     account, = [a for a in snapshot["accounts"] if a["currency"] == ccy]
@@ -282,7 +292,7 @@ class Engine:
             point = frame(cfg["route"], len(s["quotes"]), cfg.copy())
             if point is not None:
                 require(encode(point["signal"]) == encode(dict(action="HOLD", qty=0)), "INVALID_SIGNAL")
-                tick = dict(route=cfg["route"], at=point["at"], price_minor=point.get("price_minor"))
+                tick = _replay_tick(s, point)
                 if stop_reached(snapshot, tick, cfg):
                     s.update(status="STOPPED", stop_reason="STOP_LOSS")
                     self._mark(s, tick, "STOP_LOSS")
@@ -373,7 +383,11 @@ class Engine:
                 "INTENT_CONFLICT")
         return row
 
-    def _account(self, tick):
+    def _opening_time(self, route, quote_at):
+        """One trusted replay instant per opening. The default tape has no delay."""
+        return quote_at
+
+    def _account(self, tick, decision_at):
         state = self._load()
         require(self.db.in_transaction and state["status"] == "RUNNING", "STOPPED")
         history = state["opening_quote"].encode()
@@ -381,7 +395,7 @@ class Engine:
         snapshot = book.snapshot(self.db)
         account, _, loss = position(snapshot, tick)
         recent = sum(f["currency"] == account["currency"] and
-                     0 <= (instant(tick["at"]) - instant(f["at"])).total_seconds() < 60
+                     0 <= (instant(decision_at) - instant(f["at"])).total_seconds() < 60
                      for f in snapshot["fills"])
         return state["config"], history, account["cash_minor"], account["shares"], recent, loss
 
@@ -393,10 +407,17 @@ class Engine:
     def _book(self, s, row):
         require(row["status"] == "CONFIRMED" and row["config"] == s["config"]
                 and row["state"]["reserved"] == row["qty"] * row["price_minor"], "HOLD_MISMATCH")
-        require(book.post(self.db, verified_fill(row)) == "BOOKED", "POSTING_CONFLICT")
+        fill = verified_fill(row)
+        tick = {k: row[k] for k in ("route", "at", "price_minor")}
+        # Keep both original event times in the same transaction. At equal
+        # times the existing BUY then MARK ordering remains authoritative.
+        if tick["at"] < fill["at"]:
+            self._mark(s, tick, "FILLED")
+        require(book.post(self.db, fill) == "BOOKED", "POSTING_CONFLICT")
         row["state"].update(status="FILLED", reserved=0)
         row["status"] = "FILLED"
-        self._mark(s, {k: row[k] for k in ("route", "at", "price_minor")}, "FILLED")
+        if tick["at"] == fill["at"]:
+            self._mark(s, tick, "FILLED")
 
     def redeliver(self, ref, raw):
         """Internal exact replay only. A conflicting delivery stops the session."""
@@ -448,7 +469,7 @@ class Engine:
                 self._save(s)
                 return
             signal = point["signal"]
-            tick = dict(route=route, at=point["at"], price_minor=point.get("price_minor"))
+            tick = _replay_tick(s, point)
             require(type(signal) is dict and set(signal) == {"action", "qty"}
                     and type(signal["qty"]) is int and (signal == dict(action="HOLD", qty=0)
                     or (index == 0 and signal == dict(action="BUY", qty=cfg["qty"]))), "INVALID_SIGNAL")
@@ -464,9 +485,12 @@ class Engine:
             key = intent(cfg, tick)
             ref = "I" + key
             require(not s["orders"], "INTENT_CONFLICT")
+            decision_at = self._opening_time(route, tick["at"])
+            instant(decision_at)
             s["opening_quote"] = quote_bytes(cfg, tick).decode()
             self._save(s)
-            broker: Broker = Simulator(cfg, tick, key, ref, self._read, lambda: self._account(tick))
+            broker: Broker = Simulator(cfg, tick, key, ref, self._read,
+                                       lambda: self._account(tick, decision_at), decision_at=decision_at)
             row = broker.issue()
             row.update(tick, key=key, order_id=ref, execution_id="X" + key, strategy=cfg["strategy"],
                        config=cfg, signal=signal, currency=CURRENCY[route], qty=cfg["qty"], fee_minor=FEE)

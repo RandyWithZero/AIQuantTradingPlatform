@@ -3,14 +3,16 @@ import json
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from functools import partial
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from backend.backtest import personal as feed
 from backend.personal import broker, engine
 from backend.personal.engine import DEFAULT, Engine
+from backend.simulator.markets.gateway import Gateway
 
 
 def start(demo, **changes):
@@ -223,6 +225,133 @@ def test_opening_order_limit(tmp_path, route, currency, qty, price, at, low, exa
             metric, = ledger["metrics"]
             assert (metric["strategy"], metric["currency"], metric["fees_minor"]) == ("demo", currency, 100)
     assert requests[0] == requests[1]
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", [
+    ("US-S", "USD", 10, 1000, "2026-03-09T13:30:00.000Z"),
+    ("HK-S", "HKD", 200, 2000, "2026-03-09T05:00:00.000Z"),
+], ids=["US-S", "HK-S"])
+@pytest.mark.parametrize("age_ms", [4999, 5000])
+def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
+    path = tmp_path / f"{route}-{age_ms}.db"
+    now = (engine.instant(at) + timedelta(milliseconds=age_ms)).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+    tick = dict(route=route, at=at, price_minor=price)
+    key = engine.digest(["SIMULATOR", "A", "demo", route, at])
+    clock = Mock(return_value=now)
+    observations = []
+    evidence = broker.Simulator._evidence
+
+    def observe(sim, stage, market):
+        value = evidence(sim, stage, market)
+        observations.append((stage, value.now, value.portfolio.as_of, value.portfolio.cash_cents,
+                             value.portfolio.shares))
+        return value
+
+    with ExitStack() as stack:
+        # Count entry even if the real method fails or its outer transaction rolls back.
+        calls = [stack.enter_context(patch.object(cls, method, autospec=True, side_effect=getattr(cls, method)))
+                 for cls in (broker.Source, Gateway) for method in ("submit", "match")]
+        stack.enter_context(patch.object(broker.Simulator, "_evidence", observe))
+        with closing(Engine(path, db_mode="new")) as demo:
+            start(demo, route=route, qty=qty)
+            initial = demo.state()
+            _, before, entries = committed_opening(path)
+            assert entries == [] and before["fills"] == before["metrics"] == []
+            assert before["accounts"] == [dict(currency=c, cash_minor=1_000_000, shares=0)
+                                          for c in ("USD", "HKD")]
+            with patch.object(demo, "_opening_time", clock):
+                demo.tick()
+            clock.assert_called_once_with(route, at)
+            state = demo.state()
+            oms, ledger, postings = committed_opening(path)
+
+        row, = oms["orders"]
+        assert row["signal"] == dict(action="BUY", qty=qty)
+        assert row["order_id"] == "I" + key and row["key"] == key
+        assert row["at"] == at and row["decision_at"] == now
+        assert row["raw"] == oms["opening_quote"] == broker.quote_bytes(initial["config"], tick).decode()
+        assert oms["quotes"] == [tick]
+        stages = ["T1"] if age_ms == 5000 else ["T1", "T2", "CALL", "H3"]
+        assert observations == [(stage, now, now, 1_000_000, 0) for stage in stages]
+        assert [(a["stage"], a["at"]) for a in row["audit"]] == [(stage, now) for stage in stages]
+        assert state["accounts"] == [dict(a, reserved_minor=0, reserved_shares=0) for a in ledger["accounts"]]
+        mark = ("MARK", tick, 0, 0, 0)
+        if age_ms == 5000:
+            for call in calls:
+                call.assert_not_called()
+            t1, = row["audit"]
+            assert t1["primary"] == row["reason"] == "QUOTE_STALE" and t1["reserved_delta"] == 0
+            assert row["status"] == "REJECTED" and oms["status"] == "REVIEW"
+            assert not {"issued", "state", "attempt", "consumption", "accepted", "callback"} & row.keys()
+            assert ledger == before and postings == [mark]
+            return
+
+        assert row["status"] == "FILLED" and row["state"]["reserved"] == 0
+        assert row["audit"][0]["primary"] == "SIM_ISSUED"
+        assert json.loads(row["ack"])["occurred_at"] == json.loads(row["callback"])["occurred_at"] == now
+        fill = dict(strategy="demo", route=route, currency=currency, order_id="I" + key,
+                    execution_id="X" + key, at=now, qty=qty, price_minor=price, fee_minor=100)
+        cost = qty * price
+        assert postings == [mark, ("BUY", fill, cost, 100, cost + 100)]
+        assert ledger["fills"] == [fill]
+        assert ledger["accounts"] == [
+            dict(a, shares=qty, cash_minor=1_000_000 - cost - 100) if a["currency"] == currency else a
+            for a in before["accounts"]]
+        metric, = ledger["metrics"]
+        assert (metric["currency"], metric["fees_minor"]) == (currency, 100)
+        for call in calls:
+            call.assert_called_once()
+        with closing(Engine(path, db_mode="existing")) as restarted:
+            recovered = restarted.state()
+            assert recovered["status"] == "PAUSED" and recovered["logs"][-1]["code"] == "RECONCILED"
+            assert recovered["fills"] == [fill] and recovered["quotes"] == [tick]
+            saved, reread, journal = committed_opening(path)
+            assert saved["orders"] == [row] and reread == ledger and journal == postings
+            # This one-second tape's next event now predates the fill.
+            restarted.control({"action": "start"})
+            with pytest.raises(ValueError, match="^CLOCK_REGRESSED$"):
+                restarted.tick()
+            halted, reread, journal = committed_opening(path)
+            assert halted["status"] == "REVIEW" and halted["quotes"] == [tick]
+            assert halted["orders"] == [row] and reread == ledger and journal == postings
+        for call in calls:
+            call.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["legacy", "missing", "ack", "callback"])
+def test_opening_clock_recovery(tmp_path, change):
+    path = tmp_path / "clock.db"
+    with closing(Engine(path, db_mode="new")) as demo:
+        start(demo)
+        if change == "legacy":
+            demo.tick()
+        else:
+            with patch.object(demo, "_opening_time", return_value="2026-03-09T13:30:04.999Z"):
+                demo.tick()
+        # Reseal to exercise the original evidence checks beyond the OMS checksum.
+        with demo._write():
+            state = demo._load()
+            row, = state["orders"]
+            assert row["status"] == "FILLED"
+            if change in ("legacy", "missing"):
+                del row["decision_at"]
+            else:
+                msg = json.loads(row[change])
+                assert msg["occurred_at"] != row["at"]
+                row[change] = engine.encode(dict(msg, occurred_at=row["at"])).decode()
+            demo._save(state)
+    before = committed_opening(path)
+    if change == "legacy":
+        with closing(Engine(path, db_mode="existing")) as restarted:
+            assert restarted.state()["status"] == "PAUSED"
+        saved, ledger, journal = committed_opening(path)
+        assert saved["orders"] == [row] and (ledger, journal) == before[1:]
+    else:
+        reason = "CLOCK_MISMATCH" if change == "missing" else "CALLBACK_MISMATCH"
+        with pytest.raises(ValueError, match=f"^{reason}$"), closing(Engine(path, db_mode="existing")):
+            pytest.fail("accepted inconsistent opening time")
+        assert committed_opening(path) == before
 
 
 def test_pause_and_latched_stop(tmp_path):
