@@ -37,7 +37,7 @@ export_comparison() {
 if [[ $profile == comparison ]]; then
   mkdir -- "$out"
   mkdir "$out/overnight"
-  git archive HEAD apps/web/report_hub/{compare.sh,compare-cli.mjs,compare.mjs,replay_rows.py,replay.sha256} \
+  git archive HEAD apps/web/report_hub/{compare.sh,compare_regression.py,compare-cli.mjs,compare.mjs,replay_rows.py,replay.sha256} \
     | tar -xf - -C "$out"
   git archive "$multi" backend/backtest/{micro,overnight}.py | tar -xf - -C "$out/overnight"
   export_comparison

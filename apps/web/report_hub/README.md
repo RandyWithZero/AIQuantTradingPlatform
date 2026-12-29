@@ -32,6 +32,25 @@ bash apps/web/report_hub/compare.sh
 
 标准输出首行为 #46 计划，含输入摘要。后续每组一行 JSON，列出 first、second、resumed 三组原值及判定。先按点，再按事件、时刻、信号、来源摘要、原因、信号依据、成交、现金、股数、累计费用和权益定位首差。second 和 resumed 分别对照 first。只在八行均为 match 且命令退出 0 时认定本次比较一致。diff 或 missing 退出 1，其他异常、截断及缺回执均不得认定成功。
 
+### 最小导出中的独立回归
+
+在上述导出副本根目录直接运行下列命令即可，包含正常对照，无需先跑普通比较或生成 `dist`。
+
+```bash
+bash apps/web/report_hub/compare.sh --regression
+```
+
+只调用一次 `replay_rows.py`。四案分别将原件或由同一原件单独修改的输入送入真实 `compare-cli.mjs`。反例只改 `US-S/full/strategy`，逐案核原计划、八组顺序、全部回显原值及判定，其余七组须保持原样且一致。
+
+| 案例 | 唯一改动 | 目标组预期 | CLI 预期退出 |
+|---|---|---|---|
+| original | 无 | 八组均 match | 0 |
+| signal-type | U2 次跑信号 `10` 改为 `10.0` | diff · U2 / second / signal | 1 |
+| cash-drift | U5 恢复现金增加一美分 | diff · U5 / resumed / cash | 1 |
+| missing-run | 移除整段次跑结果 | missing · U1 / second / row | 1 |
+
+保留双流及外层实际退出码。JSON 行分别记录回放退出码和原件摘要、每案的 `cli_exit` 与预期码、输入和输出摘要、实际目标判定以及核符的一致组。异常或不符即停。须见四案记录、末行 `{"verified_cases":4}` 且外层退出 0 才能判回归通过。原页面回归仍须在完整副本独立执行。
+
 ### 在跨日报告查看
 
 以下原版和成本版都自动生成独立的 comparison 数据段，命令行和页面共用 `compare.mjs`。页面还对照当前报告两栏的时点、权益和累计费用。打开 `apps/web/dist/index.html#US/overnight` 或 `#HK/overnight`，切换正常与缺开盘价。1× 时逐账显示九点一致、首差路径与点号及字段，或无完整结果。缺价的第 5 点保留 MISSING 和 NA。0×、2× 只提示该档未比较。生成时追加 `--skip comparison` 可单独跳过比较，原跨日明细仍可读。跳过版不用作完整回归。
