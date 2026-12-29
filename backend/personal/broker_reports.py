@@ -1,7 +1,7 @@
 """Read-only SIMULATOR/A stock packets. Both wire formats are synthetic fixtures."""
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 
 from backend.core.markets.samples import decode, example, identifier, positive
 from backend.simulator.markets.evidence import Config, instant, require
@@ -44,8 +44,14 @@ def _minor(text):
     return int(text.replace(".", ""))
 
 
+def _status(value, known):
+    require(type(value) is str and value in known, "UNKNOWN_STATUS")
+    return known[value]
+
+
 def _ibkr(packet):
-    status = {"Filled": "FILLED", "Cancelled": "CANCELLED", "Rejected": "REJECTED"}
+    status = _status(packet["status"], {"Filled": "FILLED", "Cancelled": "CANCELLED",
+                                        "Rejected": "REJECTED"})
     fill = packet["execution"]
     if fill is not None:
         require(type(fill) is dict and set(fill) == {
@@ -53,12 +59,12 @@ def _ibkr(packet):
         } and fill["orderId"] == packet["orderId"]
                 and fill["commissionCurrency"] == packet["currency"], "EXECUTION_MISMATCH")
         fill = Execution(fill["execId"], fill["shares"], _minor(fill["price"]), _minor(fill["commission"]))
-    return (packet["orderId"], packet["action"], packet["totalQuantity"], packet["position"],
-            status.get(packet["status"]) if type(packet["status"]) is str else None, fill)
+    return packet["orderId"], packet["action"], packet["totalQuantity"], packet["position"], status, fill
 
 
 def _tiger(packet, lot):
-    status = {"FILLED": "FILLED", "CANCELED": "CANCELLED", "REJECTED": "REJECTED"}
+    status = _status(packet["state"], {"FILLED": "FILLED", "CANCELED": "CANCELLED",
+                                       "REJECTED": "REJECTED"})
     require(positive(packet["lots"]) and packet["lots"] * lot == packet["quantity"], "LOT_MISMATCH")
     fill = packet["trade"]
     if fill is not None:
@@ -67,8 +73,7 @@ def _tiger(packet, lot):
         } and fill["order_id"] == packet["order_id"]
                 and fill["fee_currency"] == packet["currency"], "EXECUTION_MISMATCH")
         fill = Execution(fill["trade_id"], fill["quantity"], fill["price_minor"], fill["fee_minor"])
-    return (packet["order_id"], packet["side"], packet["quantity"], packet["held_shares"],
-            status.get(packet["state"]) if type(packet["state"]) is str else None, fill)
+    return packet["order_id"], packet["side"], packet["quantity"], packet["held_shares"], status, fill
 
 
 def convert_stock(source: str, raw: bytes) -> StockReport:
@@ -86,7 +91,6 @@ def convert_stock(source: str, raw: bytes) -> StockReport:
     instant(packet["at"])
     lot = rule["lot_size"]
     order, side, qty, held, status, fill = _ibkr(packet) if source == "IBKR" else _tiger(packet, lot)
-    require(status is not None, "UNKNOWN_STATUS")
     require(identifier(order) and side in ("BUY", "SELL"), "INVALID_ORDER")
     require(positive(qty) and qty % lot == 0 and type(held) is int
             and 0 <= held <= 999_999_999 and held % lot == 0, "INVALID_QUANTITY")
@@ -104,7 +108,7 @@ class StockReports:
 
     def __init__(self):
         self._orders = {}
-        self._executions = {}
+        self._executions = set()
 
     def receive(self, source: str, raw: bytes) -> StockReport | None:
         report = convert_stock(source, raw)
@@ -117,6 +121,6 @@ class StockReports:
         if report.execution is not None:
             execution_key = (*scope, report.execution.execution_id)
             require(execution_key not in self._executions, "EXECUTION_CONFLICT")
-            self._executions[execution_key] = key
+            self._executions.add(execution_key)
         self._orders[key] = report
         return report
