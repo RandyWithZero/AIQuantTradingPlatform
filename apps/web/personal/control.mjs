@@ -1,5 +1,23 @@
 import {canApplyConfig,confirmed,permitted,readState,stopReason} from './state.mjs'
-import {exitBasis,exitProblem,exitResult} from './exit.mjs'
+import {exitBasis,exitProblem,exitResult,reasonLabel} from './exit.mjs'
+
+export function controlNotice({action,outcome,reason},t) {
+  if (!outcome || (action === 'exit' && outcome === 'unknown')) return null
+  const labels = {
+    start:t('start'),pause:t('pause'),stop:t('stop'),
+    configure:t('apply'),exit:t('reduce'),
+  }
+  const results = {
+    pending:t('pending'), confirmed:t('confirmed'),
+    filled:t('booked'),
+    rejected:t('rejectedSale')+' · '+reasonLabel(reason,t),
+    halted:action === 'exit' ? t('priorityStop') : t('resumeStop'),
+    denied:t('requestFailed'),
+    unknown:t('outcomeUnknown'),
+    scope:t('scope'),
+  }
+  return action ? labels[action]+' · '+results[outcome] : results[outcome]
+}
 
 export async function request(command,signal) {
   if (location.origin !== 'http://127.0.0.1:8765') throw new Error('scope')
@@ -82,8 +100,8 @@ export function controller(send,paint) {
       data = null
       exitCheck = null
       reason = null
-      // A denied state read is not a rejection of a prior unacknowledged sale.
-      if (!command && action === 'exit' && outcome === 'unknown') return
+      // Clearing data reports the failed GET. It cannot decide an unacknowledged POST.
+      if (!command && outcome === 'unknown' && (action === 'exit' || action === 'stop')) return
       if (command?.action === 'exit' && error?.message === 'denied') unresolved = null
       if (!command && outcome !== 'unknown') action = null
       outcome = error?.message === 'denied' ? 'denied' :

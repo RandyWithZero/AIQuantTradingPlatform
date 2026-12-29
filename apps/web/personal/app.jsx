@@ -6,7 +6,7 @@ import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
-import {controller,request} from './control.mjs'
+import {controller,controlNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
 function Configuration({data,t,disabled,save,dirty,setDirty}) {
@@ -113,27 +113,13 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitChe
     PAUSED:t('paused'), RUNNING:t('running'), STOPPED:stoppedLabel(data,t),
     COMPLETE:t('complete'), REVIEW:t('review'),
   }
-  const labels = {
-    start:t('start'),pause:t('pause'),stop:t('stop'),
-    configure:t('apply'),
-    exit:t('reduce'),
-  }
-  const results = {
-    pending:t('pending'), confirmed:t('confirmed'),
-    filled:t('booked'),
-    rejected:t('rejectedSale')+' · '+reasonLabel(reason,t),
-    halted:action === 'exit' ? t('priorityStop') :
-      t('resumeStop'),
-    denied:t('requestFailed'),
-    unknown:t('outcomeUnknown'),
-    scope:t('scope'),
-  }
+  const receipt = controlNotice({action,outcome,reason},t)
   const run = key => desk.update({action:key})
   const can = key => permitted(data,key) && (!exitPending || key === 'stop') &&
     (!pending || (key === 'stop' && action !== 'stop'))
   return <>
     <aside className="desk-rail">
-      <button type="button" className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{labels.stop}</button>
+      <button type="button" className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{t('stop')}</button>
       {data && <Sections t={t}/>}
     </aside>
     <div className={'state'+(!data || ['REVIEW','STOPPED'].includes(data.status) ? ' fault' : '')}>
@@ -141,11 +127,10 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitChe
         busy ? t('reading') : t('unavailable')}</strong>
       <div className="actions">
         <button disabled={busy} onClick={() => desk.update()}>{t('refresh')}</button>
-        <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{labels.start}</button>
-        <button disabled={!can('pause')} onClick={() => run('pause')}>{labels.pause}</button>
+        <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{t('start')}</button>
+        <button disabled={!can('pause')} onClick={() => run('pause')}>{t('pause')}</button>
       </div>
-      {outcome && !(action === 'exit' && outcome === 'unknown') &&
-        <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
+      {receipt && <p role="status">{receipt}</p>}
       {notice && <p role="status">{notice}</p>}
       {warning && <p className="position-warning" role="alert">{warning}</p>}
       {dirty && <p className="quiet">{t('dirty')}</p>}

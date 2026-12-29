@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
-import {controller} from './control.mjs'
+import {controller,controlNotice} from './control.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
@@ -15,7 +15,7 @@ test('all desk labels have explicit keys and both translations',() => {
   const read = file => readFileSync(new URL(file,import.meta.url),'utf8')
   const used = new Set()
   const call = /\bt\(\s*'(\w+)'\s*\)/g
-  for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','broker-reports.jsx','state.mjs','exit.mjs']) {
+  for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','broker-reports.jsx','state.mjs','exit.mjs','control.mjs']) {
     const source = read(file)
     assert.doesNotMatch(source,/\p{Script=Han}/u,file)
     for (const [,key] of source.matchAll(call)) used.add(key)
@@ -708,33 +708,80 @@ for (const lost of [false,true]) {
   }
 }
 
+function checkUnknownStop(state) {
+  assert.equal(state.action,'stop')
+  assert.equal(state.outcome,'unknown')
+  assert.equal(controlNotice(state,zh),'紧急停止 · 结果未知，请先核对状态。')
+  assert.equal(controlNotice(state,en),'Emergency stop · Outcome unknown. Check the state before continuing.')
+}
+
 test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',async () => {
-  for (const lostStop of [false,true]) {
+  const stop = {action:'stop'}
+  for (const [errors,expectedCalls] of [
+    [[],['GET',sell,'GET',stop]],
+    [['unknown'],['GET',sell,'GET',stop,'GET']],
+    [['unknown','denied'],['GET',sell,'GET',stop,'GET','GET']],
+  ]) {
+    const lostStop = errors.length > 0
     const {terminal} = stopFrames(true)
     const desk = saleSequence(pausedExit(),new Error('unknown'),pausedExit(),
-      ...(lostStop ? [new Error('unknown')] : []),terminal)
+      ...errors.map(code => new Error(code)),terminal)
     await desk.update()
     await desk.update(sell)
     await desk.update()
     checkMissingReceipt(desk.latest)
     assert.equal(desk.latest.exitPending,true)
-    const stop = {action:'stop'}
     await desk.update(stop)
     if (lostStop) {
-      assert.equal(desk.latest.outcome,'unknown')
+      checkUnknownStop(desk.latest)
       assert.equal(desk.latest.exitPending,true)
       checkNotice(desk.latest,null,null)
+      if (errors[1] === 'denied') {
+        await desk.update() // request maps GET 403 to Error('denied')
+        const denied = desk.latest
+        assert.deepEqual(desk.calls,['GET',sell,'GET',stop,'GET'])
+        assert.equal(denied.data,null)
+        assert.equal(denied.busy,false)
+        assert.equal(denied.exitPending,true)
+        assert.equal(denied.exitCheck,null)
+        checkUnknownStop(denied)
+        checkNotice(denied,null,null)
+        for (const t of [zh,en])
+          assert.equal(exitWarning(denied.exitPending,denied.outcome,t),warningText(t))
+        await desk.update(sell)
+        await desk.update(stop)
+        assert.deepEqual(desk.calls,['GET',sell,'GET',stop,'GET'])
+      }
       await desk.update()
     }
     const {latest} = desk
     assert.equal(latest.action,'stop')
     assert.equal(latest.outcome,lostStop ? 'unknown' : 'confirmed')
     assert.equal(latest.reason,null)
+    assert.equal(latest.data,terminal)
+    if (lostStop) checkUnknownStop(latest)
+    else {
+      assert.equal(controlNotice(latest,zh),'紧急停止 · 已确认')
+      assert.equal(controlNotice(latest,en),'Emergency stop · Confirmed')
+    }
     checkRecoveredFill(latest)
+    for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),null)
     await desk.update(sell)
     await desk.update(stop)
-    assert.deepEqual(desk.calls,['GET',sell,'GET',stop,...(lostStop ? ['GET'] : [])])
+    assert.deepEqual(desk.calls,expectedCalls)
   }
+})
+
+test('a direct stop rejection still belongs to the stop POST',async () => {
+  const stop = {action:'stop'}
+  const desk = saleSequence(pausedExit(),new Error('denied'))
+  await desk.update()
+  await desk.update(stop)
+  assert.equal(desk.latest.action,'stop')
+  assert.equal(desk.latest.outcome,'denied')
+  assert.equal(controlNotice(desk.latest,zh),'紧急停止 · 请求失败 · 已拒绝')
+  assert.equal(controlNotice(desk.latest,en),'Emergency stop · Request failed · rejected')
+  assert.deepEqual(desk.calls,['GET',stop])
 })
 
 test('manual stop and stop-loss priority leave the unsold balance intact',async () => {
