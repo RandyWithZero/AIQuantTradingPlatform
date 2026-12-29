@@ -29,6 +29,22 @@ def test_same_numbers_independent_sources(route, instrument, currency, qty, pric
         assert reports.receive(source, raw) is None
 
 
+@pytest.mark.parametrize("source,position_field", [("IBKR", "position"), ("TIGER", "held_shares")])
+@pytest.mark.parametrize("route,filled,held", [("US-S", 10, 17), ("HK-S", 200, 300)])
+def test_position_includes_prior_shares(source, position_field, route, filled, held):
+    value = packet(source, route)
+    value[position_field] = held
+    report = convert_stock(source, encode(value))
+
+    assert report.qty_unit == "SHARE"
+    assert report.qty == filled
+    assert report.execution is not None
+    assert report.execution.qty == filled
+    assert report.position_qty == held
+    if source == "TIGER" and route == "HK-S":
+        assert value["lots"] * 100 == report.execution.qty
+
+
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
 @pytest.mark.parametrize("source,status", [("IBKR", "status"), ("TIGER", "state")])
 def test_unknown_status_never_consumes_ids(route, source, status):
