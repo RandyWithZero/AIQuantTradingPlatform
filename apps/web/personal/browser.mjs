@@ -109,15 +109,21 @@ async function exercise(page) {
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
       faults.push('unexpected request')
   })
-  const read = async (path,action) => {
+  const read = async (path,action,options) => {
     const [response] = await Promise.all([
-      page.waitForResponse(r => r.url() === origin+path),action?.(),
+      page.waitForResponse(r => r.url() === origin+path,options),action?.(),
     ])
     assert.equal(response.status(),200)
     return readState(await response.json())
   }
-  const poll = action => read('/api/state',action)
-  const press = name => read('/api/control',() => page.getByRole('button',{name,exact:true}).click())
+  const poll = (action,options) => read('/api/state',action,options)
+  const press = (name,options) => read('/api/control',() => page.getByRole('button',{name,exact:true}).click(options))
+  const until = by => {
+    if (by === undefined) return undefined
+    const timeout = Math.floor(by-performance.now())
+    assert.ok(timeout > 0,'Missed EXIT control window')
+    return {timeout}
+  }
   let exerciseSynthetic
   if (synthetic) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
@@ -166,21 +172,41 @@ async function exercise(page) {
       data = await press('应用配置')
     }
     assert.deepEqual([data.config.route,data.config.qty,data.config.stop_loss_bps],[route,qty,500])
-    assert.equal((await press('自动运行')).status,'RUNNING')
+    let startBy
+    if (exiting) {
+      // Arm after initial load and any configuration. Time the next page GET
+      // from its request event, not from the end of a possibly slow response.
+      await page.locator('.actions .primary:enabled').waitFor()
+      const request = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+      const anchor = performance.now()
+      const response = await request.response()
+      assert.equal(response?.status(),200)
+      const baseline = readState(await response.json())
+      assert.equal(baseline.status,'PAUSED')
+      assert.deepEqual(baseline,data)
+      // Polls at +2/+4 s, ticks near +3/+5 s. Never chase a missed window.
+      startBy = anchor+1500
+      const delay = anchor+1000-performance.now()
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve,delay))
+    }
+    // Even an immediate start needs two full service periods to reach frame two.
+    const pauseBy = exiting ? performance.now()+4000 : undefined
+    assert.equal((await press('自动运行',until(startBy))).status,'RUNNING')
     // Observe the page's own GET, not a synthetic fill or a separate API client.
     const deadline = Date.now()+12000
     do {
-      data = await poll()
+      data = await poll(undefined,until(pauseBy))
       assert.equal(data.status,'RUNNING')
     } while (!data.fills.length && data.quotes.length === 0 && Date.now() < deadline)
+    if (exiting) assert.equal(data.quotes.length,1)
     assert.equal(data.fills.length,1)
     assert.equal(data.orders[0].status,'FILLED')
     assert.equal(data.fills[0].order_id,data.orders[0].order_id)
     assert.equal(data.accounts.find(a => a.currency === currency).shares,qty)
     const bought = data
-    await page.getByRole('table',{name:'已入账成交'}).locator('tbody tr').waitFor()
+    await page.getByRole('table',{name:'已入账成交'}).locator('tbody tr').waitFor(until(pauseBy))
     if (exiting) {
-      const paused = await press('暂停')
+      const paused = await press('暂停',until(pauseBy))
       assert.deepEqual(paused.fills,bought.fills)
       await exerciseExit(page,paused,press)
       assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
