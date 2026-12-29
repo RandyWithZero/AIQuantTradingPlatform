@@ -87,10 +87,12 @@ class Desk(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--db-mode", choices=("new", "existing"),
+                        help="Require exclusive creation or recovery of an existing database")
     parser.add_argument("--api-only", action="store_true", help="Skip the local web bundle")
     args = parser.parse_args()
     assets = {} if args.api_only else {name: (DIST / name).read_bytes() for name, _ in ASSETS.values()}
-    with HTTPServer((HOST, PORT), Desk) as server, closing(Engine(args.db)) as engine:
+    with HTTPServer((HOST, PORT), Desk) as server, closing(Engine(args.db, db_mode=args.db_mode)) as engine:
         server.engine, server.assets = engine, assets
         print(f"SIMULATOR/A  {ORIGIN}/", flush=True)
         deadline = None

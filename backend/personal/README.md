@@ -13,8 +13,10 @@ mkdir personal/dist
 node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
 cp personal/index.html personal/dist/
 cd ../..
-python -B -m backend.personal --db /work/demo.sqlite3
+python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 ```
+
+首次用 `--db-mode new` 独占创建，已有文件即停。原进程退出、核实原库后用 `python -B -m backend.personal --db /work/demo.sqlite3 --db-mode existing`，缺库、空库或对账失败即停。两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径，不补建或切换模式。旧调用省略 `--db-mode` 时仍按路径是否存在选择，不能据此保证只重开。外层须核对原库身份、持续独占目录并投送同版产物。
 
 同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 

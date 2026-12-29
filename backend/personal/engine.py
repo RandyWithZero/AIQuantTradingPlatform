@@ -1,6 +1,7 @@
 """Single local writer. Never open a broker or reconstruct a missing attempt on restart."""
 import fcntl
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -69,14 +70,20 @@ def stop_reached(snapshot, tick, config):
 
 
 class Engine:
-    def __init__(self, path):
-        path = Path(path)
-        new = not path.exists()
+    def __init__(self, path, *, db_mode=None):
+        path = Path(path).absolute()
+        require(db_mode in (None, "new", "existing"), "INVALID_DB_MODE")
+        # Only legacy callers infer the mode. Never retry in the opposite mode.
+        new = not path.exists() if db_mode is None else db_mode == "new"
         self.file = path.open("xb" if new else "r+b")
         self.db = None
         try:
             fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.db = sqlite3.connect(path, isolation_level=None, timeout=1)
+            if not new:
+                require(os.fstat(self.file.fileno()).st_size > 0, "EMPTY_DATABASE")
+            # Only xb may create the file. SQLite must fail if it disappeared after locking.
+            self.db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True,
+                                      isolation_level=None, timeout=1)
             with self._write():
                 if new:
                     book.initialize(self.db)
