@@ -5,6 +5,7 @@ import {Desk,Panel,Sections} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
+import {OptionReplay} from './option-replay.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
@@ -163,6 +164,7 @@ const desk = controller(request,snapshot => {
     <Workspace key={key} {...snapshot} t={t}/>
     {snapshot.data && <Backtest t={t}/>}
     {snapshot.data && <BrokerReports t={t}/>}
+    {snapshot.data && <OptionReplay t={t}/>}
   </>}</Desk>))
 })
 document.addEventListener('visibilitychange',() => document.hidden ? desk.suspend() : desk.resume())

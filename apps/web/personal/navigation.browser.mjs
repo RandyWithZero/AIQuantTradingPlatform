@@ -3,15 +3,15 @@ import {writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {readState} from './state.mjs'
 
-const sections = ['strategy','positions','performance','orders','events','backtest','broker-reports']
+const sections = ['strategy','positions','performance','orders','events','backtest','broker-reports','option-replay']
 const labels = {
-  'zh-CN':['策略配置','资金持仓','策略表现','订单成交','事件日志','离线回测','合成回报'],
-  en:['Strategy settings','Cash & positions','Strategy results','Orders & fills','Event log','Offline backtest','Sample reports'],
+  'zh-CN':['策略配置','资金持仓','策略表现','订单成交','事件日志','离线回测','合成回报','期权回放'],
+  en:['Strategy settings','Cash & positions','Strategy results','Orders & fills','Event log','Offline backtest','Sample reports','Option replay'],
 }
 const headings = {
-  'zh-CN':['策略配置','资金、持仓与行情','策略表现','订单与风控','事件日志','股票离线回测','合成券商回报 · 只读'],
+  'zh-CN':['策略配置','资金、持仓与行情','策略表现','订单与风控','事件日志','股票离线回测','合成券商回报 · 只读','期权事件回放 · 只读'],
   en:['Strategy settings','Cash, positions and quotes','Strategy results','Orders and risk checks',
-    'Event log','Offline stock backtest','Synthetic broker reports · Read only'],
+    'Event log','Offline stock backtest','Synthetic broker reports · Read only','Option event replay · Read only'],
 }
 
 // Independent display cases, not a single order history or control receipt.
@@ -122,7 +122,7 @@ async function checkPerformance(page,en,invalid = false) {
 }
 
 // Observe the original interval and fetch synchronously. A spare tick cannot pay for a later read.
-function observePolling() {
+export function observePolling() {
   const schedule = window.setInterval.bind(window)
   const send = window.fetch.bind(window)
   const stats = window.navReads = {armed:false,intervals:0,reads:0,extra:0}
@@ -307,7 +307,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         }
         if (!index) {
           assert.deepEqual(await links.allTextContents(),labels[lang])
-          assert.equal(await links.locator('svg[aria-hidden=true] path[d]').count(),7)
+          assert.equal(await links.locator('svg[aria-hidden=true] path[d]').count(),sections.length)
           await checkStop()
           await capture(lang,width,'open')
         }
@@ -350,7 +350,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   if (synthetic) {
     async function cleared(en) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
-      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,input,.metric-change,#opening-rule').count(),0)
+      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,input,.metric-change,#opening-rule').count(),0)
       assert.doesNotMatch(await page.locator('main').textContent(),/FUTURE_FILLED|UNRESOLVED_ATTEMPT|15:00:00\.123/)
       assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
       assert.ok(await stop.isDisabled())
