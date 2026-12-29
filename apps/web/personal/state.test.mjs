@@ -53,7 +53,7 @@ test('entry is checked only once and event meanings preserve pending and unknown
     ['INSUFFICIENT_SHARES','卖出已拒绝 · 卖出股数超过持仓','Sale rejected · Quantity exceeds position'],
     ['NO_NEXT_QUOTE','卖出已拒绝 · 没有下一帧报价','Sale rejected · No next quote'],
     ['QUOTE_STALE','行情已过期','Quote expired'],
-    ['STALE_QUOTE','行情已过期','Quote expired'],
+    ['STALE_QUOTE','行情快照不匹配','Quote snapshot mismatch'],
     ['INVALID_QUOTE','行情无效','Invalid quote'],
     ['INVALID_SIGNAL','信号无效','Invalid signal'],
     ['MODEL_ERROR','离线模型出错','Offline model error'],

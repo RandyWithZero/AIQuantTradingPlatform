@@ -94,6 +94,7 @@ export const messages = {
   started:['Automatic replay started','已启动自动回放'],
   holdFrame:['No opening order this frame','本帧无开仓指令'],
   staleQuote:['Quote expired','行情已过期'],
+  quoteSnapshotMismatch:['Quote snapshot mismatch','行情快照不匹配'],
   invalidQuote:['Invalid quote','行情无效'],
   invalidSignal:['Invalid signal','信号无效'],
   modelError:['Offline model error','离线模型出错'],

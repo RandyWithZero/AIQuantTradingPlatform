@@ -77,8 +77,8 @@ export function eventLabel(code,t) {
     case 'NO_POSITION': return t('rejectedSale')+' · '+t('noPosition')
     case 'INSUFFICIENT_SHARES': return t('rejectedSale')+' · '+t('insufficientShares')
     case 'NO_NEXT_QUOTE': return t('rejectedSale')+' · '+t('noQuote')
-    case 'QUOTE_STALE':
-    case 'STALE_QUOTE': return t('staleQuote')
+    case 'QUOTE_STALE': return t('staleQuote')
+    case 'STALE_QUOTE': return t('quoteSnapshotMismatch')
     case 'INVALID_QUOTE': return t('invalidQuote')
     case 'INVALID_SIGNAL': return t('invalidSignal')
     case 'MODEL_ERROR': return t('modelError')
