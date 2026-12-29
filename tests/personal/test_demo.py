@@ -298,8 +298,9 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
         assert ledger["accounts"] == [
             dict(a, shares=qty, cash_minor=1_000_000 - cost - 100) if a["currency"] == currency else a
             for a in before["accounts"]]
-        metric, = ledger["metrics"]
-        assert (metric["currency"], metric["fees_minor"]) == (currency, 100)
+        assert state["metrics"] == ledger["metrics"] == [
+            dict(strategy="demo", currency=currency, net_minor=-100, fees_minor=100,
+                 return_bps=-1, max_drawdown_bps=1, realized_minor=0, closed_trades=0, win_rate_bps=None)]
         for call in calls:
             call.assert_called_once()
         with closing(Engine(path, db_mode="existing")) as restarted:
@@ -546,6 +547,44 @@ def test_exit_stale_prediction_before_match(tmp_path, monkeypatch, route, qty, p
         assert isinstance(cause, ValueError) and str(cause) == "INVALID_SIGNAL"
         model = dict(model="offline", min_move_bps=101)
         assert calls == [(route, 0, model), (route, 1, model)]
+
+
+@pytest.mark.parametrize("route,qty,part,currency,cash,minute", [
+    ("US-S", 10, 4, "USD", 989900, "2026-03-09T13:30"),
+    ("HK-S", 200, 100, "HKD", 599900, "2026-03-09T05:00"),
+], ids=["US-S", "HK-S"])
+def test_exit_before_delayed_fill_time(tmp_path, monkeypatch, route, qty, part, currency, cash, minute):
+    path = tmp_path / f"{route}-delayed-exit.db"
+    with closing(Engine(path, db_mode="new")) as demo:
+        start(demo, route=route, qty=qty)
+        with patch.object(demo, "_opening_time", return_value=minute + ":04.999Z"):
+            demo.tick()
+        paused = demo.control({"action": "pause"})
+        assert paused["status"] == "PAUSED" and "exit" in paused["allowed_actions"]
+        assert paused["exit_id"]
+        assert dict(currency=currency, shares=qty, cash_minor=cash,
+                    reserved_minor=0, reserved_shares=0) in paused["accounts"]
+        before, ledger, journal = committed_opening(path)
+        assert before["exit_id"] == paused["exit_id"]
+        order, = before["orders"]
+        fill, = ledger["fills"]
+        assert order["status"] == "FILLED" and order["at"] == minute + ":00.000Z"
+        assert fill["order_id"] == order["order_id"] and fill["qty"] == qty
+        assert fill["at"] == order["decision_at"] == minute + ":04.999Z"
+        assert [entry[0] for entry in journal] == ["MARK", "BUY"]
+        with expect_model_halt_without_execution(demo, monkeypatch, "CLOCK_REGRESSED"):
+            with patch.object(engine, "_replay_tick", wraps=engine._replay_tick) as replay:
+                with pytest.raises(engine.ExitUnconfirmed, match="^EXIT_UNCONFIRMED$") as error:
+                    demo.control(dict(action="exit", exit_id=paused["exit_id"], qty=part))
+            replay.assert_called_once()
+            point = replay.call_args.args[1]
+            assert point["at"] == minute + ":01.000Z" and point["signal"] == dict(action="HOLD", qty=0)
+            cause = error.value.__cause__
+            assert isinstance(cause, ValueError) and str(cause) == "CLOCK_REGRESSED"
+        after, reread, postings = committed_opening(path)
+        assert after["status"] == "REVIEW" and "exit_id" not in after
+        assert after["orders"] == [order] and after["quotes"] == before["quotes"]
+        assert reread == ledger and postings == journal
 
 
 @pytest.mark.parametrize("change", [dict(route="US-C"), dict(route="HK-P"), dict(model="cloud"),
