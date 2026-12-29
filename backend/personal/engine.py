@@ -53,6 +53,14 @@ def position(snapshot, tick):
     return account, cost, loss
 
 
+def stop_reached(snapshot, tick, config):
+    price = tick.get("price_minor")
+    require(tick["route"] == config["route"] and type(price) is int and price > 0
+            and (tick["route"] != "HK-S" or price % 5 == 0), "INVALID_QUOTE")
+    _, cost, loss = position(snapshot, tick)
+    return cost > 0 and loss * 10000 >= config["stop_loss_bps"] * cost
+
+
 class Engine:
     def __init__(self, path):
         path = Path(path)
@@ -66,7 +74,8 @@ class Engine:
                 if new:
                     book.initialize(self.db)
                     self.db.execute("CREATE TABLE demo(id INTEGER PRIMARY KEY CHECK(id=1), body BLOB, seal TEXT)")
-                    self._save(dict(status="PAUSED", config=DEFAULT, orders=[], quotes=[], logs=[]))
+                    self._save(dict(status="PAUSED", config=DEFAULT, orders=[], quotes=[], logs=[],
+                                    valuation_invalid=False, stop_reason=None))
                 else:
                     self._recover()
         except BaseException:
@@ -114,6 +123,18 @@ class Engine:
             if not pending:
                 require(s["quotes"][:1] == [tick], "CURSOR_MISMATCH")
         require(fills == snapshot["fills"], "LEDGER_MISMATCH")
+        # Older REVIEW records have no durable valuation flag. Their bounded
+        # log cannot prove the last mark is still usable for an open position.
+        if "valuation_invalid" not in s:
+            s["valuation_invalid"] = s["status"] == "REVIEW" and bool(fills)
+        require(type(s["valuation_invalid"]) is bool and
+                (not s["valuation_invalid"] or (s["status"] == "REVIEW" and bool(fills))),
+                "VALUATION_STATE_MISMATCH")
+        if s["status"] != "STOPPED":
+            s["stop_reason"] = None
+        elif "stop_reason" not in s:
+            s["stop_reason"] = next((entry["code"] for entry in reversed(s["logs"])
+                                     if entry["code"] in ("STOP_LOSS", "STOP")), None)
         quotes = [json.loads(raw) for raw, in self.db.execute(
             "SELECT original FROM core_journal WHERE kind='MARK' ORDER BY seq")]
         require(quotes == s["quotes"], "CURSOR_MISMATCH")
@@ -134,6 +155,11 @@ class Engine:
         s = self._load()
         s.pop("opening_quote", None)
         snap = book.snapshot(self.db)
+        # One opening, one strategy and one market per file. Preserve the
+        # journal and the last verified quote, mask only price-dependent values.
+        if s["valuation_invalid"]:
+            for metric in snap["metrics"]:
+                metric.update(net_minor=None, return_bps=None, max_drawdown_bps=None)
         for a in snap["accounts"]:
             a["reserved_minor"] = sum(r.get("state", {}).get("reserved", 0)
                                       for r in s["orders"] if r["currency"] == a["currency"])
@@ -141,6 +167,18 @@ class Engine:
         s["orders"] = [{k: r[k] for k in visible} for r in s["orders"]]
         return dict(s, **snap, environment=SCOPE[0], account_id=SCOPE[1],
                     allowed_actions=list(ACTIONS[s["status"]]), live_enabled=False, allow_options=False)
+
+    def _resume(self, s):
+        require(not s["valuation_invalid"], "INVALID_QUOTE")
+        snapshot = book.snapshot(self.db)
+        if snapshot["fills"]:
+            last = self.db.execute("SELECT original FROM core_journal WHERE kind='MARK' "
+                                   "ORDER BY seq DESC LIMIT 1").fetchone()
+            require(last and s["quotes"] and json.loads(last[0]) == s["quotes"][-1], "CURSOR_MISMATCH")
+            if stop_reached(snapshot, s["quotes"][-1], s["config"]):
+                s.update(status="STOPPED", stop_reason="STOP_LOSS")
+                return
+        s["status"] = "RUNNING"
 
     def control(self, request):
         require(type(request) is dict, "INVALID_CONTROL")
@@ -158,8 +196,13 @@ class Engine:
                 s["config"] = config
             else:
                 require(set(request) == {"action"}, "INVALID_CONTROL")
-                s["status"] = {"start": "RUNNING", "pause": "PAUSED", "stop": "STOPPED"}[action]
-            record(s, action.upper())
+                if action == "start":
+                    self._resume(s)
+                elif action == "stop":
+                    s.update(status="STOPPED", stop_reason="STOP")
+                else:
+                    s["status"] = "PAUSED"
+            record(s, s["stop_reason"] or action.upper())
             self._save(s)
         return self.state()
 
@@ -219,8 +262,11 @@ class Engine:
     def _halt(self, exc):
         with self._write():
             s = self._load()
-            s["status"] = "REVIEW"
+            s.update(status="REVIEW", stop_reason=None)
             code = str(exc)
+            if isinstance(exc, ValueError) and code == "INVALID_QUOTE" and any(
+                    row["status"] == "FILLED" for row in s["orders"]):
+                s["valuation_invalid"] = True
             record(s, code if code.isascii() and code.isidentifier() and code.isupper() else "REVIEW")
             self._save(s)
 
@@ -246,13 +292,12 @@ class Engine:
                 self._save(s)
                 return
             signal = point["signal"]
-            tick = dict(route=route, at=point["at"], price_minor=point["price_minor"])
+            tick = dict(route=route, at=point["at"], price_minor=point.get("price_minor"))
             require(type(signal) is dict and set(signal) == {"action", "qty"}
                     and type(signal["qty"]) is int and (signal == dict(action="HOLD", qty=0)
                     or (index == 0 and signal == dict(action="BUY", qty=cfg["qty"]))), "INVALID_SIGNAL")
-            _, cost, loss = position(book.snapshot(self.db), tick)
-            if cost and loss * 10000 >= cfg["stop_loss_bps"] * cost:
-                s["status"] = "STOPPED"
+            if stop_reached(book.snapshot(self.db), tick, cfg):
+                s.update(status="STOPPED", stop_reason="STOP_LOSS")
                 self._mark(s, tick, "STOP_LOSS")
                 self._save(s)
                 return

@@ -24,6 +24,7 @@ python -B -m backend.personal --db /work/demo.sqlite3
 
 - 美股和港股用独立新文件。港股选 HK-S、200 股，100 股一手。每个文件首帧后锁定市场，持仓后不能放宽止损。仅首帧可买，后续行情持续估值。阈值 102 基点时首帧为 HOLD。异常信号停在 REVIEW，不出单。
 - 暂停保留游标。急停经服务端确认后锁定。止损按持仓成本与现价比较，达到阈值即持久停机，保留当帧估值。原模拟器只支持买入，未卖出平仓。关闭页面不会自动停机，先暂停或急停并核实返回。
+- 持仓恢复运行前按最后已核且未失效的估值复核止损线。命中时 start 的响应直接为 STOPPED，先于下一帧或回放结束。快照顶层 `stop_reason` 取 `STOP_LOSS`（止损）或 `STOP`（手动急停），无停机原因时为 `null`。停机后仍持仓，估值停止，阈值不保证损失上限。
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
 
@@ -31,6 +32,8 @@ python -B -m backend.personal --db /work/demo.sqlite3
 
 - [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
 - [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
+- 两个成功快照均在 `accounts[]` 分列总现金 `cash_minor`、其中预留 `reserved_minor` 和股数 `shares`。未决保留原预留，不重复扣减现金。持仓后遇 `INVALID_QUOTE`，`valuation_invalid=true` 与 REVIEW 同笔保存。`metrics[]` 的 `net_minor`、`return_bps`、`max_drawdown_bps` 均为 `null`，已付 `fees_minor` 保留。零值仍为数值 0。只展示 `quotes[]` 中截至原 `at` 的已核报价，不用日志时间生成 MARK，不推进游标。重启不恢复旧估值。
+- 对没有失效标记的旧版库，持仓且处于 REVIEW 时保守地将估值视为未知。旧 STOPPED 仅在留存日志可辨认时回填停机原因。新记录独立保存原因和失效标记。
 - [Console](../../apps/web/personal/README.md) 接落库读口。以下是下标 3 触发 500 bp 停机时的**手算预期**。
 
 |市场|持仓|现金|净盈亏|收益率|费用|胜率|最大回撤|
@@ -45,6 +48,6 @@ python -B -m pytest -q -p no:cacheprovider tests/personal/test_demo.py tests/bac
 (cd apps/web && node --test personal/state.test.mjs)
 ```
 
-[验收节点](../../tests/personal/test_demo.py) 覆盖限额、仓位、费用余量、异常信号、止损、急停、丢 ACK、重复回调、重启两种停点、账本缺行和本地控制接口。重启对照用进程内分段退出和同库重开，无法证明断电持久性、共同回退或外部监护。页面仍需独立实测。
+[验收节点](../../tests/personal/test_demo.py) 覆盖限额、仓位、费用余量、异常信号、持仓后坏价、末帧收紧止损、急停、丢 ACK、重复回调、READY / ATTEMPTED / CONFIRMED 重启、账本缺行和本地控制接口。重启对照用进程内分段退出和同库重开，无法证明断电持久性、共同回退或外部监护。页面仍需独立实测。
 
 回退先停止模拟、保全原库和日志并核清未决，再撤下本入口及对应模块增量，恢复原版。禁止用旧入口写本版专用库。风险边界见 [ADR 0005](../../docs/adr/0005-personal-simulator.md)。

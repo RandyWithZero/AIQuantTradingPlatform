@@ -1,9 +1,11 @@
 """Approved, isolated, local-only integration suite. No external services."""
 from contextlib import closing
+from dataclasses import replace
 from functools import partial
 
 import pytest
 
+from backend.backtest import personal as feed
 from backend.personal import engine
 from backend.personal.engine import DEFAULT, Engine
 
@@ -31,6 +33,7 @@ def test_open_mark_and_stop(tmp_path, route, qty, currency, cash, net, rate, dra
         demo.tick()
         state = demo.state()
         assert state["status"] == "STOPPED" and state["logs"][-1]["code"] == "STOP_LOSS"
+        assert state["stop_reason"] == "STOP_LOSS"
         assert len(state["quotes"]) == 4
         row, = demo._load()["orders"]
         assert row["status"] == "FILLED" and row["state"]["reserved"] == 0
@@ -44,6 +47,69 @@ def test_open_mark_and_stop(tmp_path, route, qty, currency, cash, net, rate, dra
                                          win_rate_bps=None)]
         demo.tick()
         assert demo.state() == state
+
+
+@pytest.mark.parametrize("route,qty,bad_price", [("US-S", 10, None), ("HK-S", 200, 2001)])
+def test_bad_quote_after_buy_survives_restart(tmp_path, monkeypatch, route, qty, bad_price):
+    path = tmp_path / "demo.db"
+
+    def check_invalid(demo):
+        state = demo.state()
+        assert state["status"] == "REVIEW" and state["allowed_actions"] == []
+        assert state["valuation_invalid"] is True
+        assert state["metrics"] == [dict(before["metrics"][0], net_minor=None, return_bps=None,
+                                         max_drawdown_bps=None)]
+        for field in ("accounts", "fills", "orders", "quotes"):
+            assert state[field] == before[field]
+        assert demo.db.execute("SELECT revision,head FROM core_book").fetchone() == journal
+        assert demo._load()["orders"] == original
+
+    with closing(Engine(path)) as demo:
+        start(demo, route=route, qty=qty)
+        demo.tick()
+        before = demo.state()
+        original = demo._load()["orders"]
+        journal = demo.db.execute("SELECT revision,head FROM core_book").fetchone()
+        assert len(before["quotes"]) == len(before["fills"]) == 1
+        assert not before["valuation_invalid"]
+        assert before["metrics"][0]["net_minor"] == -100
+        assert before["metrics"][0]["fees_minor"] == 100
+        tape = feed._TAPES[route]
+        with monkeypatch.context() as patch:
+            patch.setitem(feed._TAPES, route, replace(tape, prices=(tape.prices[0], bad_price)))
+            with pytest.raises(ValueError, match="^INVALID_QUOTE$"):
+                demo.tick()
+        assert demo.state()["logs"][-1]["code"] == "INVALID_QUOTE"
+        check_invalid(demo)
+    # Even with valid prices available again, restart cannot advance or revalue.
+    with closing(Engine(path)) as demo:
+        demo.tick()
+        with pytest.raises(ValueError, match="CONTROL_DENIED"):
+            demo.control(dict(action="start"))
+        check_invalid(demo)
+
+
+def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
+    path = tmp_path / "demo.db"
+    with closing(Engine(path)) as demo:
+        start(demo, stop_loss_bps=700)
+        for _ in range(5):
+            demo.tick()
+        before = demo.control({"action": "pause"})
+        assert len(before["quotes"]) == 5 and before["quotes"][-1]["price_minor"] == 940
+        assert before["fills"][0]["price_minor"] == 1000
+        demo.control(dict(action="configure", config=dict(DEFAULT, stop_loss_bps=500)))
+        monkeypatch.setattr(engine, "frame", lambda *args: pytest.fail("read past last mark"))
+        stopped = demo.control({"action": "start"})
+        assert stopped["logs"][-1]["code"] == "STOP_LOSS"
+        demo.tick()
+        assert demo.state() == stopped
+    with closing(Engine(path)) as demo:
+        for state in (stopped, demo.state()):
+            assert state["status"] == "STOPPED" and state["allowed_actions"] == []
+            assert state["stop_reason"] == "STOP_LOSS" and state["valuation_invalid"] is False
+            for key in ("orders", "fills", "quotes", "metrics", "accounts"):
+                assert state[key] == before[key]
 
 
 @pytest.mark.parametrize("changes", [dict(max_shares=9), dict(max_order_minor=9999),
@@ -73,6 +139,7 @@ def test_pause_and_latched_stop(tmp_path):
         assert not demo.state()["orders"]
     with closing(Engine(path)) as demo:
         assert demo.state()["allowed_actions"] == []
+        assert demo.state()["stop_reason"] == "STOP"
         with pytest.raises(ValueError, match="CONTROL_DENIED"):
             demo.control({"action": "start"})
         demo.tick()
@@ -101,9 +168,11 @@ def test_lost_ack_duplicate_and_restart(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="CALLBACK_MISMATCH"):
             demo.redeliver(row["order_id"], b"{}")
         assert demo.state()["status"] == "REVIEW" and demo.state()["fills"] == before["fills"]
+        assert demo.state()["valuation_invalid"] is False
+        assert demo.state()["metrics"] == before["metrics"]
 
 
-@pytest.mark.parametrize("cut", ["attempt", "confirmation"])
+@pytest.mark.parametrize("cut", ["ready", "attempt", "confirmation"])
 def test_restart_never_resends(tmp_path, monkeypatch, cut):
     path = tmp_path / "demo.db"
 
@@ -112,7 +181,9 @@ def test_restart_never_resends(tmp_path, monkeypatch, cut):
 
     with closing(Engine(path)) as demo, monkeypatch.context() as patch:
         start(demo)
-        if cut == "attempt":
+        if cut == "ready":
+            patch.setattr(engine.Simulator, "claim", interrupted)
+        elif cut == "attempt":
             patch.setattr(engine.Simulator, "execute", interrupted)
         else:
             patch.setattr(demo, "_book", interrupted)
@@ -120,15 +191,24 @@ def test_restart_never_resends(tmp_path, monkeypatch, cut):
             demo.tick()
         assert not demo.state()["fills"]
         assert sum(a["reserved_minor"] for a in demo.state()["accounts"]) == 10000
+        original, = demo._load()["orders"]
+        if cut == "ready":
+            assert "attempt" not in original and "consumption" not in original
     monkeypatch.setattr(engine, "Simulator", interrupted)
     for _ in range(2):
         with closing(Engine(path)) as demo:
             demo.tick()
             state = demo.state()
-            if cut == "attempt":
+            if cut in ("ready", "attempt"):
                 assert state["status"] == "REVIEW" and not state["fills"]
-                assert state["orders"][0]["status"] == "ATTEMPTED"
-                assert sum(a["reserved_minor"] for a in state["accounts"]) == 10000
+                assert state["orders"][0]["status"] == ("READY" if cut == "ready" else "ATTEMPTED")
+                assert demo._load()["orders"] == [original] and not state["quotes"]
+                assert state["allowed_actions"] == [] and state["stop_reason"] is None
+                assert state["valuation_invalid"] is False and not state["metrics"]
+                assert state["accounts"] == [
+                    dict(currency="USD", cash_minor=1000000, shares=0, reserved_minor=10000),
+                    dict(currency="HKD", cash_minor=1000000, shares=0, reserved_minor=0),
+                ]
             else:
                 assert state["status"] == "PAUSED" and len(state["fills"]) == 1
                 assert state["orders"][0]["status"] == "FILLED" and len(state["quotes"]) == 1
