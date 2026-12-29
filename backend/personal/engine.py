@@ -346,7 +346,12 @@ class Engine:
                 self._halt(exc)
                 raise ExitUnconfirmed("EXIT_UNCONFIRMED") from exc
             raise
-        return self.state()
+        # All writes have committed. A missing reply must neither rewrite the
+        # outcome (including STOP_LOSS) nor be reported as a denied request.
+        try:
+            return self.state()
+        except Exception as exc:
+            raise ExitUnconfirmed("EXIT_UNCONFIRMED") from exc
 
     def _read(self, key, ref):
         s = self._load()

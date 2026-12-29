@@ -1,5 +1,7 @@
 """Approved, isolated, local-only integration suite. No external services."""
-from contextlib import closing, contextmanager
+import json
+import sqlite3
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from functools import partial
 
@@ -278,10 +280,8 @@ def test_existing_database_is_not_reset(tmp_path):
 
 @contextmanager
 def desk(tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
     from http.client import HTTPConnection
     from http.server import HTTPServer
-    import json
 
     from backend.personal.__main__ import AUTHORITY, HOST, ORIGIN, Desk
 
@@ -289,18 +289,22 @@ def desk(tmp_path):
         server.engine = demo
         server.timeout = 3
 
-        def request(method, path, data, origin):
+        def exchange(method, path, data=None, origin=ORIGIN, *, following=None):
             headers = {"Host": AUTHORITY, "Origin": origin, "Content-Type": "application/json"}
-            with closing(HTTPConnection(*server.server_address, timeout=3)) as conn:
-                conn.request(method, path, None if data is None else json.dumps(data), headers)
-                response = conn.getresponse()
-                return response.status, json.loads(response.read())
-
-        def exchange(method, path, data=None, origin=ORIGIN):
-            with ThreadPoolExecutor(max_workers=1) as client:
-                result = client.submit(request, method, path, data, origin)
-                server.handle_request()
-                return result.result()
+            with ExitStack() as stack:
+                # Queue both requests on separate connections before the serial
+                # desk handles either. The second client never sees the first reply.
+                clients = []
+                for body in ([data] if following is None else [data, following]):
+                    conn = stack.enter_context(closing(HTTPConnection(*server.server_address, timeout=3)))
+                    conn.request(method, path, None if body is None else json.dumps(body), headers)
+                    clients.append(conn)
+                replies = []
+                for conn in clients:
+                    server.handle_request()
+                    response = conn.getresponse()
+                    replies.append((response.status, json.loads(response.read())))
+                return replies[0] if following is None else replies
 
         yield demo, exchange
 
@@ -347,3 +351,142 @@ def test_http_explicit_exit(tmp_path, monkeypatch):
         code, review = exchange("GET", "/api/state")
         assert code == 200 and review["status"] == "REVIEW" and review["allowed_actions"] == []
         assert review["accounts"][0]["reserved_shares"] == 6 and review["fills"] == reduced["fills"]
+
+
+def paused_exit(demo, exchange):
+    assert exchange("POST", "/api/control", {"action": "start"})[0] == 200
+    demo.tick()
+    code, s = exchange("POST", "/api/control", {"action": "pause"})
+    assert code == 200 and s["status"] == "PAUSED" and "exit" in s["allowed_actions"]
+    assert s["accounts"][0] == dict(currency="USD", shares=10, reserved_shares=0,
+                                    cash_minor=989900, reserved_minor=0)
+    assert s["metrics"][0]["fees_minor"] == 100
+    return {"action": "exit", "exit_id": s["exit_id"], "qty": 4}
+
+
+@pytest.fixture
+def exit_matches(monkeypatch):
+    matches = []
+    execute = engine.exits.execute
+
+    def count_match(row, cash):
+        matches.append(row["exit_id"])
+        return execute(row, cash)
+
+    monkeypatch.setattr(engine.exits, "execute", count_match)
+    return matches
+
+
+def check_sale(s, exit_id):
+    buy, sale = s["orders"]
+    assert buy["status"] == sale["status"] == "FILLED"
+    assert (sale["side"], sale["exit_id"], sale["qty"]) == ("SELL", exit_id, 4)
+    opening, fill = s["fills"]
+    assert (opening["order_id"], opening["qty"], opening["fee_minor"]) == (buy["order_id"], 10, 100)
+    assert (fill["side"], fill["order_id"], fill["currency"]) == ("SELL", sale["order_id"], "USD")
+    assert (fill["qty"], fill["price_minor"], fill["fee_minor"]) == (4, 1018, 100)
+    proceeds = fill["qty"] * fill["price_minor"] - fill["fee_minor"]
+    assert s["accounts"][0]["cash_minor"] == 989900 + proceeds == 993872
+    assert s["accounts"][0] == dict(currency="USD", shares=6, reserved_shares=0,
+                                    cash_minor=993872, reserved_minor=0)
+    metric, = s["metrics"]
+    assert (metric["strategy"], metric["currency"]) == ("demo", "USD")
+    assert metric["fees_minor"] == opening["fee_minor"] + fill["fee_minor"] == 200
+    return fill
+
+
+def committed_sale(path, exit_id):
+    # A new reader must see the SELL before the HTTP reply can be lost.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.execute("BEGIN")
+        body, seal = reader.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
+        oms = json.loads(body)
+        assert engine.digest(oms) == seal
+        opening, sale = oms["orders"]
+        assert opening["qty"] == 10 and opening["status"] == "FILLED"
+        assert (sale["exit_id"], sale["side"], sale["status"]) == (exit_id, "SELL", "FILLED")
+        assert sale["qty"] == 4 and sale["reserved_shares"] == 0
+        ledger = engine.book.snapshot(reader)
+        assert ledger["accounts"][0] == dict(currency="USD", cash_minor=993872, shares=6)
+        assert ledger["metrics"][0]["fees_minor"] == 200
+        (raw,), = reader.execute("SELECT original FROM core_journal WHERE kind='SELL'")
+        fill = json.loads(raw)
+        assert fill == ledger["fills"][1] == engine.exits.verified_fill(sale)
+        assert len(ledger["fills"]) == 2
+        head = reader.execute("SELECT revision,head FROM core_book").fetchone()
+        return sale, fill, head
+
+
+def test_http_exit_committed_read_failure(tmp_path, monkeypatch, exit_matches):
+    path = tmp_path / "demo.db"
+    first = ValueError("READBACK_LOST")
+    errors, reads = [], []
+    with desk(tmp_path) as (demo, exchange):
+        command = paused_exit(demo, exchange)
+        token = command["exit_id"]
+        snapshot, control = engine.book.snapshot, demo.control
+
+        def lose_first_read(db):
+            if db is demo.db and not db.in_transaction:
+                reads.append((committed_sale(path, token), db.total_changes))
+                if len(reads) == 1:
+                    raise first
+            return snapshot(db)
+
+        def observed_control(request):
+            try:
+                return control(request)
+            except engine.ExitUnconfirmed as exc:
+                errors.append(exc.__cause__)
+                raise
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.book, "snapshot", lose_first_read)
+            patch.setattr(demo, "control", observed_control)
+            assert exchange("POST", "/api/control", command) == (503, {"error": "EXIT_UNCONFIRMED"})
+        assert len(errors) == 1 and errors[0] is first
+        (evidence, changes), = reads
+        assert exit_matches == [token]
+        # Resolve the original ID via GET only. No second control, write or match.
+        assert demo.db.total_changes == changes
+        code, recovered = exchange("GET", "/api/state")
+        assert code == 200 and recovered["status"] == "PAUSED"
+        assert check_sale(recovered, token) == evidence[1]
+        assert demo.db.total_changes == changes
+        assert committed_sale(path, token) == evidence
+
+    with desk(tmp_path) as (reopened, exchange):
+        changes = reopened.db.total_changes
+        code, state = exchange("GET", "/api/state")
+        assert code == 200 and state["logs"][-1]["code"] == "RECONCILED"
+        assert check_sale(state, token) == evidence[1]
+        assert reopened.db.total_changes == changes
+        assert committed_sale(path, token) == evidence
+        assert exit_matches == [token]
+
+
+@pytest.mark.parametrize("first", ["stop", "exit"])
+def test_http_stop_exit_order(tmp_path, first, exit_matches):
+    with desk(tmp_path) as (demo, exchange):
+        command = paused_exit(demo, exchange)
+        stop = {"action": "stop"}
+        queued = (stop, command) if first == "stop" else (command, stop)
+        a, b = exchange("POST", "/api/control", queued[0], following=queued[1])
+        stopped, result = (a, b) if first == "stop" else (b, a)
+        code, state = stopped
+        assert code == 200 and (state["status"], state["stop_reason"]) == ("STOPPED", "STOP")
+        assert state["allowed_actions"] == []
+        if first == "stop":
+            assert result == (400, {"error": "CONTROL_DENIED"})
+            assert len(state["orders"]) == len(state["fills"]) == 1
+            assert state["accounts"][0] == dict(currency="USD", shares=10, reserved_shares=0,
+                                                 cash_minor=989900, reserved_minor=0)
+            assert state["metrics"][0]["fees_minor"] == 100
+        else:
+            assert result[0] == 200 and result[1]["status"] == "PAUSED"
+            token = command["exit_id"]
+            assert check_sale(result[1], token) == check_sale(state, token)
+            assert committed_sale(tmp_path / "demo.db", token)[1] == state["fills"][1]
+        demo.tick()
+        assert exchange("GET", "/api/state") == stopped
+        assert exit_matches == ([] if first == "stop" else [command["exit_id"]])

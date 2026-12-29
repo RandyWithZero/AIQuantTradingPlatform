@@ -14,6 +14,10 @@
 
 orders[].side 为 BUY 或 SELL，旧 fills 无 side 按 BUY，SELL 成交沿原九字段加 side="SELL"，qty 为正股数。Core 同连接 post(db, fill)、snapshot(db)、mark(db, quote)，沿用原币整数分。metrics 新增 realized_minor、closed_trades，未闭合 win_rate_bps 为 null。accounts[].shares 含未决卖出冻结股，reserved_shares 另列，不重复扣减。
 
+退出已受理后，若写入已提交但响应快照读取失败，返回 HTTP 503 和 `EXIT_UNCONFIRMED`。保留首错异常链，不重读、不改写已提交状态。客户端只用 GET /api/state 按原 orders[].exit_id 对单，不能拿新快照顶层编号重发。按原币分复核卖前现金加成交净入款及累计费用。10 股卖 4 股的美股例中，现金应从 989900 增至 993872，费用从 100 增至 200，余 6 股、冻结 0。
+
+获准后定向核 `tests/personal/test_demo.py::test_http_exit_committed_read_failure` 和 `test_http_stop_exit_order[stop]`、`test_http_stop_exit_order[exit]`。两个请求分别排入本地串行服务，先处理 STOP 则退出在受理前被拒，先处理退出则 STOP 保留余仓。测试使用回环临时端口、同库关闭重开和独立只读连接，未覆盖断电或并行写者。
+
 ## 执行边界
 
 继续由原策略 frame 生成行情，只有 HOLD 后续帧可承接显式退出。当前或下一帧已触发止损时优先停机。原 market-v2 的 Order.screen_at、StockIssuer 和源账仅支持 BUY，禁止以买单伪装卖单。减仓仅复用本仓 micro.estimate 的合成卖出撮合公式，按下一帧价格减两个最小价位，费用每单 100 原币分。禁止消费离线回测的成交或账户。另审此本地边界，不宣称 SIM-03 支持 SELL。
