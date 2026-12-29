@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Export from local objects only, without checking out or merging other branches.
+# Classic and comparison need only a clean copy of this revision.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 profile=classic
@@ -12,11 +12,12 @@ elif [[ ${1:-} == --comparison-only ]]; then
 fi
 test "$#" = 1
 out=${1:?new staging directory required}
-if [[ $profile == comparison ]]; then
-  mkdir -- "$out"
-  git archive HEAD apps/web/report_hub/{compare.sh,compare_regression.py,compare-cli.mjs,compare.mjs,replay_rows.py,summary.py,replay.sha256,overnight} \
-    | tar -xf - -C "$out"
+if [[ $profile != costs ]]; then
+  python -I -B -S apps/web/report_hub/stage.py "$profile" "$out"
   (cd "$out/apps/web/report_hub" && sha256sum -c replay.sha256)
+  if [[ $profile == classic ]]; then
+    (cd "$out" && sha256sum -c apps/web/report_hub/{day,sessions,replay}.sha256)
+  fi
   exit 0
 fi
 
