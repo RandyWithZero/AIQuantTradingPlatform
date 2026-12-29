@@ -639,6 +639,55 @@ def test_bilingual_desk_contract(tmp_path):
         assert exchange("POST", "/api/control", dict(action="start"))[0] == 400
 
 
+def test_broker_reports_fail_closed(tmp_path, monkeypatch):
+    from backend.personal import broker_view
+
+    endpoint = "/api/broker-reports"
+    unavailable = (503, {"error": "BROKER_REPORTS_UNAVAILABLE"})
+    convert = broker_view.convert_option
+    seen = []
+
+    def wrong_currency(source, raw, *, route, context):
+        seen.append((source, route))
+        if (source, route) == ("TIGER", "HK-P"):
+            packet = json.loads(raw)
+            packet["instrument"]["currency"] = "USD"
+            raw = engine.encode(packet)
+        return convert(source, raw, route=route, context=context)
+
+    with desk(tmp_path) as (demo, exchange):
+        start(demo)
+        demo.tick()
+        before = demo.control({"action": "pause"})
+        assert len(before["fills"]) == 1
+        statements = []
+        with ExitStack() as stack:
+            demo.db.set_trace_callback(statements.append)
+            stack.callback(demo.db.set_trace_callback, None)
+            calls = [stack.enter_context(patch.object(obj, name, autospec=True, side_effect=getattr(obj, name)))
+                     for obj, name in ((broker.Source, "submit"), (broker.Source, "match"),
+                                       (engine.exits, "execute"), (engine.book, "post"))]
+            read = stack.enter_context(patch.object(broker_view, "broker_reports", wraps=broker_view.broker_reports))
+            assert exchange("GET", endpoint, origin="null") == (403, {})
+            assert exchange("GET", endpoint, {"source": "IBKR"}) == (400, {})
+            read.assert_not_called()
+            status, reports = exchange("GET", endpoint)
+            assert status == 200 and [s["source"] for s in reports["sources"]] == ["IBKR", "TIGER"]
+            read.assert_called_once_with()
+            with monkeypatch.context() as broken:
+                broken.setattr(broker_view, "convert_option", wrong_currency)
+                assert exchange("GET", endpoint) == unavailable
+                assert seen == [(s, r) for s in ("IBKR", "TIGER") for r in ("US-C", "US-P", "HK-C", "HK-P")]
+            with monkeypatch.context() as missing:
+                missing.setattr(broker_view, "_OPTION_PLAN", tmp_path / "absent.json")
+                assert exchange("GET", endpoint) == unavailable
+            assert read.call_count == 3
+            for call in calls:
+                call.assert_not_called()
+        assert statements == []
+        assert demo.state() == before
+
+
 def test_http_explicit_exit(tmp_path, monkeypatch):
     with desk(tmp_path) as (demo, exchange):
         def control(action, **params):

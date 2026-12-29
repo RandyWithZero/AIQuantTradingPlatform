@@ -51,6 +51,16 @@ class Desk(BaseHTTPRequestHandler):
             return self._send(403, {})
         if self.path == "/api/state":
             return self._send(200, self.server.engine.state())
+        if self.path == "/api/broker-reports":
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, {})
+            from .broker_view import broker_reports
+
+            try:
+                reports = broker_reports()
+            except ValueError:
+                return self._send(503, {"error": "BROKER_REPORTS_UNAVAILABLE"})
+            return self._send(200, reports)
         if self.path not in ASSETS or not self.server.assets:
             return self._send(404, {})
         name, mime = ASSETS[self.path]

@@ -18,7 +18,7 @@ python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 
 首次用 `--db-mode new` 独占创建，已有文件即停。原进程退出、核实原库后用 `python -B -m backend.personal --db /work/demo.sqlite3 --db-mode existing`，缺库、空库或对账失败即停。两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径，不补建或切换模式。旧调用省略 `--db-mode` 时仍按路径是否存在选择，不能据此保证只重开。外层须核对原库身份、持续独占目录并投送同版产物。
 
-同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、GET /api/broker-reports、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -29,6 +29,16 @@ python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
 - 持仓恢复运行前按最后已核且未失效的估值复核止损线。命中时 start 的响应直接为 STOPPED，先于下一帧或回放结束。快照顶层 `stop_reason` 取 `STOP_LOSS`（止损）或 `STOP`（手动急停），无停机原因时为 `null`。停机后仍持仓，估值停止，阈值不保证损失上限。
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
+
+## 两来源合成回报
+
+在工作台选择「合成回报」→「读取样本」。同源无参 `GET /api/broker-reports` 一次返回 [IBKR 和 TIGER 两套本地固定样本](broker_reports.md#工作台只读字段)。页面切源、换语只使用本次结果。请求不接受来源选择或上传。读取或转换失败返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`，页面清除两份旧值。期权仅列合约条款和张数，交易保持禁用。回报独立于模拟账户、费用和策略盈亏。
+
+获准后从仓库根串行运行以下专项。首项在已有持仓的临时回环服务上核读口失败、当前引擎连接的 SQL 与交易入口调用。第二项独占 8765，启动 API 子进程，在暂停新库核实两来源各六行，独立只读连接复核订单、账头、流水和提交变化。自动步进与常规状态轮询另计。双语宽窄屏步骤见[页面说明](../../apps/web/personal/README.md#合成券商回报)。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_broker_reports_fail_closed tests/personal/test_http.py::test_http_broker_reports_isolated
+```
 
 ## 首帧报价时效
 

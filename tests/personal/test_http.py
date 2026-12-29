@@ -294,6 +294,45 @@ def test_http_stop_before_opening(tmp_path):
     durable(path, stopped)
 
 
+def test_http_broker_reports_isolated(tmp_path):
+    path = tmp_path / "reports.sqlite3"
+    endpoint = "/api/broker-reports"
+    stocks = [
+        dict(contract_id="US-S", instrument_id="SYNTH", currency="USD",
+             filled_shares=10, position_shares=17, fee_minor=125),
+        dict(contract_id="HK-S", instrument_id="HK_SYNTH", currency="HKD",
+             filled_shares=200, position_shares=300, fee_minor=230),
+    ]
+    options = [
+        dict(contract_id=route, instrument_id=instrument, currency=currency, contracts=qty,
+             multiplier=multiplier, shares_per_contract=shares, deliverable_shares=total,
+             status="OPTIONS_DISABLED")
+        for route, instrument, currency, qty, multiplier, shares, total in (
+            ("US-C", "SYNTH-C10", "USD", 1, 100, 100, 100),
+            ("US-P", "SYNTH-P12A", "USD", 3, 37, 75, 225),
+            ("HK-C", "HK_SYNTH-C20", "HKD", 2, 50, 50, 100),
+            ("HK-P", "HK_SYNTH-P18A", "HKD", 3, 40, 60, 180),
+        )
+    ]
+    with service(path, "new"), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+        before = exchange()
+        assert before["status"] == "PAUSED"
+        assert all(before[k] == [] for k in ("orders", "quotes", "fills", "metrics"))
+        version = observer.execute("PRAGMA data_version").fetchone()
+        original = durable(path, before)
+        reports = exchange(path=endpoint)
+        expected = dict(synthetic=True, connected=False, live_enabled=False, allow_options=False,
+                        sources=[dict(source=source, stocks=stocks, options=options)
+                                 for source in ("IBKR", "TIGER")])
+        # Distinguish JSON flags from numeric 0/1, including one-contract quantities.
+        assert json.dumps(reports, sort_keys=True) == json.dumps(expected, sort_keys=True)
+        assert exchange(path=endpoint + "?source=IBKR", expected=404) == {}
+        assert exchange({"action": "start"}, path=endpoint, expected=404) == {}
+        assert exchange() == before
+        assert durable(path, before) == original
+        assert observer.execute("PRAGMA data_version").fetchone() == version
+
+
 def test_http_offline_backtest_isolated(tmp_path):
     path = tmp_path / "separate.sqlite3"
     endpoint = "/api/backtest"
