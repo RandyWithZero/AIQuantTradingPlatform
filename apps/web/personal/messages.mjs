@@ -49,6 +49,7 @@ export const messages = {
   scope:['Unverified environment or permissions','环境或权限未核实'],
   reading:['Reading state','正在读取'],
   unavailable:['State unavailable','状态不可用'],
+  readDenied:['State read request denied','状态读取请求被拒'],
   refresh:['Refresh','刷新'],
   backtest:['Offline backtest','离线回测'],
   reports:['Sample reports','合成回报'],

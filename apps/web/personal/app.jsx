@@ -6,7 +6,7 @@ import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
-import {controller,controlNotice,request} from './control.mjs'
+import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
 function Configuration({data,t,disabled,save,dirty,setDirty}) {
@@ -104,7 +104,7 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t}) {
+function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
@@ -114,6 +114,7 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitChe
     COMPLETE:t('complete'), REVIEW:t('review'),
   }
   const receipt = controlNotice({action,outcome,reason},t)
+  const readFailure = readNotice(readError,t)
   const run = key => desk.update({action:key})
   const can = key => permitted(data,key) && (!exitPending || key === 'stop') &&
     (!pending || (key === 'stop' && action !== 'stop'))
@@ -130,6 +131,7 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitChe
         <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{t('start')}</button>
         <button disabled={!can('pause')} onClick={() => run('pause')}>{t('pause')}</button>
       </div>
+      {readFailure && <p role="status">{readFailure}</p>}
       {receipt && <p role="status">{receipt}</p>}
       {notice && <p role="status">{notice}</p>}
       {warning && <p className="position-warning" role="alert">{warning}</p>}

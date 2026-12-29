@@ -2,7 +2,7 @@ import {canApplyConfig,confirmed,permitted,readState,stopReason} from './state.m
 import {exitBasis,exitProblem,exitResult,reasonLabel} from './exit.mjs'
 
 export function controlNotice({action,outcome,reason},t) {
-  if (!outcome || (action === 'exit' && outcome === 'unknown')) return null
+  if (!action || !outcome || (action === 'exit' && outcome === 'unknown')) return null
   const labels = {
     start:t('start'),pause:t('pause'),stop:t('stop'),
     configure:t('apply'),exit:t('reduce'),
@@ -16,7 +16,13 @@ export function controlNotice({action,outcome,reason},t) {
     unknown:t('outcomeUnknown'),
     scope:t('scope'),
   }
-  return action ? labels[action]+' · '+results[outcome] : results[outcome]
+  return labels[action]+' · '+results[outcome]
+}
+
+export function readNotice(readError,t) {
+  if (readError === 'denied') return t('readDenied')
+  if (readError === 'scope') return t('scope')
+  return null
 }
 
 export async function request(command,signal) {
@@ -33,6 +39,7 @@ export async function request(command,signal) {
 // At most one current read. A newer action supersedes a poll; no action is retried.
 export function controller(send,paint) {
   let data = null
+  let readError = null
   let ticket = null
   let action = null
   let outcome = null
@@ -41,8 +48,12 @@ export function controller(send,paint) {
   let exitCheck = null
   const submitted = new Set()
   let visible = true
-  const render = () => paint({data,action,outcome,reason,exitCheck,busy:!!ticket,
+  const render = () => paint({data,readError,action,outcome,reason,exitCheck,busy:!!ticket,
     exitPending:!!unresolved,exitUsed:submitted.has(data?.exit_id)})
+  // A poll retires snapshot-specific notices, never decides an earlier POST.
+  function clearCompletedReceipt() {
+    if (['confirmed','halted','filled','rejected'].includes(outcome)) action = outcome = reason = null
+  }
   async function update(command) {
     if (!visible) return
     if (command) {
@@ -67,6 +78,7 @@ export function controller(send,paint) {
     ticket?.abort()
     const current = new AbortController()
     ticket = current
+    readError = null
     const timeout = setTimeout(() => current.abort(),5000)
     render()
     try {
@@ -90,22 +102,20 @@ export function controller(send,paint) {
         reason = result?.reason ?? null
       } else if (command?.action === 'start' && stopReason(data) === 'STOP_LOSS') outcome = 'halted'
       else if (command) outcome = confirmed(data,command) ? 'confirmed' : 'unknown'
-      else if (!action || ['confirmed','halted','filled','rejected'].includes(outcome)) {
-        action = null
-        outcome = null
-        reason = null
-      }
+      else clearCompletedReceipt()
     } catch (error) {
       if (ticket !== current) return
       data = null
       exitCheck = null
-      reason = null
-      // Clearing data reports the failed GET. It cannot decide an unacknowledged POST.
-      if (!command && outcome === 'unknown' && (action === 'exit' || action === 'stop')) return
-      if (command?.action === 'exit' && error?.message === 'denied') unresolved = null
-      if (!command && outcome !== 'unknown') action = null
-      outcome = error?.message === 'denied' ? 'denied' :
+      const failure = error?.message === 'denied' ? 'denied' :
         error?.message === 'scope' ? 'scope' : 'unknown'
+      if (!command) {
+        readError = failure
+        clearCompletedReceipt()
+        return
+      }
+      if (command.action === 'exit' && failure === 'denied') unresolved = null
+      outcome = failure
     } finally {
       clearTimeout(timeout)
       if (ticket === current) {
@@ -118,6 +128,7 @@ export function controller(send,paint) {
     visible = false
     ticket?.abort()
     ticket = data = null
+    readError = null
     exitCheck = null
     reason = null
     if (outcome === 'pending') outcome = 'unknown'

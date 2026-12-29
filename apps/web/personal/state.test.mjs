@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
-import {controller,controlNotice} from './control.mjs'
+import {controller,controlNotice,readNotice} from './control.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
@@ -577,7 +577,7 @@ test('missing sale receipt cannot resend, resume, or take credit for a different
   assert.deepEqual(sent,[sell])
 })
 
-function saleSequence(...frames) {
+function controlSequence(...frames) {
   const calls = []
   let latest
   const desk = controller(async command => {
@@ -590,7 +590,7 @@ function saleSequence(...frames) {
 }
 
 test('a recovered sale stays on its original ID and cannot settle a later sale',async () => {
-  const desk = saleSequence(pausedExit(),new Error('unknown'),partialExit(),partialExit(),
+  const desk = controlSequence(pausedExit(),new Error('unknown'),partialExit(),partialExit(),
     new Error('unknown'),partialExit())
   await desk.update()
   await desk.update(sell)
@@ -618,7 +618,7 @@ test('a denied GET cannot reject a lost sale and changing either ID clears the n
   for (const change of [d => {d.exit_id = 'third'},d => {d.orders[1].exit_id = 'unrelated'}]) {
     const changed = partialExit()
     change(changed)
-    const desk = saleSequence(pausedExit(),new Error('unknown'),new Error('denied'),partialExit(),changed)
+    const desk = controlSequence(pausedExit(),new Error('unknown'),new Error('denied'),partialExit(),changed)
     await desk.update()
     await desk.update(sell)
     await desk.update()
@@ -724,7 +724,7 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
   ]) {
     const lostStop = errors.length > 0
     const {terminal} = stopFrames(true)
-    const desk = saleSequence(pausedExit(),new Error('unknown'),pausedExit(),
+    const desk = controlSequence(pausedExit(),new Error('unknown'),pausedExit(),
       ...errors.map(code => new Error(code)),terminal)
     await desk.update()
     await desk.update(sell)
@@ -744,6 +744,7 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
         assert.equal(denied.busy,false)
         assert.equal(denied.exitPending,true)
         assert.equal(denied.exitCheck,null)
+        checkReadNotice(denied,'denied')
         checkUnknownStop(denied)
         checkNotice(denied,null,null)
         for (const t of [zh,en])
@@ -759,6 +760,7 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
     assert.equal(latest.outcome,lostStop ? 'unknown' : 'confirmed')
     assert.equal(latest.reason,null)
     assert.equal(latest.data,terminal)
+    checkReadNotice(latest,null)
     if (lostStop) checkUnknownStop(latest)
     else {
       assert.equal(controlNotice(latest,zh),'紧急停止 · 已确认')
@@ -774,7 +776,7 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
 
 test('a direct stop rejection still belongs to the stop POST',async () => {
   const stop = {action:'stop'}
-  const desk = saleSequence(pausedExit(),new Error('denied'))
+  const desk = controlSequence(pausedExit(),new Error('denied'))
   await desk.update()
   await desk.update(stop)
   assert.equal(desk.latest.action,'stop')
@@ -886,7 +888,9 @@ test('missing or inconsistent reserves clear the account instead of showing zero
     assert.ok(latest.data)
     await desk.update()
     assert.equal(latest.data,null)
-    assert.equal(latest.outcome,'unknown')
+    assert.equal(latest.readError,'unknown')
+    assert.equal(latest.action,null)
+    assert.equal(latest.outcome,null)
   }
 })
 
@@ -951,6 +955,88 @@ test('no duplicate start or stale success after an emergency stop',async () => {
   assert.equal(latest.action,'stop')
   assert.equal(latest.outcome,'confirmed')
   assert.equal(latest.data.status,'STOPPED')
+})
+
+function checkReadNotice(state,error) {
+  assert.equal(state.readError,error)
+  assert.equal(readNotice(state.readError,zh),error === 'denied' ? '状态读取请求被拒' : null)
+  assert.equal(readNotice(state.readError,en),error === 'denied' ? 'State read request denied' : null)
+}
+
+for (const [action,cn,english] of [
+  ['start','自动运行','Start'],
+  ['pause','暂停','Pause'],
+  ['configure','应用配置','Apply settings'],
+]) {
+  const before = action === 'pause' ? bought() : pausedExit()
+  const command = {action}
+  const after = action === 'start' ? bought() : pausedExit()
+  if (action === 'configure') {
+    command.config = {...before.config,stop_loss_bps:400}
+    after.config = {...command.config}
+    after.exit_id = 'second'
+  }
+
+  test(action+' stays unknown across a denied GET and a matching recovery snapshot',async () => {
+    // The same snapshot would confirm a direct POST response.
+    assert.ok(confirmed(after,command))
+    const desk = controlSequence(before,new Error('unknown'),new Error('denied'),after)
+    await desk.update()
+    assert.deepEqual(desk.calls,['GET'])
+    for (const [request,data,error,calls] of [
+      [command,null,null,['GET',command]],
+      [undefined,null,'denied',['GET',command,'GET']],
+      [undefined,after,null,['GET',command,'GET','GET']],
+    ]) {
+      await desk.update(request)
+      const {latest} = desk
+      assert.deepEqual(desk.calls,calls)
+      assert.equal(latest.data,data)
+      assert.equal(latest.busy,false)
+      assert.equal(latest.action,action)
+      assert.equal(latest.outcome,'unknown')
+      assert.equal(controlNotice(latest,zh),cn+' · 结果未知，请先核对状态。')
+      assert.equal(controlNotice(latest,en),english+' · Outcome unknown. Check the state before continuing.')
+      checkReadNotice(latest,error)
+      if (!data) {
+        await desk.update(command)
+        assert.deepEqual(desk.calls,calls)
+      }
+    }
+  })
+
+  test(action+' reports a direct POST denial as a control rejection',async () => {
+    const desk = controlSequence(before,new Error('denied'),new Error('denied'),before)
+    await desk.update()
+    for (const [request,data,error] of [
+      [command,null,null],[undefined,null,'denied'],[undefined,before,null],
+    ]) {
+      await desk.update(request)
+      const {latest} = desk
+      assert.equal(latest.data,data)
+      assert.equal(latest.action,action)
+      assert.equal(latest.outcome,'denied')
+      assert.equal(controlNotice(latest,zh),cn+' · 请求失败 · 已拒绝')
+      assert.equal(controlNotice(latest,en),english+' · Request failed · rejected')
+      checkReadNotice(latest,error)
+    }
+    assert.deepEqual(desk.calls,['GET',command,'GET','GET'])
+  })
+}
+
+test('a failed initial GET cannot create a control receipt',async () => {
+  const ready = pausedExit()
+  const desk = controlSequence(new Error('denied'),ready)
+  for (const [data,error] of [[null,'denied'],[ready,null]]) {
+    await desk.update()
+    const {latest} = desk
+    assert.equal(latest.data,data)
+    assert.equal(latest.action,null)
+    assert.equal(latest.outcome,null)
+    checkReadNotice(latest,error)
+    for (const t of [zh,en]) assert.equal(controlNotice(latest,t),null)
+  }
+  assert.deepEqual(desk.calls,['GET','GET'])
 })
 
 test('a missing acknowledgement cannot become success via a later poll',async () => {
