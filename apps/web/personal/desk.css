@@ -44,9 +44,10 @@ input,select { display:block; width:100%; margin-top:4px; font-size:16px; paddin
 input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr)); gap:12px }
 .book { background:#f2f7f7; padding:14px; border-top:3px solid var(--accent) }
-.book dl { margin-top:8px; display:flex; gap:12px 20px; flex-wrap:wrap }
+.book dl { margin:8px 0 12px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
 .book dd { font:600 17px/1.5 var(--mono) }
-.book time { display:block; margin-top:12px; font:13px var(--mono); color:var(--muted) }
+.book time { font:13px var(--mono); color:var(--muted) }
+.position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
 table { width:100%; border-collapse:collapse; font-size:14px; text-align:left }
 th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:anywhere }
 th { font-weight:500; color:var(--muted); background:#f5f8fa }

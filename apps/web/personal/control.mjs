@@ -1,4 +1,4 @@
-import {confirmed,permitted,readState,validConfig} from './state.mjs'
+import {confirmed,permitted,readState,stopReason,validConfig} from './state.mjs'
 
 export async function request(command,signal) {
   if (location.origin !== 'http://127.0.0.1:8765') throw new Error('scope')
@@ -39,8 +39,9 @@ export function controller(send,paint) {
       if (ticket !== current) return
       current.signal.throwIfAborted()
       data = readState(raw)
-      if (command) outcome = confirmed(data,command) ? 'confirmed' : 'unknown'
-      else if (!action || outcome === 'confirmed') {
+      if (command?.action === 'start' && stopReason(data) === 'STOP_LOSS') outcome = 'halted'
+      else if (command) outcome = confirmed(data,command) ? 'confirmed' : 'unknown'
+      else if (!action || outcome === 'confirmed' || outcome === 'halted') {
         action = null
         outcome = null
       }
