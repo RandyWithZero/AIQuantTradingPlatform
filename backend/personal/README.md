@@ -4,7 +4,7 @@
 
 ## 获准后启动
 
-需本版批准、独立监护、指定断网隔离容器与已核离线依赖。使用 Python 3.11+、时区数据、SQLite、[既有 Python 依赖](../../tests/data/requirements.txt)和 [Web 依赖](../../apps/web/package-lock.json)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。准备干净的离线构建副本，构建产物随代码只读挂入运行环境，专用数据目录 /work 可写。禁止用空文件代替新库或重建缺表。
+需本版批准、独立监护、指定断网隔离容器与已核离线依赖。使用 Python 3.11+、时区数据、SQLite、[既有 Python 依赖](../../tests/data/requirements.txt)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。仅含页面的启动方式另需 [Web 依赖](../../apps/web/package-lock.json)。准备干净的离线构建副本，构建产物随代码只读挂入运行环境，专用数据目录 /work 可写。禁止用空文件代替新库或重建缺表。
 
 ```sh
 set -eu
@@ -16,7 +16,7 @@ cd ../..
 python -B -m backend.personal --db /work/demo.sqlite3
 ```
 
-同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state 和 POST /api/control。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -43,6 +43,12 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 ```
 
 `test_http_stop_and_restart[STOP]` 与 `[STOP_LOSS]` 在停机后用新只读连接留存原单、账头和逐行流水，原服务退出后复核，再由新进程重开同库。另用 `test_http_stop_before_opening` 在首个买入机会前停机，核零单零账。若未赶上指定窗口则该例失败，不补发。只覆盖独占端口、自动步进及确认停机后的进程重开，不证明断电恢复、运行中撤单或平仓。
+
+## 独立离线回测
+
+同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，直接返回 `mode="BACKTEST"`、原配置和分币指标。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计，模拟账户仍仅支持买入。回测请求不暂停正在运行的模拟器。
+
+`test_http_offline_backtest_isolated` 在暂停状态分别核两市盈利、美股闭合亏损与港股无闭合样本。回测与控制的请求体互换均应拒绝。用独立只读连接的 `PRAGMA data_version` 与前后 HTTP 快照核此窗口无账户提交。读证只覆盖提交变化，代码中的调用边界另作静审。
 
 ## 调用与验收
 

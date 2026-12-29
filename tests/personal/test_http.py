@@ -158,3 +158,32 @@ def test_http_stop_before_opening(tmp_path):
                    for a in stopped["accounts"])
         check_fence(stopped)
     durable(path, stopped)
+
+
+def test_http_offline_backtest_isolated(tmp_path):
+    path = tmp_path / "separate.sqlite3"
+    endpoint = "/api/backtest"
+    config = {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
+    with service(path), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+        before = exchange()
+        assert before["status"] == "PAUSED"
+        version = observer.execute("PRAGMA data_version").fetchone()
+        result = exchange(config, path=endpoint)
+        assert result == dict(mode="BACKTEST", config=config, metrics=[
+            dict(strategy="trend-2-v1", route="US-S", currency="USD", net_minor=1760, return_bps=18,
+                 fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
+            dict(strategy="trend-2-v1", route="HK-S", currency="HKD", net_minor=7800, return_bps=78,
+                 fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
+        ])
+        # A losing round trip has a real zero win rate. No round trip has no rate.
+        mixed = {"US-S": {"qty": 1, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 102}}
+        report = exchange(mixed, path=endpoint)
+        assert report["config"] == mixed
+        us, hk = report["metrics"]
+        assert (us["currency"], us["closed_trades"], us["net_minor"], us["win_rate_bps"]) == ("USD", 1, -4, 0)
+        assert (hk["currency"], hk["closed_trades"], hk["win_rate_bps"]) == ("HKD", 0, None)
+        assert all(hk[key] == 0 for key in ("fees_minor", "net_minor", "return_bps", "max_drawdown_bps"))
+        assert exchange({"action": "start"}, path=endpoint, expected=400) == {"error": "INVALID_BACKTEST"}
+        assert exchange(config, expected=400) == {"error": "CONTROL_DENIED"}
+        assert exchange() == before
+        assert observer.execute("PRAGMA data_version").fetchone() == version

@@ -59,8 +59,9 @@ class Desk(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._local() or self.headers.get("Origin") != ORIGIN:
             return self._send(403, {})
-        if self.path != "/api/control":
+        if self.path not in ("/api/control", "/api/backtest"):
             return self._send(404, {})
+        backtest = self.path == "/api/backtest"
         try:
             length, = self.headers.get_all("Content-Length", [])
             if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
@@ -70,9 +71,14 @@ class Desk(BaseHTTPRequestHandler):
             if len(raw) != int(length):
                 return self._send(400, {})
             command = json.loads(raw.decode(), object_pairs_hook=unique)
-            result = self.server.engine.control(command)
+            if backtest:
+                from backend.backtest.offline import run
+
+                result = run(command)
+            else:
+                result = self.server.engine.control(command)
         except (ValueError, RecursionError):
-            return self._send(400, {"error": "CONTROL_DENIED"})
+            return self._send(400, {"error": "INVALID_BACKTEST" if backtest else "CONTROL_DENIED"})
         return self._send(200, result)
 
 
