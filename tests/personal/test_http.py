@@ -8,10 +8,13 @@ import sys
 import time
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
+from os.path import samestat
 
 import pytest
 
+from backend.core import personal as book
 from backend.data.outbox import digest
+from backend.personal import exits
 from backend.personal.__main__ import HOST, ORIGIN, PORT
 
 
@@ -57,6 +60,11 @@ def wait_for_fill_or_stop(reason):
         if reason == "STOP_LOSS" and state["status"] == "STOPPED":
             return state
         assert state["status"] == "RUNNING"
+        if reason == "PAUSE" and state["fills"]:
+            paused = exchange({"action": "pause"})
+            assert paused["fills"] == state["fills"]
+            assert len(paused["quotes"]) == 1, "missed the first-frame pause"
+            return paused
         if reason == "STOP" and state["fills"]:
             order, = state["orders"]
             fill, = state["fills"]
@@ -81,18 +89,23 @@ def check_fence(stopped):
     assert exchange() == stopped
 
 
-def durable(path, stopped):
+def read_evidence(db, state):
     """Read the original OMS evidence and postings without opening another writer."""
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        raw, seal = db.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
-        oms = json.loads(raw)
-        assert digest(oms) == seal
-        for field in ("status", "stop_reason", "config", "quotes", "logs"):
-            assert oms[field] == stopped[field]
-        head = db.execute("SELECT revision,head FROM core_book WHERE id=1").fetchone()
-        journal = db.execute("SELECT * FROM core_journal ORDER BY seq").fetchall()
+    db.execute("BEGIN")
+    raw, seal = db.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
+    oms = json.loads(raw)
+    assert digest(oms) == seal
+    for field in ("status", "stop_reason", "config", "quotes", "logs"):
+        assert oms[field] == state[field]
+    head = db.execute("SELECT revision,head FROM core_book WHERE id=1").fetchone()
+    journal = db.execute("SELECT * FROM core_journal ORDER BY seq").fetchall()
     assert head[0] == len(journal)
+    return oms, head, journal
+
+
+def durable(path, stopped):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        oms, head, journal = read_evidence(db, stopped)
     if not stopped["fills"]:
         assert not oms["orders"] and not journal
     else:
@@ -106,6 +119,89 @@ def durable(path, stopped):
         assert json.loads(journal[0][2]) == fill
         assert [json.loads(row[2]) for row in journal[1:]] == stopped["quotes"]
     return oms["orders"], head, journal
+
+
+def durable_exit(path, state, command):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        oms, head, journal = read_evidence(db, state)
+        ledger = book.snapshot(db)
+    assert oms["exit_id"] == state["exit_id"]
+    buy, sale = oms["orders"]
+    assert buy["state"]["reserved"] == sale["reserved_shares"] == 0
+    assert (sale["side"], sale["status"], sale["exit_id"], sale["qty"]) == (
+        "SELL", "FILLED", command["exit_id"], command["qty"])
+    assert sale["key"] == digest(["SIMULATOR", "A", "SELL", command["exit_id"]])
+    assert sale["order_id"] == "I" + sale["key"]
+    assert [row[1] for row in journal] == ["BUY", "MARK", "SELL", "MARK"]
+    assert [json.loads(row[2]) for row in journal[1::2]] == state["quotes"]
+    assert ledger["fills"] == state["fills"] == [json.loads(row[2]) for row in journal[::2]]
+    opening, sold = ledger["fills"]
+    assert (opening["order_id"], opening["execution_id"]) == (buy["order_id"], buy["execution_id"])
+    assert [buy["counts"][key] for key in ("calls", "submissions", "acceptances", "fills")] == [1]*4
+    assert sold == exits.verified_fill(sale)
+    assert ledger["metrics"] == state["metrics"]
+    assert all(a["reserved_minor"] == a["reserved_shares"] == 0 for a in state["accounts"])
+    assert ledger["accounts"] == [{k: a[k] for k in ("currency", "shares", "cash_minor")}
+                                  for a in state["accounts"]]
+    return oms["orders"], head, journal
+
+
+@pytest.mark.parametrize("route,ccy,qty,part,price,cash,realized", [
+    ("US-S", "USD", 10, 4, 1018, 993872, -68),
+    ("HK-S", "HKD", 200, 100, 2030, 802800, 2850),
+], ids=["US-S", "HK-S"])
+def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash, realized):
+    path = tmp_path / "exit.sqlite3"
+    with service(path):
+        original_file = path.stat()
+        initial = exchange()
+        assert initial["status"] == "PAUSED" and not initial["orders"]
+        assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
+        assert initial["live_enabled"] is initial["allow_options"] is False
+        config = dict(initial["config"], route=route, qty=qty)
+        assert exchange({"action": "configure", "config": config})["config"] == config
+        assert exchange({"action": "start"})["status"] == "RUNNING"
+        paused = wait_for_fill_or_stop("PAUSE")
+        assert paused["status"] == "PAUSED" and "exit" in paused["allowed_actions"]
+        opening, = paused["fills"]
+        assert (opening["route"], opening["qty"], opening["fee_minor"]) == (route, qty, 100)
+        command = {"action": "exit", "exit_id": paused["exit_id"], "qty": part}
+        reduced = exchange(command)
+        assert reduced["status"] == "PAUSED" and "exit" in reduced["allowed_actions"]
+        assert reduced["exit_id"] and reduced["exit_id"] != command["exit_id"]
+        buy, sale = reduced["orders"]
+        assert buy == paused["orders"][0] and reduced["fills"][0] == opening
+        assert (sale["side"], sale["status"], sale["exit_id"]) == ("SELL", "FILLED", command["exit_id"])
+        sold = reduced["fills"][1]
+        assert (sold["order_id"], sold["route"], sold["qty"], sold["price_minor"], sold["fee_minor"]) == (
+            sale["order_id"], route, part, price, 100)
+        assert dict(currency=ccy, shares=qty - part, cash_minor=cash,
+                    reserved_minor=0, reserved_shares=0) in reduced["accounts"]
+        metric, = reduced["metrics"]
+        assert (metric["strategy"], metric["currency"]) == ("demo", ccy)
+        assert (metric["fees_minor"], metric["realized_minor"]) == (200, realized)
+        assert metric["closed_trades"] == 0 and metric["win_rate_bps"] is None
+        evidence = durable_exit(path, reduced, command)
+
+    # service waits for the first child to exit before the next writer can open this file.
+    assert samestat(original_file, path.stat())
+    assert durable_exit(path, reduced, command) == evidence
+    with service(path):
+        assert samestat(original_file, path.stat())
+        reopened = exchange()
+        assert reopened["logs"][-1]["code"] == "RECONCILED"
+        assert reopened["exit_id"] and reopened["exit_id"] not in (command["exit_id"], reduced["exit_id"])
+        assert dict(reopened, logs=reopened["logs"][:-1], exit_id=reduced["exit_id"]) == reduced
+        assert durable_exit(path, reopened, command) == evidence
+        # Still paused with enough stock for the same quantity. Only the ID is stale.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+            version, = observer.execute("PRAGMA data_version").fetchone()
+            assert exchange(command, expected=400) == {"error": "CONTROL_DENIED"}
+            assert exchange() == reopened
+            assert observer.execute("PRAGMA data_version").fetchone() == (version,)
+        assert durable_exit(path, reopened, command) == evidence
+    assert samestat(original_file, path.stat())
+    assert durable_exit(path, reopened, command) == evidence
 
 
 @pytest.mark.parametrize("reason", ["STOP", "STOP_LOSS"])
