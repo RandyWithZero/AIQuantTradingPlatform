@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
 import {controller} from './control.mjs'
-import {exitBasis,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
+import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
@@ -275,6 +275,23 @@ function partialExit() {
 
 const sell = {action:'exit',exit_id:'first',qty:4}
 
+function checkNotice(state,cn,english) {
+  assert.equal(exitNotice(state,zh),cn)
+  assert.equal(exitNotice(state,en),english)
+}
+
+function checkMissingReceipt(state) {
+  assert.equal(state.outcome,'unknown')
+  assert.equal(state.exitCheck,null)
+  checkNotice(state,'未收到有效卖出回执','No valid sale receipt received')
+}
+
+function checkRecoveredFill(state) {
+  assert.equal(state.exitPending,false)
+  checkNotice(state,'未收到有效卖出回执 · 已核对原退出号 first · 卖出已入账',
+    'No valid sale receipt received · Reconciled original exit ID first · Sale booked')
+}
+
 function declinedExit() {
   const denied = pausedExit()
   denied.orders.push({...denied.orders[0],order_id:'two',side:'SELL',qty:4,
@@ -385,6 +402,7 @@ test('a sale needs net cash and cumulative fees on both the response and origina
     assert.equal(latest.outcome,'unknown')
     assert.equal(latest.exitPending,true)
     assert.equal(latest.data,null)
+    checkMissingReceipt(latest)
     for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),
       warningText(t))
     await desk.update(sell)
@@ -398,10 +416,12 @@ test('a sale needs net cash and cumulative fees on both the response and origina
     if (before.accounts[0].cash_minor !== 989900 || before.metrics[0].fees_minor !== 100) {
       assert.equal(latest.exitPending,true)
       assert.equal(latest.data,null)
+      checkMissingReceipt(latest)
       continue
     }
     assert.equal(latest.exitPending,false)
     assert.equal(latest.outcome,'unknown') // A read does not acknowledge the original POST.
+    checkRecoveredFill(latest)
     const {data} = latest
     assert.deepEqual([data.accounts[0].cash_minor,data.accounts[0].shares,data.metrics[0].fees_minor],
       [993872,6,200])
@@ -476,12 +496,18 @@ for (const lost of [false,true]) {
         if (lost) {
           assert.equal(latest.outcome,'unknown')
           assert.equal(latest.exitPending,true)
+          checkMissingReceipt(latest)
           await desk.update()
         }
         assert.equal(latest.exitPending,!!change)
         assert.equal(latest.outcome,lost || change ? 'unknown' : result)
         assert.equal(latest.reason,!lost && !change && result === 'rejected' ? 'LIMIT_EXCEEDED' : null)
         assert.deepEqual(latest.data,change ? null : reply)
+        if (change) checkMissingReceipt(latest)
+        else if (!lost) checkNotice(latest,null,null)
+        else if (result === 'filled') checkRecoveredFill(latest)
+        else checkNotice(latest,'未收到有效卖出回执 · 已核对原退出号 first · 卖出已拒绝 · 超过风控限额',
+          'No valid sale receipt received · Reconciled original exit ID first · Sale rejected · Risk limit exceeded')
         for (const t of [zh,en]) {
           assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
             warningText(t) : null)
@@ -540,13 +566,74 @@ test('missing sale receipt cannot resend, resume, or take credit for a different
   await desk.update()
   assert.equal(latest.outcome,'unknown')
   assert.equal(latest.exitPending,true)
+  checkMissingReceipt(latest)
   await desk.update({action:'start'})
   await desk.update({...sell,exit_id:'second'})
   await desk.update()
   assert.equal(latest.exitPending,false)
   assert.equal(latest.outcome,'unknown')
+  checkRecoveredFill(latest)
   assert.equal(latest.data.accounts[0].shares,6)
   assert.deepEqual(sent,[sell])
+})
+
+function saleSequence(...frames) {
+  const calls = []
+  let latest
+  const desk = controller(async command => {
+    calls.push(command ?? 'GET')
+    const frame = frames.shift()
+    if (frame instanceof Error) throw frame
+    return frame
+  },state => {latest=state})
+  return {update:desk.update,calls,get latest() {return latest}}
+}
+
+test('a recovered sale stays on its original ID and cannot settle a later sale',async () => {
+  const desk = saleSequence(pausedExit(),new Error('unknown'),partialExit(),partialExit(),
+    new Error('unknown'),partialExit())
+  await desk.update()
+  await desk.update(sell)
+  for (let i=0;i<2;i++) {
+    await desk.update()
+    assert.equal(desk.latest.outcome,'unknown')
+    assert.equal(desk.latest.data.exit_id,'second')
+    checkRecoveredFill(desk.latest)
+  }
+  const second = {...sell,exit_id:'second'}
+  const posting = desk.update(second)
+  assert.equal(desk.latest.outcome,'pending')
+  checkNotice(desk.latest,null,null)
+  await posting
+  await desk.update()
+  const {latest} = desk
+  checkMissingReceipt(latest)
+  assert.equal(latest.exitPending,true)
+  for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),warningText(t))
+  await desk.update(second)
+  assert.deepEqual(desk.calls,['GET',sell,'GET','GET',second,'GET'])
+})
+
+test('a denied GET cannot reject a lost sale and changing either ID clears the notice',async () => {
+  for (const change of [d => {d.exit_id = 'third'},d => {d.orders[1].exit_id = 'unrelated'}]) {
+    const changed = partialExit()
+    change(changed)
+    const desk = saleSequence(pausedExit(),new Error('unknown'),new Error('denied'),partialExit(),changed)
+    await desk.update()
+    await desk.update(sell)
+    await desk.update()
+    assert.equal(desk.latest.data,null)
+    assert.equal(desk.latest.exitPending,true)
+    checkMissingReceipt(desk.latest)
+    await desk.update(sell)
+    await desk.update()
+    checkRecoveredFill(desk.latest)
+    await desk.update()
+    assert.equal(desk.latest.data,changed)
+    assert.equal(desk.latest.exitCheck,null)
+    checkNotice(desk.latest,null,null)
+    assert.deepEqual(desk.calls,['GET',sell,'GET','GET','GET'])
+  }
 })
 
 function stopFrames(manual) {
@@ -595,6 +682,10 @@ for (const lost of [false,true]) {
       }
       assert.equal(latest.exitPending,!!change)
       assert.equal(latest.outcome,change || lost ? 'unknown' : 'halted')
+      if (change) checkMissingReceipt(latest)
+      else if (!lost) checkNotice(latest,null,null)
+      else checkNotice(latest,'未收到有效卖出回执 · 已核对原退出号 second · 已止损停机',
+        'No valid sale receipt received · Reconciled original exit ID second · Stop-loss halt')
       for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
         warningText(t) : null)
       if (change) {
@@ -616,6 +707,35 @@ for (const lost of [false,true]) {
     })
   }
 }
+
+test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',async () => {
+  for (const lostStop of [false,true]) {
+    const {terminal} = stopFrames(true)
+    const desk = saleSequence(pausedExit(),new Error('unknown'),pausedExit(),
+      ...(lostStop ? [new Error('unknown')] : []),terminal)
+    await desk.update()
+    await desk.update(sell)
+    await desk.update()
+    checkMissingReceipt(desk.latest)
+    assert.equal(desk.latest.exitPending,true)
+    const stop = {action:'stop'}
+    await desk.update(stop)
+    if (lostStop) {
+      assert.equal(desk.latest.outcome,'unknown')
+      assert.equal(desk.latest.exitPending,true)
+      checkNotice(desk.latest,null,null)
+      await desk.update()
+    }
+    const {latest} = desk
+    assert.equal(latest.action,'stop')
+    assert.equal(latest.outcome,lostStop ? 'unknown' : 'confirmed')
+    assert.equal(latest.reason,null)
+    checkRecoveredFill(latest)
+    await desk.update(sell)
+    await desk.update(stop)
+    assert.deepEqual(desk.calls,['GET',sell,'GET',stop,...(lostStop ? ['GET'] : [])])
+  }
+})
 
 test('manual stop and stop-loss priority leave the unsold balance intact',async () => {
   for (const manual of [true,false]) {

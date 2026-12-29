@@ -20,9 +20,10 @@ export function controller(send,paint) {
   let outcome = null
   let reason = null
   let unresolved = null
+  let exitCheck = null
   const submitted = new Set()
   let visible = true
-  const render = () => paint({data,action,outcome,reason,busy:!!ticket,
+  const render = () => paint({data,action,outcome,reason,exitCheck,busy:!!ticket,
     exitPending:!!unresolved,exitUsed:submitted.has(data?.exit_id)})
   async function update(command) {
     if (!visible) return
@@ -39,6 +40,7 @@ export function controller(send,paint) {
         submitted.add(exit_id)
         unresolved = {exit_id,qty,...exitBasis(data)}
       }
+      exitCheck = null
       action = command.action
       outcome = 'pending'
       reason = null
@@ -53,9 +55,18 @@ export function controller(send,paint) {
       const raw = await send(command,current.signal)
       if (ticket !== current) return
       current.signal.throwIfAborted()
-      data = readState(raw)
+      const next = readState(raw)
+      // Keep the notice across identical polls only. Neither a new decision ID
+      // nor different evidence under the same ID inherits an earlier check.
+      if (exitCheck && JSON.stringify(data) !== JSON.stringify(next)) exitCheck = null
+      data = next
       const result = unresolved && exitResult(data,unresolved)
-      if (result) unresolved = null
+      if (result) {
+        // A later snapshot can settle the sale without acknowledging its POST
+        // or changing the outcome of an intervening emergency stop.
+        if (command?.action !== 'exit') exitCheck = {exit_id:unresolved.exit_id,...result}
+        unresolved = null
+      }
       if (command?.action === 'exit') {
         outcome = result?.outcome ?? 'unknown'
         reason = result?.reason ?? null
@@ -69,7 +80,10 @@ export function controller(send,paint) {
     } catch (error) {
       if (ticket !== current) return
       data = null
+      exitCheck = null
       reason = null
+      // A denied state read is not a rejection of a prior unacknowledged sale.
+      if (!command && action === 'exit' && outcome === 'unknown') return
       if (command?.action === 'exit' && error?.message === 'denied') unresolved = null
       if (!command && outcome !== 'unknown') action = null
       outcome = error?.message === 'denied' ? 'denied' :
@@ -86,6 +100,7 @@ export function controller(send,paint) {
     visible = false
     ticket?.abort()
     ticket = data = null
+    exitCheck = null
     reason = null
     if (outcome === 'pending') outcome = 'unknown'
     else if (action === 'exit' && !unresolved) action = outcome = null

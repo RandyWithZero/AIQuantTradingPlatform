@@ -39,6 +39,18 @@ export function exitWarning(exitPending,outcome,t) {
   return t('saleUnverified')
 }
 
+export function exitNotice({action,outcome,exitPending,exitCheck},t) {
+  if (!exitCheck) return exitPending && action === 'exit' && outcome === 'unknown' ? t('saleReceiptMissing') : null
+  const {exit_id,reason} = exitCheck
+  const prefix = [t('saleReceiptMissing'),t('checkedExit')+' '+exit_id]
+  switch (exitCheck.outcome) {
+    case 'filled': return [...prefix,t('booked')].join(' · ')
+    case 'rejected': return [...prefix,t('rejectedSale'),reasonLabel(reason,t)].join(' · ')
+    case 'halted': return [...prefix,t('stopLossHalt')].join(' · ')
+    default: return null
+  }
+}
+
 export function reasonLabel(code,t) {
   switch (code) {
     case 'MISSING_FEES': return t('feesUnknown')

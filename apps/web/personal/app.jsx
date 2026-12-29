@@ -7,7 +7,7 @@ import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
-import {exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
+import {exitNotice,exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
 function Configuration({data,t,disabled,save,dirty,setDirty}) {
   const current = data.config
@@ -104,10 +104,11 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
+function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
+  const notice = exitNotice({action,outcome,exitPending,exitCheck},t)
   const state = {
     PAUSED:t('paused'), RUNNING:t('running'), STOPPED:stoppedLabel(data,t),
     COMPLETE:t('complete'), REVIEW:t('review'),
@@ -143,8 +144,9 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
         <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{labels.start}</button>
         <button disabled={!can('pause')} onClick={() => run('pause')}>{labels.pause}</button>
       </div>
-      {outcome && !(exitPending && action === 'exit' && outcome === 'unknown') &&
+      {outcome && !(action === 'exit' && outcome === 'unknown') &&
         <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
+      {notice && <p role="status">{notice}</p>}
       {warning && <p className="position-warning" role="alert">{warning}</p>}
       {dirty && <p className="quiet">{t('dirty')}</p>}
     </div>
