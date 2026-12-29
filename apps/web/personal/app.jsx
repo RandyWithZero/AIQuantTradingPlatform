@@ -20,8 +20,13 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
     setForm(next)
     setDirty(Object.keys(next).some(k => next[k] !== current[k]))
   }
+  function discard() {
+    if (disabled || !dirty) return
+    setForm(current)
+    setDirty(false)
+  }
   function field(key) {
-    return {value:form[key],onChange:event => {
+    return {name:key,value:form[key],onChange:event => {
       const value = event.target.value
       change(key,event.target.type === 'number' && value ? Number(value) : value)
     }}
@@ -42,7 +47,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
       if (canSave) save(form)
     }}>
       <fieldset disabled={disabled}>
-        <label>{t('strategy')}<input value={form.strategy} readOnly/></label>
+        <label>{t('strategy')}<input name="strategy" value={form.strategy} readOnly/></label>
         <label>{t('model')}<select {...field('model')}>
           <option value="offline">{t('offlineModel')}</option>
         </select></label>
@@ -59,6 +64,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
             {...field(key)}/>
         </label>)}
         <button type="submit" disabled={!canSave}>{t('apply')}</button>
+        <button type="button" disabled={!dirty} onClick={discard}>{t('discard')}</button>
         {lockedRoute && form.route !== lockedRoute &&
           <button type="button" onClick={() => change('route',lockedRoute)}>{t('restoreMarket')}</button>}
       </fieldset>

@@ -10,12 +10,13 @@ export async function exerciseExit(page,paused,press,writes) {
   const currency = us ? 'USD' : 'HKD'
   const first = us ? 4 : 100
   const rest = us ? 6 : 100
-  const form = page.getByRole('region',{name:'模拟减仓'})
+  const form = page.getByRole('region',{name:/^(模拟减仓|Reduce position)$/})
   const quantity = form.getByRole('spinbutton')
   const button = form.getByRole('button')
   const book = page.locator('.book').filter({hasText:route})
   const cells = (name,selector) => page.getByRole('table',{name,exact:true}).locator(selector)
-  await quantity.fill(us ? '11' : '300')
+  const excessive = us ? '11' : '300'
+  await quantity.fill(excessive)
   await form.getByText('卖出股数超过持仓',{exact:true}).waitFor()
   assert.ok(await button.isDisabled())
 
@@ -25,7 +26,16 @@ export async function exerciseExit(page,paused,press,writes) {
   const stopLoss = page.locator('input[aria-describedby="stop-limit"]')
   const orderCap = page.getByRole('spinbutton',{name:/单笔限额|Order cap/})
   const apply = page.getByRole('button',{name:/^(应用配置|Apply settings)$/})
+  const settings = page.getByRole('region',{name:/^(策略配置|Strategy settings)$/})
+  const discard = settings.getByRole('button',{name:/^(放弃修改，恢复已确认配置|Discard changes and restore confirmed settings)$/})
+  const start = page.locator('.actions .primary')
   const stop = page.locator('button.stop')
+  async function checkFields(config) {
+    // Include the locked market, which native form submission would omit.
+    const values = await settings.locator('input,select').evaluateAll(nodes =>
+      Object.fromEntries(nodes.map(node => [node.name,node.value])))
+    assert.deepEqual(values,Object.fromEntries(Object.entries(config).map(([key,value]) => [key,String(value)])))
+  }
   const beforeEdit = writes.slice()
   assert.equal(paused.config.stop_loss_bps,500)
   // Change just one setting at a time. Only HK order size needs whole lots.
@@ -74,6 +84,15 @@ export async function exerciseExit(page,paused,press,writes) {
     assert.ok(await stop.isEnabled())
     assert.deepEqual(writes,beforeEdit)
   }
+  // Restoring the strategy cannot make an oversized sale eligible.
+  assert.equal(await discard.getAttribute('type'),'button')
+  await discard.click()
+  await checkFields(paused.config)
+  assert.equal(await quantity.inputValue(),excessive)
+  assert.ok(await quantity.isEnabled())
+  assert.ok(await button.isDisabled())
+  assert.deepEqual(writes,beforeEdit)
+  await orderCap.fill(String(cap))
   // A tighter draft does not become the ceiling until acknowledged.
   for (const value of ['400','500']) {
     await stopLoss.fill(value)
@@ -105,9 +124,47 @@ export async function exerciseExit(page,paused,press,writes) {
     assert.equal(await cells(en ? 'Booked fills' : '已入账成交','tbody tr').count(),1)
   }
 
+  // Use the latest acknowledged limits, not the initial pause defaults.
+  assert.deepEqual(denied.config,limited.config)
+  const beforeDiscard = writes.slice()
+  await quantity.fill(String(first))
+  assert.ok(await button.isEnabled())
+  assert.ok(await discard.isDisabled())
+  const edits = {qty:0,max_shares:123,max_order_minor:1,stop_loss_bps:accepted+1}
+  if (Object.hasOwn(denied.config,'min_move_bps')) edits.min_move_bps = 17
+  for (const [key,value] of Object.entries(edits))
+    await settings.locator('input[name="'+key+'"]').fill(String(value))
+  await page.locator('button[lang="en"]').click()
+  await checkFields({...denied.config,...edits})
+  assert.equal(await discard.textContent(),'Discard changes and restore confirmed settings')
+  assert.equal(await quantity.inputValue(),String(first))
+  assert.ok(await quantity.isDisabled())
+  assert.ok(await button.isDisabled())
+  assert.ok(await apply.isDisabled())
+  assert.ok(await start.isDisabled())
+  assert.ok(await stop.isEnabled())
+  await discard.click()
+  for (const lang of ['en','zh-CN']) {
+    if (lang === 'zh-CN') await page.locator('button[lang="zh-CN"]').click()
+    assert.equal(await page.locator('html').getAttribute('lang'),lang)
+    await checkFields(denied.config)
+    assert.ok(await market.isDisabled())
+    assert.equal(await stopLoss.getAttribute('max'),String(accepted))
+    assert.equal(await stopLoss.getAttribute('aria-invalid'),null)
+    assert.equal(await page.locator('.state .quiet').count(),0)
+    assert.ok(await apply.isDisabled())
+    assert.ok(await discard.isDisabled())
+    assert.ok(await stop.isEnabled())
+    assert.ok(await start.isEnabled())
+    assert.equal(await quantity.inputValue(),String(first))
+    assert.ok(await quantity.isEnabled())
+    assert.ok(await button.isEnabled())
+    assert.deepEqual(writes,beforeDiscard)
+  }
+
   let before = denied
   for (const [i,qty] of [first,rest].entries()) {
-    await quantity.fill(String(qty))
+    if (i) await quantity.fill(String(qty))
     const after = await press('提交模拟卖出')
     assert.equal(after.status,'PAUSED')
     assert.equal(after.orders.length,i+3)
@@ -150,5 +207,5 @@ export async function exerciseExit(page,paused,press,writes) {
   await stopLoss.fill(String(accepted+1))
   assert.ok(await apply.isDisabled())
   await stopLoss.fill(String(accepted))
-  assert.ok(await page.locator('.actions .primary').isEnabled())
+  assert.ok(await start.isEnabled())
 }

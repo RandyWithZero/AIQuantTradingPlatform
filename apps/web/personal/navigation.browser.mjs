@@ -226,6 +226,9 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     assert.ok(await page.locator('.actions .primary').isDisabled())
     assert.ok(await stop.isEnabled())
     assert.equal(await stop.textContent(),en ? 'Emergency stop' : '紧急停止')
+    const discard = page.getByRole('button',{name:en ?
+      'Discard changes and restore confirmed settings' : '放弃修改，恢复已确认配置',exact:true})
+    assert.equal(await discard.isDisabled(),synthetic)
     if (synthetic) {
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
         '卖出未核实，请核对订单与成交，勿重发。')
@@ -236,7 +239,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     } else {
       assert.equal(await draft.inputValue(),'11')
       assert.equal(await page.locator('.state .quiet').textContent(),en ?
-        'Apply your changes before starting.' : '配置尚未应用，请先保存再启动。')
+        'Apply or discard changes before starting or reducing a position.' : '请先应用或放弃配置修改，再启动或减仓。')
     }
     assert.equal(writes.length,synthetic ? 1 : 0)
     assert.deepEqual(faults,[])
@@ -386,6 +389,17 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await checkLocked(false)
     await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
     await cleared(false)
+  } else {
+    // Before the first quote, discard must also restore the editable market.
+    const market = page.locator('select[name="route"]')
+    const other = data.config.route === 'US-S' ? 'HK-S' : 'US-S'
+    await market.selectOption(other)
+    assert.equal(await market.inputValue(),other)
+    await page.getByRole('button',{name:'Discard changes and restore confirmed settings',exact:true}).click()
+    assert.equal(await market.inputValue(),data.config.route)
+    assert.equal(await draft.inputValue(),String(data.config.qty))
+    assert.equal(await backtest.inputValue(),'7')
+    assert.ok(await page.locator('.actions .primary').isEnabled())
   }
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.intervals,1)
