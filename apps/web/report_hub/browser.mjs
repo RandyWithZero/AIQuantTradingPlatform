@@ -260,13 +260,26 @@ async function suite(browser,width,firstRoute) {
           String(row.cash_before_minor),signed(row.cash_delta_minor),String(row.cash_minor),
           String(row.shares_before),signed(row.shares_delta),String(row.shares),
         ]))
-        assert.deepEqual(await find(prefix+'.event').evaluateAll(events =>
-          events.map(event => event.querySelector('p')?.textContent ?? null)),rows.map(row => {
+        const relations = rows.map(row => {
           if (row.reversed_by) return en ? 'Reversed by '+row.reversed_by : '由 '+row.reversed_by+' 冲回'
           if (row.kind === 'REVERSE') return (en ? 'Reverses ' : '冲回 ')+row.target
           if (row.kind === 'CANCEL') return (en ? 'Cancels ' : '撤销 ')+row.target
           return null
-        }))
+        })
+        if (costs) {
+          assert.deepEqual(await find(prefix+'.event').evaluateAll(events =>
+            events.map(event => event.querySelector('p')?.textContent ?? null)),relations)
+        } else {
+          assert.deepEqual(await cells(prefix+'.marks dd'),
+            [contract.contracts,contract.terms.multiplier,contract.terms.deliverable.qty].map(String))
+          assert.deepEqual(await find(prefix+'.event').evaluateAll(events => events.map(event => ({
+            id:event.querySelector('b')?.textContent,
+            paragraphs:Array.from(event.querySelectorAll('p'),p => p.textContent),
+          }))),rows.map((row,i) => ({
+            id:row.event_id,
+            paragraphs:relations[i] === null ? [] : [relations[i]],
+          })))
+        }
       }
       // Keep first-open and reload samples free of contract jumps.
       if (!firstRoute) {
