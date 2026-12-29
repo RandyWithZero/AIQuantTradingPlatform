@@ -56,7 +56,7 @@ def test_bad_quote_after_buy_survives_restart(tmp_path, monkeypatch, route, qty,
     def check_invalid(demo):
         state = demo.state()
         assert state["status"] == "REVIEW" and state["allowed_actions"] == []
-        assert state["valuation_invalid"] is True
+        assert demo._load()["valuation_invalid"] is state["valuation_invalid"] is True
         assert state["metrics"] == [dict(before["metrics"][0], net_minor=None, return_bps=None,
                                          max_drawdown_bps=None)]
         for field in ("accounts", "fills", "orders", "quotes"):
@@ -87,6 +87,24 @@ def test_bad_quote_after_buy_survives_restart(tmp_path, monkeypatch, route, qty,
         with pytest.raises(ValueError, match="CONTROL_DENIED"):
             demo.control(dict(action="start"))
         check_invalid(demo)
+
+
+def test_zero_net_mark_survives_pause_and_restart(tmp_path):
+    # Five shares gaining 20 cents each exactly cover the 100-cent demo fee.
+    path = tmp_path / "demo.db"
+    with closing(Engine(path)) as demo:
+        start(demo, qty=5)
+        demo.tick()
+        demo.tick()
+        paused = demo.control({"action": "pause"})
+        metric, = paused["metrics"]
+        assert metric["fees_minor"] == 100
+        assert metric["net_minor"] == metric["return_bps"] == 0
+        assert metric["win_rate_bps"] is None
+    with closing(Engine(path)) as demo:
+        resumed = demo.control({"action": "start"})
+        assert resumed["status"] == "RUNNING" and resumed["valuation_invalid"] is False
+        assert resumed["metrics"] == paused["metrics"] and resumed["quotes"] == paused["quotes"]
 
 
 def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
