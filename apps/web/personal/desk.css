@@ -49,7 +49,12 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .book dd { font:600 17px/1.5 var(--mono) }
 .book time { font:13px var(--mono); color:var(--muted) }
 .position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
-#backtest { margin-top:18px }
+#backtest,#broker-reports { margin-top:18px }
+.sample-controls { display:flex; flex-wrap:wrap; gap:14px; margin:14px 0 }
+.sample-controls [role=group] { display:flex; gap:6px }
+#broker-reports [aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:var(--tint) }
+#broker-reports h3 { margin:16px 0 8px }
+#broker-reports [role=alert] { color:var(--danger) }
 #backtest form { margin:16px 0 }
 #backtest form > fieldset { grid-template-columns:repeat(2,minmax(0,1fr)) auto; align-items:end }
 #backtest fieldset fieldset { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end }

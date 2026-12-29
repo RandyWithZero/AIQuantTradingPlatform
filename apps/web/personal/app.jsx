@@ -4,6 +4,7 @@ import {flushSync} from 'react-dom'
 import {Desk,Panel} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
+import {BrokerReports} from './broker-reports.jsx'
 import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
 import {exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
@@ -117,6 +118,7 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
         <button disabled={!can('pause')} onClick={() => run('pause')}>{labels.pause}</button>
         <button className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{labels.stop}</button>
         {data && <a href="#backtest">{t('Offline backtest','离线回测')}</a>}
+        {data && <a href="#broker-reports">{t('Sample reports','合成回报')}</a>}
       </div>
       {outcome && !(exitPending && action === 'exit' && outcome === 'unknown') &&
         <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
@@ -142,6 +144,7 @@ const desk = controller(request,snapshot => {
   flushSync(() => root.render(<Desk>{t => <>
     <Workspace key={key} {...snapshot} t={t}/>
     {snapshot.data && <Backtest t={t}/>}
+    {snapshot.data && <BrokerReports t={t}/>}
   </>}</Desk>))
 })
 document.addEventListener('visibilitychange',() => document.hidden ? desk.suspend() : desk.resume())

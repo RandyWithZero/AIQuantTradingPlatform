@@ -5,14 +5,16 @@ import {createHash} from 'node:crypto'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {exerciseBacktest} from './backtest.browser.mjs'
+import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
 
 const [route,reason,reopen] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
+const reports = route === 'BROKER_REPORTS'
 const exiting = reason === 'EXIT'
 const buyLimit = reason === 'BUY_LIMIT'
-if (offline) assert.equal(process.argv.length,3)
+if (offline || reports) assert.equal(process.argv.length,3)
 else {
   assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
   if (exiting || buyLimit) assert.equal(process.argv.length,4)
@@ -86,10 +88,13 @@ async function checkPage(page,data,en) {
 async function exercise(page) {
   const writes = []
   const faults = []
+  let reportReads = 0
   page.setDefaultTimeout(18000)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
-    if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
+    if (reports && r.method() !== 'GET') writes.push(r.method())
+    else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
+    else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
     else if (!offline && r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
       faults.push('unexpected request')
@@ -104,6 +109,17 @@ async function exercise(page) {
   const poll = action => read('/api/state',action)
   const press = name => read('/api/control',() => page.getByRole('button',{name,exact:true}).click())
   let data = await poll(() => page.goto(origin))
+  if (reports) {
+    assert.equal(data.status,'PAUSED')
+    for (const key of ['orders','quotes','fills','metrics']) assert.deepEqual(data[key],[])
+    assert.equal(reportReads,0)
+    await exerciseReports(page,origin)
+    assert.deepEqual(await poll(),data)
+    assert.equal(reportReads,1)
+    assert.deepEqual(writes,[])
+    assert.deepEqual(faults,[])
+    return
+  }
   if (offline) {
     assert.equal(data.status,'PAUSED')
     assert.deepEqual(data.allowed_actions,['configure','start','stop'])
@@ -189,7 +205,8 @@ try {
 } finally {
   await browser.close()
 }
-if (offline) console.log('BACKTEST · 3 responses')
+if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
+else if (offline) console.log('BACKTEST · 3 responses')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (exiting) console.log(route,'EXIT · 2 sales')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
