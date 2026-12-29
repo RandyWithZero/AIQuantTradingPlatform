@@ -5,15 +5,17 @@ import {createHash} from 'node:crypto'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {exerciseBacktest} from './backtest.browser.mjs'
+import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
 
 const [route,reason,reopen] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
 const exiting = reason === 'EXIT'
+const buyLimit = reason === 'BUY_LIMIT'
 if (offline) assert.equal(process.argv.length,3)
 else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT'].includes(reason))
-  if (exiting) assert.equal(process.argv.length,4)
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
+  if (exiting || buyLimit) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
@@ -117,6 +119,12 @@ async function exercise(page) {
     assert.equal(data.status,'PAUSED')
     for (const key of ['orders','quotes','fills','metrics','logs']) assert.deepEqual(data[key],[])
     assert.ok(data.accounts.every(a => a.cash_minor === 1000000 && !a.shares && !a.reserved_minor))
+    if (buyLimit) {
+      await exerciseBuyLimit(page,data,press,poll,tape[0],qty,currency)
+      assert.deepEqual(writes,['configure','start'])
+      assert.deepEqual(faults,[])
+      return
+    }
     if (!us) {
       await page.locator('fieldset select:has(option[value="HK-S"])').selectOption(route)
       await page.getByRole('spinbutton',{name:/每单股数/}).fill(String(qty))
@@ -182,5 +190,6 @@ try {
   await browser.close()
 }
 if (offline) console.log('BACKTEST · 3 responses')
+else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (exiting) console.log(route,'EXIT · 2 sales')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
