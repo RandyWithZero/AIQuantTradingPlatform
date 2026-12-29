@@ -1,15 +1,50 @@
-# 个人版合成演示 · 集成约定 v1
+# 个人版合成演示
 
-从仓库根目录启动 `python -B -m backend.personal --db /work/demo.sqlite3`。仅限已获准的本地隔离环境、单进程和新建专用目录。重启复用同一文件。只监听 127.0.0.1:8765。初始暂停，固定 SIMULATOR/A，live_enabled 和 allow_options 恒为 false。无外部模型、券商及账户连接。以下为本分支内部接线，模块若已有等效接口，由集成端适配。
+本地单用户，默认中文，可切换英文。仅 SIMULATOR/A，live_enabled 和 allow_options 均固定为 false。界面与服务在同一网络命名空间。无外部模型、券商、Paper、实盘或生产连接。构建、运行及验收均 **NOT RUN**。
 
-- Alpha 提供 `backend.backtest.personal.frame(route, index, config)`。从 0 起，结束返回 None，否则返回字典，含 `at`（UTC 毫秒 Z）、`price_minor`（正整数分）、`signal`（结构化字典，含 action BUY/HOLD 与 qty 股数）。US-S、HK-S 分别用 1、100 股为单位，价格步长 1、5 分。配置见下。异常拒绝出单，信号无执行权限。
-- Core 提供 `backend.core.personal.initialize(db)`、`post(db, fill)`、`snapshot(db)`。db 为同一 sqlite3.Connection，由 Relay 开始和结束事务。原币初资各 1000000 分。fill 含 strategy、route、currency、order_id、execution_id、at、qty、price_minor、fee_minor，首段 BUY 全成。以成交键去重，同号异文拒绝。snapshot 字典含 accounts、fills、metrics，均为数组。账户含 currency、cash_minor、shares。指标按 strategy 和 currency 分列 net_minor、return_bps、fees_minor、win_rate_bps、max_drawdown_bps，缺值用 null。
-- Console 在 `apps/web/personal/` 提供入口。相同来源 GET /api/state 和 POST /api/control 均返回 JSON，含 status、config、quotes、orders、accounts、fills、metrics、logs、live_enabled、allow_options。POST 仅 application/json，动作 `{"action":"start"}`、pause、stop、configure，configure 另带 config。status 为 PAUSED、RUNNING、STOPPED、COMPLETE、REVIEW。仅暂停时配置，急停锁定，重启先只读核对。订单含 order_id、strategy、route、currency、at、qty、price_minor、status、reason。行情含 route、at、price_minor。日志含 code、at。
+## 获准后启动
 
-首段默认配置如下。金额均用原币整数分，百分比用整数基点。
+需本版批准、独立监护、指定断网隔离容器与已核离线依赖。使用 Python 3.11+、时区数据、SQLite、[既有 Python 依赖](../../tests/data/requirements.txt)和 [Web 依赖](../../apps/web/package-lock.json)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。准备干净的离线构建副本，构建产物随代码只读挂入运行环境，专用数据目录 /work 可写。禁止用空文件代替新库或重建缺表。
 
-```json
-{"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500}
+```sh
+set -eu
+cd apps/web
+mkdir personal/dist
+node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
+cp personal/index.html personal/dist/
+cd ../..
+python -B -m backend.personal --db /work/demo.sqlite3
 ```
 
-Relay 串行管理自动步进及控制，保留原意图、风控决定、尝试和模拟器原回调。先持久化尝试，后送原模拟器。重启按原引用复核，原件不全停在 REVIEW，禁止盲重发或另释。美港期权分项保留禁用，不能用预览代替成交验收。
+同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state 和 POST /api/control。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+
+```json
+{"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
+```
+
+- 美股和港股用独立新文件。港股选 HK-S、200 股，100 股一手。每个文件首帧后锁定市场，持仓后不能放宽止损。仅首帧可买，后续行情持续估值。阈值 102 基点时首帧为 HOLD。异常信号停在 REVIEW，不出单。
+- 暂停保留游标。急停经服务端确认后锁定。止损按持仓成本与现价比较，达到阈值即持久停机，保留当帧估值。原模拟器只支持买入，未卖出平仓。关闭页面不会自动停机，先暂停或急停并核实返回。
+- 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
+- 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
+
+## 调用与验收
+
+- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
+- [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
+- [Console](../../apps/web/personal/README.md) 接落库读口。以下是下标 3 触发 500 bp 停机时的**手算预期**。
+
+|市场|持仓|现金|净盈亏|收益率|费用|胜率|最大回撤|
+|---|---:|---:|---:|---:|---:|---|---:|
+|US-S|10|9899.00 USD|−6.00 USD|−0.06%|1.00 USD|无平仓|0.07%|
+|HK-S|200|5999.00 HKD|−201.00 HKD|−2.01%|1.00 HKD|无平仓|2.78%|
+
+指定隔离内的待运行命令如下。
+
+```sh
+python -B -m pytest -q -p no:cacheprovider tests/personal/test_demo.py tests/backtest/test_personal.py tests/core/test_personal_ledger.py
+(cd apps/web && node --test personal/state.test.mjs)
+```
+
+[验收节点](../../tests/personal/test_demo.py) 覆盖限额、仓位、费用余量、异常信号、止损、急停、丢 ACK、重复回调、重启两种停点、账本缺行和本地控制接口。重启对照用进程内分段退出和同库重开，无法证明断电持久性、共同回退或外部监护。页面仍需独立实测。
+
+回退先停止模拟、保全原库和日志并核清未决，再撤下本入口及对应模块增量，恢复原版。禁止用旧入口写本版专用库。风险边界见 [ADR 0005](../../docs/adr/0005-personal-simulator.md)。
