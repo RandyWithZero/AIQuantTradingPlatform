@@ -7,7 +7,7 @@ export async function request(command,signal) {
     ...(command ? {method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(command)} : {}),
   })
-  if (!response.ok) throw new Error([400,403,409,422].includes(response.status) ? 'denied' : 'unknown')
+  if (response.status !== 200) throw new Error([400,403,409,422].includes(response.status) ? 'denied' : 'unknown')
   return response.json()
 }
 
