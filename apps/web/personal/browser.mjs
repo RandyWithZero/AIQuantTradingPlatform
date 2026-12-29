@@ -10,18 +10,20 @@ import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
 import {exerciseNavigation} from './navigation.browser.mjs'
+import {exerciseOptionReplay} from './option-replay.browser.mjs'
 
 const [route,reason,argument] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
 const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
 const reports = route === 'BROKER_REPORTS' || synthetic
 const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
+const replay = route === 'US_OPTIONS' || route === 'HK_OPTIONS'
 const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
 const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
 const buyLimit = reason === 'BUY_LIMIT'
 if (shots) assert.equal(process.argv.length,5)
-else if (offline || reports || navigation) assert.equal(process.argv.length,3)
+else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
 else {
   assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
   if (exiting || buyLimit) assert.equal(process.argv.length,4)
@@ -99,6 +101,7 @@ async function exercise(page) {
   const faults = []
   let reportReads = 0
   page.setDefaultTimeout(18000)
+  if (replay) return exerciseOptionReplay(page,origin,route.slice(0,2))
   if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
@@ -262,7 +265,8 @@ try {
 } finally {
   await browser.close()
 }
-if (navigation) console.log(route,'· 7 sections, 2 languages, 2 widths, no forwarded writes')
+if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')
+else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')

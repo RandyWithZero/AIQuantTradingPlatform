@@ -52,6 +52,7 @@ export function Sections({t}) {
     ['events','info',t('log')],
     ['backtest','market',t('backtest')],
     ['broker-reports','sources',t('reports')],
+    ['option-replay','market',t('optionReplay')],
   ]
   function visit(event,id) {
     event.preventDefault()
