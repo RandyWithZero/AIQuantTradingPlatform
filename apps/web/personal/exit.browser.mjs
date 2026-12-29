@@ -28,17 +28,30 @@ export async function exerciseExit(page,paused,press,writes) {
   const stop = page.locator('button.stop')
   const beforeEdit = writes.slice()
   assert.equal(paused.config.stop_loss_bps,500)
-  // Isolate the order cap while the confirmed stop is still valid.
-  assert.equal(await orderCap.getAttribute('max'),'999999999')
-  await orderCap.fill('1000000000')
-  assert.ok(await apply.isDisabled())
-  await orderCap.press('Enter')
-  assert.equal(await orderCap.inputValue(),'1000000000')
-  assert.ok(await apply.isDisabled())
-  await orderCap.fill('999999999')
-  assert.equal(await orderCap.inputValue(),'999999999')
-  assert.ok(await apply.isEnabled())
-  assert.deepEqual(writes,beforeEdit)
+  // Change just one setting at a time. Only HK order size needs whole lots.
+  const size = page.getByRole('spinbutton',{name:/每单股数/})
+  const positionLimit = page.getByRole('spinbutton',{name:/持仓上限/})
+  for (const [input,field] of [[size,'qty'],[positionLimit,'max_shares'],[orderCap,'max_order_minor']]) {
+    const wholeLots = !us && field === 'qty'
+    const highest = wholeLots ? '999999900' : '999999999'
+    assert.equal(await input.getAttribute('max'),'999999999')
+    assert.equal(await input.getAttribute('step'),wholeLots ? '100' : '1')
+    for (const invalid of wholeLots ? ['1000000000','999999999'] : ['1000000000']) {
+      await input.fill(invalid)
+      assert.ok(await apply.isDisabled())
+      await input.press('Enter')
+      assert.equal(await input.inputValue(),invalid)
+      assert.ok(await apply.isDisabled())
+      assert.deepEqual(writes,beforeEdit)
+      await input.fill(highest)
+      assert.equal(await input.inputValue(),highest)
+      assert.ok(await apply.isEnabled())
+    }
+    await input.fill(String(paused.config[field]))
+    assert.equal(await input.inputValue(),String(paused.config[field]))
+    assert.ok(await apply.isDisabled())
+    assert.deepEqual(writes,beforeEdit)
+  }
   await orderCap.fill(String(cap))
   await stopLoss.fill('501')
   await stopLoss.press('Enter')

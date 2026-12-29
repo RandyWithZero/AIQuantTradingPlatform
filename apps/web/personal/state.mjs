@@ -1,10 +1,11 @@
 // Relay personal demo. Only formatter conversions happen in the browser.
 export const currency = {'US-S':'USD','HK-S':'HKD'}
-export const MAX_ORDER_MINOR = 999_999_999
+export const MAX_CONFIG_INTEGER = 999_999_999
 export const actions = ['configure','start','pause','stop','exit']
 const integer = Number.isSafeInteger
 const natural = n => integer(n) && n >= 0
 const positive = n => natural(n) && n > 0
+const positiveSetting = n => positive(n) && n <= MAX_CONFIG_INTEGER
 const name = value => typeof value === 'string' && value.trim().length > 0
 const utc = value => name(value) && Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString() === value
@@ -82,10 +83,9 @@ export function validConfig(config) {
     (!Object.hasOwn(config,'min_move_bps') ||
       (natural(config.min_move_bps) && config.min_move_bps <= 10000)) &&
     Object.keys(config).length === (Object.hasOwn(config,'min_move_bps') ? 8 : 7) &&
-    route(config.route) && positive(config.qty) &&
+    route(config.route) && positiveSetting(config.qty) &&
     (config.route !== 'HK-S' || config.qty % 100 === 0) &&
-    positive(config.max_shares) &&
-    positive(config.max_order_minor) && config.max_order_minor <= MAX_ORDER_MINOR &&
+    positiveSetting(config.max_shares) && positiveSetting(config.max_order_minor) &&
     positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
 }
 
