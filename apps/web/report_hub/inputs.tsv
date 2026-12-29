@@ -1,7 +1,7 @@
 scope	pr	commit	last_author	upstream_path	sha256	source	destination
 hub	109	d07af33a5bd3d2955a9225e506ff06eb22b8df05	Console (Multica)	apps/web/report_hub/app.jsx	91684d6fc2e12559f9da52098b9343949d6188966f525379796f4d3de46fb777	apps/web/report_hub/app.jsx	apps/web/report_hub/app.jsx
 hub	109	d07af33a5bd3d2955a9225e506ff06eb22b8df05	Console (Multica)	apps/web/report_hub/assemble.py	3d743b801f59ba9ea75593c067aa7bc7cabac6775dc1102722b9ed6c92302f5e	apps/web/report_hub/assemble.py	apps/web/report_hub/assemble.py
-hub	109	bd7924c3240d5e17ead72089e1670d8a5930aad5	Console (Multica)	apps/web/report_hub/browser.mjs	412dbe52f10179321fc8b82846028fdb7fb9588cb6ad6ba62afa22907a2d54c9	apps/web/report_hub/browser.mjs	apps/web/report_hub/browser.mjs
+hub	109	071bbbf26c9c37aa325684a727bcf98adfc31ee7	Console (Multica)	apps/web/report_hub/browser.mjs	d1f3d1b294d4a79cf227337a6abf8aa81ea6556c55abae77a15b11d66fd3dc2d	apps/web/report_hub/browser.mjs	apps/web/report_hub/browser.mjs
 hub	109	d07af33a5bd3d2955a9225e506ff06eb22b8df05	Console (Multica)	apps/web/report_hub/catalog.mjs	c008cffdc53e767905dabfc4543adc74887376e1bd84692955532e22b71820c6	apps/web/report_hub/catalog.mjs	apps/web/report_hub/catalog.mjs
 cli	109	d07af33a5bd3d2955a9225e506ff06eb22b8df05	Console (Multica)	apps/web/report_hub/compare-cli.mjs	49de21b6ff06e07db8763839f6f3f24bf7ac206f69c880689e02df914705778e	apps/web/report_hub/compare-cli.mjs	apps/web/report_hub/compare-cli.mjs
 cli	109	d07af33a5bd3d2955a9225e506ff06eb22b8df05	Console (Multica)	apps/web/report_hub/compare.mjs	c4814cf8e4329da1da9663363a50039ff0dab94a37f920698457a9e0685a2055	apps/web/report_hub/compare.mjs	apps/web/report_hub/compare.mjs

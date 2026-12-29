@@ -8,7 +8,7 @@ from pathlib import Path
 
 HUB = Path(__file__).resolve().parent
 ROOT = HUB.parents[2]
-MANIFEST = "12155db8f8231b2c269804c9bd2d8a3ca35674f4660c96f48bdae89addc47005"
+MANIFEST = "71f86db59003e7968cf6246bb2e9df406ba2f360f2e27271ea2585f8c3857c99"
 COUNTS = {"comparison": 12, "classic": 97, "costs": 102}
 
 
