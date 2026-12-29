@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {controller} from './control.mjs'
-import {exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
+import {exitBasis,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = (_,cn) => cn
@@ -181,6 +181,14 @@ function partialExit() {
 
 const sell = {action:'exit',exit_id:'first',qty:4}
 
+function declinedExit() {
+  const denied = pausedExit()
+  denied.orders.push({...denied.orders[0],order_id:'two',side:'SELL',qty:4,
+    exit_id:'first',status:'REJECTED',reason:'LIMIT_EXCEEDED'})
+  denied.exit_id = 'second'
+  return denied
+}
+
 test('an exit requires explicit permission, a current decision and whole market lots',() => {
   const data = pausedExit()
   for (const patch of [{allowed_actions:['stop']},{exit_id:''},{quotes:[]},{status:'RUNNING'},
@@ -310,6 +318,93 @@ test('a sale needs net cash and cumulative fees on both the response and origina
   }
 })
 
+test('the exit baseline copies only the selling strategy and currency',() => {
+  const data = pausedExit()
+  const [buy] = data.fills
+  const [metric] = data.metrics
+  for (const [strategy,route,currency] of [['other','US-S','USD'],['demo','HK-S','HKD']]) {
+    const order_id = strategy+'-'+route
+    data.fills.unshift({...buy,strategy,route,currency,order_id,execution_id:order_id+'-fill',fee_minor:50})
+    data.metrics.unshift({...metric,strategy,currency,fees_minor:50})
+  }
+  const basis = exitBasis(data)
+  assert.deepEqual(basis.fills,[buy])
+  assert.equal(basis.fees_minor,100)
+  buy.fee_minor = 0
+  assert.equal(basis.fills[0].fee_minor,100)
+})
+
+for (const lost of [false,true]) {
+  const path = lost ? 'original-ID GET after 503' : 'direct POST response'
+  for (const [result,make] of [['filled',partialExit],['rejected',declinedExit]]) {
+    const cases = {
+      valid:null,
+      erasedBuyFee:d => {d.fills[0].fee_minor = 0},
+      replacedExecution:d => {d.fills[0].execution_id = 'replacement'},
+      changedBuyPrice:d => {
+        d.fills[0].price_minor++
+        d.orders[0].price_minor++
+      },
+      extraZeroFeeFill:d => {
+        d.orders.push({...d.orders[0],order_id:'extra'})
+        d.fills.push({...d.fills[0],order_id:'extra',execution_id:'extra-fill',fee_minor:0})
+      },
+      wrongTotalsWithCorrectDelta:(d,before) => {
+        before.metrics[0].fees_minor++
+        d.metrics[0].fees_minor++
+      },
+      missingCent:d => {d.accounts[0].cash_minor--},
+      extraFee:d => {d.metrics[0].fees_minor += 100},
+      missingShare:d => {d.accounts[0].shares--},
+      frozenShares:d => {d.accounts[0].reserved_shares++},
+      reservedCash:d => {d.accounts[0].reserved_minor++},
+    }
+    if (result === 'rejected') cases.missingReason = d => {d.orders.at(-1).reason = null}
+    for (const [name,change] of Object.entries(cases)) {
+      test(path+' / '+result+' / '+name,async () => {
+        const before = pausedExit()
+        const reply = make()
+        if (change) change(reply,before)
+        // Even the conflicting examples pass structural validation in isolation.
+        readState(before)
+        readState(reply)
+        const frames = [before,reply]
+        const calls = []
+        let latest
+        const desk = controller(async command => {
+          calls.push(command ?? 'GET')
+          if (lost && command) throw new Error('unknown')
+          return frames.shift()
+        },state => {latest=state})
+        await desk.update()
+        await desk.update(sell)
+        if (lost) {
+          assert.equal(latest.outcome,'unknown')
+          assert.equal(latest.exitPending,true)
+          await desk.update()
+        }
+        assert.equal(latest.exitPending,!!change)
+        assert.equal(latest.outcome,lost || change ? 'unknown' : result)
+        assert.equal(latest.reason,!lost && !change && result === 'rejected' ? 'LIMIT_EXCEEDED' : null)
+        assert.deepEqual(latest.data,change ? null : reply)
+        for (const t of [zh,en]) {
+          assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
+            t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。') : null)
+          if (!change) assert.equal(orderLabel(latest.data.orders.at(-1).status,t),
+            result === 'filled' ? t('Filled','已成交') : t('Rejected','已拒绝'))
+        }
+        await desk.update(sell)
+        if (change) {
+          await desk.update({...sell,exit_id:'second'})
+          await desk.update({action:'start'})
+          assert.equal(latest.exitPending,true)
+        }
+        assert.deepEqual(calls,lost ? ['GET',sell,'GET'] : ['GET',sell])
+      })
+    }
+  }
+}
+
 test('declined sales show the supplied reason and never become booked',async () => {
   for (const [code,cn,english] of [
     ['NO_POSITION','当前无持仓','No shares held'],
@@ -320,10 +415,7 @@ test('declined sales show the supplied reason and never become booked',async () 
     assert.equal(reasonLabel(code,zh),cn)
     assert.equal(reasonLabel(code,en),english)
   }
-  const denied = pausedExit()
-  denied.orders.push({...denied.orders[0],order_id:'two',side:'SELL',qty:4,
-    exit_id:'first',status:'REJECTED',reason:'LIMIT_EXCEEDED'})
-  denied.exit_id = 'second'
+  const denied = declinedExit()
   let latest
   const desk = controller(async command => command ? denied : pausedExit(),state => {latest=state})
   await desk.update()

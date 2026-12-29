@@ -8,12 +8,20 @@ export function sharesHeld(data) {
   return account(data).shares
 }
 
-// Copy primitives before sending. A later poll must not move the baseline.
+function inBook(data,row) {
+  return row.strategy === data.config.strategy && row.currency === currency[data.config.route]
+}
+
+function fees(data) {
+  return data.metrics.find(m => inBook(data,m))?.fees_minor
+}
+
+// Retain the original flat execution records, independent of subsequent snapshots.
 export function exitBasis(data) {
   const {route,strategy} = data.config
-  const {shares,cash_minor} = account(data)
-  const metric = data.metrics.find(m => m.strategy === strategy && m.currency === currency[route])
-  return {route,strategy,shares,cash_minor,fees_minor:metric?.fees_minor}
+  const {shares,cash_minor,reserved_shares,reserved_minor} = account(data)
+  const fills = data.fills.filter(f => inBook(data,f)).map(f => ({...f}))
+  return {route,strategy,shares,cash_minor,reserved_shares,reserved_minor,fees_minor:fees(data),fills}
 }
 
 export function exitProblem(data,qty) {
@@ -23,7 +31,7 @@ export function exitProblem(data,qty) {
   if (!Number.isSafeInteger(qty) || qty <= 0 || qty > 999999999 || (data.config.route === 'HK-S' && qty % 100))
     return 'QUANTITY_INVALID'
   if (qty > shares) return 'INSUFFICIENT_SHARES'
-  return exitBasis(data).fees_minor === undefined ? 'MISSING_FEES' : null
+  return fees(data) === undefined ? 'MISSING_FEES' : null
 }
 
 export function exitWarning(exitPending,outcome,t) {
@@ -58,28 +66,58 @@ export function orderLabel(status,t) {
   }
 }
 
+function feesMatch(book) {
+  return book.fees_minor !== undefined &&
+    book.fills.reduce((sum,f) => sum + BigInt(f.fee_minor),0n) === BigInt(book.fees_minor)
+}
+
+// readState checks execution IDs for uniqueness and binds a filled SELL to exactly one fill.
+// Both the command response and a later GET must reconcile to the same pre-sale book.
+function reconcile(data,before,sale = null) {
+  const after = exitBasis(data)
+  const remaining = new Map(after.fills.map(f => [f.execution_id,f]))
+  for (const prior of before.fills) {
+    const current = remaining.get(prior.execution_id)
+    const keys = Object.keys(prior)
+    if (!current || Object.keys(current).length !== keys.length ||
+        !keys.every(k => Object.hasOwn(current,k) && current[k] === prior[k]))
+      throw new Error('changed execution')
+    remaining.delete(prior.execution_id)
+  }
+  if (remaining.size !== (sale ? 1 : 0)) throw new Error('unexpected execution count')
+  const [fill] = remaining.values()
+  if (sale && (fill.side !== 'SELL' || fill.order_id !== sale.order_id))
+    throw new Error('unexpected execution')
+  const fee = fill ? BigInt(fill.fee_minor) : 0n
+  const proceeds = fill ? BigInt(fill.qty) * BigInt(fill.price_minor) - fee : 0n
+  if (!feesMatch(before) || !feesMatch(after) ||
+      after.shares !== before.shares - (fill?.qty ?? 0) ||
+      after.reserved_shares !== before.reserved_shares || after.reserved_minor !== before.reserved_minor ||
+      BigInt(after.cash_minor) !== BigInt(before.cash_minor) + proceeds ||
+      BigInt(after.fees_minor) !== BigInt(before.fees_minor) + fee)
+    throw new Error('unreconciled sale')
+}
+
 // A status alone cannot identify the requested sale. Match its order and booking.
 export function exitResult(data,attempt) {
-  const {exit_id,route,strategy,qty,shares} = attempt
+  const {exit_id,route,strategy,qty} = attempt
+  if (data.config.route !== route || data.config.strategy !== strategy) return null
   const matches = data.orders.filter(o => o.exit_id === exit_id)
   if (!matches.length && data.status === 'STOPPED' && data.stop_reason === 'STOP_LOSS' &&
-      !data.allowed_actions.length && data.config.route === route && sharesHeld(data) === shares)
+      !data.allowed_actions.length) {
+    reconcile(data,attempt)
     return {outcome:'halted'}
+  }
   const [order] = matches
-  if (matches.length !== 1 || data.config.route !== route || order.route !== route ||
-      order.side !== 'SELL' || order.qty !== qty || order.strategy !== strategy || data.config.strategy !== strategy)
+  if (matches.length !== 1 || order.route !== route ||
+      order.side !== 'SELL' || order.qty !== qty || order.strategy !== strategy)
     return null
-  if (order.status === 'REJECTED' && order.reason && sharesHeld(data) === shares)
+  if (order.status === 'REJECTED') {
+    reconcile(data,attempt)
+    if (!order.reason) throw new Error('missing rejection reason')
     return {outcome:'rejected',reason:order.reason}
+  }
   if (order.status !== 'FILLED') return null
-  // readState verified one matching SELL fill. Never paint a contradictory ledger.
-  const fill = data.fills.find(f => f.order_id === order.order_id)
-  const after = exitBasis(data)
-  const fee = BigInt(fill.fee_minor)
-  const proceeds = BigInt(fill.qty) * BigInt(fill.price_minor) - fee
-  if (after.shares !== shares - qty || after.fees_minor === undefined ||
-      BigInt(after.cash_minor) !== BigInt(attempt.cash_minor) + proceeds ||
-      BigInt(after.fees_minor) !== BigInt(attempt.fees_minor) + fee)
-    throw new Error('unreconciled sale')
+  reconcile(data,attempt,order)
   return {outcome:'filled'}
 }
