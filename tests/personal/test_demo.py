@@ -4,11 +4,12 @@ import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from functools import partial
+from unittest.mock import Mock
 
 import pytest
 
 from backend.backtest import personal as feed
-from backend.personal import engine
+from backend.personal import broker, engine
 from backend.personal.engine import DEFAULT, Engine
 
 
@@ -254,6 +255,90 @@ def test_no_signal_no_order(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="INVALID_SIGNAL"):
             demo.tick()
         assert demo.state()["status"] == "REVIEW" and not demo.state()["orders"]
+
+
+@contextmanager
+def expect_model_halt_without_execution(demo, monkeypatch, reason):
+    before = demo.state()
+    orders = demo._load()["orders"]
+    journal = demo.db.execute("SELECT revision,head FROM core_book").fetchone()
+    assert journal is not None
+    # Guard calls as well as durable state so a rollback cannot hide an attempt.
+    with monkeypatch.context() as patch:
+        guards = []
+        for target, name in ((engine.Simulator, "issue"), (broker.Source, "submit"),
+                             (engine.exits, "plan"), (engine.exits, "execute"), (engine.exits, "estimate")):
+            guard = Mock(name=name, side_effect=AssertionError(f"unexpected {name}"))
+            patch.setattr(target, name, guard)
+            guards.append(guard)
+        yield
+        for guard in guards:
+            guard.assert_not_called()
+    assert not demo.db.in_transaction
+    after = demo.state()
+    assert after["status"] == "REVIEW" and after["allowed_actions"] == []
+    assert after["logs"][-1]["code"] == reason
+    assert demo._load()["orders"] == orders
+    assert demo.db.execute("SELECT revision,head FROM core_book").fetchone() == journal
+    for field in ("orders", "fills", "accounts", "metrics", "quotes"):
+        assert after[field] == before[field]
+
+
+@pytest.mark.parametrize("route,qty,at,previous,price", [
+    ("US-S", 10, "2026-03-09T13:30:00.000Z", 990, 1000),
+    ("HK-S", 200, "2026-03-09T05:00:00.000Z", 1980, 2000),
+], ids=["US-S", "HK-S"])
+def test_open_model_error_before_submit(tmp_path, monkeypatch, route, qty, at, previous, price):
+    with closing(Engine(tmp_path / "open.db")) as demo:
+        start(demo, route=route, qty=qty, min_move_bps=101)
+        initial = demo.state()
+        assert initial["orders"] == initial["fills"] == initial["quotes"] == []
+        # Keep both frame and predict, including the translation to MODEL_ERROR.
+        failed = Mock(side_effect=RuntimeError("offline model unavailable"))
+        monkeypatch.setattr(feed, "_offline", failed)
+        with expect_model_halt_without_execution(demo, monkeypatch, "MODEL_ERROR"):
+            with pytest.raises(ValueError, match="^MODEL_ERROR$"):
+                demo.tick()
+        failed.assert_called_once_with(route, at, previous, price, 101)
+
+
+@pytest.mark.parametrize("route,qty,part,currency,cash", [
+    ("US-S", 10, 4, "USD", 989900),
+    ("HK-S", 200, 100, "HKD", 599900),
+], ids=["US-S", "HK-S"])
+def test_exit_stale_prediction_before_match(tmp_path, monkeypatch, route, qty, part, currency, cash):
+    predict = feed.predict
+    calls = []
+    opening = None
+
+    def replay(market, index, config):
+        nonlocal opening
+        calls.append((market, index, config.copy()))
+        if len(calls) == 1:
+            opening = predict(market, index, config)
+        return opening.copy()
+
+    with closing(Engine(tmp_path / "exit.db")) as demo:
+        start(demo, route=route, qty=qty, min_move_bps=101)
+        monkeypatch.setattr(feed, "predict", replay)
+        demo.tick()
+        paused = demo.control({"action": "pause"})
+        quote, = paused["quotes"]
+        order, = paused["orders"]
+        fill, = paused["fills"]
+        assert opening == dict(route=route, at=quote["at"], action="BUY")
+        assert (order["side"], order["status"], order["qty"]) == ("BUY", "FILLED", qty)
+        assert fill["order_id"] == order["order_id"] and fill["fee_minor"] == 100
+        assert dict(currency=currency, shares=qty, cash_minor=cash,
+                    reserved_minor=0, reserved_shares=0) in paused["accounts"]
+        assert "exit" in paused["allowed_actions"]
+        with expect_model_halt_without_execution(demo, monkeypatch, "INVALID_SIGNAL"):
+            with pytest.raises(engine.ExitUnconfirmed, match="^EXIT_UNCONFIRMED$") as error:
+                demo.control(dict(action="exit", exit_id=paused["exit_id"], qty=part))
+        cause = error.value.__cause__
+        assert isinstance(cause, ValueError) and str(cause) == "INVALID_SIGNAL"
+        model = dict(model="offline", min_move_bps=101)
+        assert calls == [(route, 0, model), (route, 1, model)]
 
 
 @pytest.mark.parametrize("change", [dict(route="US-C"), dict(route="HK-P"), dict(model="cloud"),
