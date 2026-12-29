@@ -63,6 +63,42 @@ export function accountView(account,data,t) {
   }
 }
 
+// A log entry describes one recorded step. It cannot acknowledge a current control.
+export function eventLabel(code,t) {
+  switch (code) {
+    case 'CONFIGURE': return t('configured')
+    case 'START': return t('started')
+    case 'PAUSE': return t('paused')
+    case 'COMPLETE': return t('complete')
+    case 'HOLD': return t('holdFrame')
+    case 'STOP': return t('stopEvent')
+    case 'STOP_LOSS': return t('stopLossEvent')
+    case 'LIMIT_EXCEEDED': return t('rejected')+' · '+t('riskLimit')
+    case 'NO_POSITION': return t('rejectedSale')+' · '+t('noPosition')
+    case 'INSUFFICIENT_SHARES': return t('rejectedSale')+' · '+t('insufficientShares')
+    case 'NO_NEXT_QUOTE': return t('rejectedSale')+' · '+t('noQuote')
+    case 'QUOTE_STALE':
+    case 'STALE_QUOTE': return t('staleQuote')
+    case 'INVALID_QUOTE': return t('invalidQuote')
+    case 'INVALID_SIGNAL': return t('invalidSignal')
+    case 'MODEL_ERROR': return t('modelError')
+    case 'READY': return t('buyReserved')
+    case 'ATTEMPTED': return t('buyPending')
+    case 'CONFIRMED': return t('buyBooking')
+    case 'FILLED': return t('buyBooked')
+    case 'EXIT_READY': return t('sellReserved')
+    case 'EXIT_ATTEMPTED': return t('sellPending')
+    case 'EXIT_CONFIRMED': return t('sellBooking')
+    case 'EXIT_FILLED': return t('booked')
+    case 'DUPLICATE': return t('duplicateFill')
+    case 'PENDING_ORDER': return t('pendingOrder')
+    case 'UNRESOLVED_ATTEMPT': return t('unresolvedOrder')
+    case 'REVIEW': return t('review')
+    case 'RECONCILED': return t('reconciled')
+    default: return t('unknownEvent')
+  }
+}
+
 export function stopReason(data) {
   if (data?.status !== 'STOPPED') return null
   return data.stop_reason

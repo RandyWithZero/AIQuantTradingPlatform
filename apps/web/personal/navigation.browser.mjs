@@ -14,6 +14,20 @@ const headings = {
     'Event log','Offline stock backtest','Synthetic broker reports · Read only'],
 }
 
+// Independent display cases, not a single order history or control receipt.
+const logCases = [
+  ['HOLD','本帧无开仓指令','No opening order this frame'],
+  ['LIMIT_EXCEEDED','已拒绝 · 超过风控限额','Rejected · Risk limit exceeded'],
+  ['FILLED','买入已入账','Purchase booked'],
+  ['STOP','记录手动急停','Manual emergency stop recorded'],
+  ['STOP_LOSS','触发止损','Stop loss triggered'],
+  ['EXIT_CONFIRMED','卖出待入账','Sale awaiting booking'],
+  ['UNRESOLVED_ATTEMPT','重启后订单未决，须对账。','Order unresolved after restart. Reconciliation required.'],
+  ['RECONCILED','重启对账完成','Restart reconciliation complete'],
+  ['FUTURE_FILLED','未识别事件','Unrecognized event'],
+  ['HOLD','本帧无开仓指令','No opening order this frame'],
+]
+
 // Only NAVIGATION_SYNTHETIC. A paused purchase with no receipt for the attempted reduction.
 function pausedPurchase() {
   const at = '2026-03-09T13:30:00.000Z'
@@ -39,8 +53,29 @@ function pausedPurchase() {
         win_rate_bps:null,max_drawdown_bps:1,realized_minor:-68,closed_trades:0},
       {strategy:'flat',currency:'HKD',net_minor:0,fees_minor:100,return_bps:0,
         win_rate_bps:0,max_drawdown_bps:1,realized_minor:0,closed_trades:1},
-    ],logs:[],
+    ],
+    logs:logCases.map(([code],i) => ({code,at:new Date(Date.UTC(2026,2,9,15,0,i,123)).toISOString()})),
   }
+}
+
+async function checkEventLog(page,en,logs) {
+  const table = page.getByRole('table',{name:en ? 'Event log' : '事件日志',exact:true})
+  const headers = en ? ['Code','Meaning','UTC'] : ['事件代码','事件说明','UTC']
+  assert.deepEqual(await table.locator('th').allTextContents(),headers)
+  const rows = await table.locator('tbody tr').evaluateAll(nodes => nodes.map(row => ({
+    labels:Array.from(row.cells,cell => cell.dataset.label),
+    values:Array.from(row.cells,cell => cell.textContent),
+    at:row.querySelector('time')?.dateTime,
+  })))
+  assert.deepEqual(rows,logCases.map(([code,zhText,enText],i) => {
+    const {at} = logs[i]
+    return {labels:headers,values:[code,en ? enText : zhText,at.replace('T',' ').replace('Z',' UTC')],at}
+  }))
+  assert.ok(await table.locator('td > span').evaluateAll(cells => cells.length > 0 && cells.every(cell => {
+    const box = cell.getBoundingClientRect()
+    return box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= innerWidth &&
+      cell.scrollWidth <= cell.clientWidth && getComputedStyle(cell).visibility === 'visible'
+  })))
 }
 
 async function checkPerformance(page,en,invalid = false) {
@@ -287,6 +322,14 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         assert.equal(await links.first().isHidden(),narrow)
         assert.equal(page.url(),origin+'/')
         await checkStop()
+        if (id === 'strategy') {
+          const rule = page.getByRole('region',{name:headings[lang][index],exact:true}).locator('#opening-rule')
+          assert.ok(await rule.isVisible())
+          assert.equal(await rule.textContent(),en ?
+            'The strategy checks for an entry only on the first quote. Changing order size or the signal threshold later cannot trigger an entry.' :
+            '策略仅在首帧行情判定是否开仓。之后修改每单股数或信号阈值不会重新触发开仓。')
+        }
+        if (synthetic && id === 'events') await checkEventLog(page,en,data.logs)
         await preserved(en)
         if (synthetic && id === 'performance') {
           const current = await checkPerformance(page,en)
@@ -303,7 +346,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   if (synthetic) {
     async function cleared(en) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
-      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,input,.metric-change').count(),0)
+      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,input,.metric-change,#opening-rule').count(),0)
+      assert.doesNotMatch(await page.locator('main').textContent(),/FUTURE_FILLED|UNRESOLVED_ATTEMPT|15:00:00\.123/)
       assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
       assert.ok(await stop.isDisabled())
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :

@@ -36,6 +36,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
   if (Object.hasOwn(current,'min_move_bps'))
     numbers.push(['min_move_bps',t('signalThreshold'),10000])
   return <Panel id="strategy" title={t('settings')} icon="market">
+    <p className="quiet" id="opening-rule">{t('openingRule')}</p>
     <form onSubmit={e => {
       e.preventDefault()
       if (canSave) save(form)

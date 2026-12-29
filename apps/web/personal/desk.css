@@ -38,6 +38,7 @@ h2[id] { scroll-margin-top:28px }
 .desk { display:grid; grid-template-columns:minmax(0,1fr); gap:18px }
 .desk fieldset { grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); align-items:end }
 .stack { display:flex; flex-direction:column; gap:16px; min-width:0 }
+#opening-rule { margin-bottom:14px }
 section,.state { background:white; border:1px solid var(--edge); border-radius:9px; padding:18px; min-width:0 }
 .state { margin-bottom:16px; border-left:5px solid var(--accent); gap:14px }
 .state strong { margin-right:auto; font-size:19px }

@@ -4,7 +4,7 @@ import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
 import {controller} from './control.mjs'
 import {exitBasis,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,canApplyConfig,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
@@ -35,6 +35,47 @@ test('all desk labels have explicit keys and both translations',() => {
     assert.throws(() => t('constructor'),/Missing personal message/)
   }
   assert.throws(() => translator('invalid'),RangeError)
+})
+
+test('entry is checked only once and event meanings preserve pending and unknown outcomes',() => {
+  assert.equal(zh('openingRule'),'策略仅在首帧行情判定是否开仓。之后修改每单股数或信号阈值不会重新触发开仓。')
+  assert.equal(en('openingRule'),'The strategy checks for an entry only on the first quote. Changing order size or the signal threshold later cannot trigger an entry.')
+  for (const [code,chinese,english] of [
+    ['CONFIGURE','已应用配置','Settings applied'],
+    ['START','已启动自动回放','Automatic replay started'],
+    ['PAUSE','已暂停','Paused'],
+    ['COMPLETE','回放结束','Replay complete'],
+    ['HOLD','本帧无开仓指令','No opening order this frame'],
+    ['STOP','记录手动急停','Manual emergency stop recorded'],
+    ['STOP_LOSS','触发止损','Stop loss triggered'],
+    ['LIMIT_EXCEEDED','已拒绝 · 超过风控限额','Rejected · Risk limit exceeded'],
+    ['NO_POSITION','卖出已拒绝 · 当前无持仓','Sale rejected · No shares held'],
+    ['INSUFFICIENT_SHARES','卖出已拒绝 · 卖出股数超过持仓','Sale rejected · Quantity exceeds position'],
+    ['NO_NEXT_QUOTE','卖出已拒绝 · 没有下一帧报价','Sale rejected · No next quote'],
+    ['QUOTE_STALE','行情已过期','Quote expired'],
+    ['STALE_QUOTE','行情已过期','Quote expired'],
+    ['INVALID_QUOTE','行情无效','Invalid quote'],
+    ['INVALID_SIGNAL','信号无效','Invalid signal'],
+    ['MODEL_ERROR','离线模型出错','Offline model error'],
+    ['READY','买入资金已预留','Funds reserved for purchase'],
+    ['ATTEMPTED','买入待确认','Buy awaiting confirmation'],
+    ['CONFIRMED','买入待入账','Buy awaiting booking'],
+    ['FILLED','买入已入账','Purchase booked'],
+    ['EXIT_READY','卖出股数已冻结','Shares reserved for sale'],
+    ['EXIT_ATTEMPTED','卖出待确认','Sale awaiting confirmation'],
+    ['EXIT_CONFIRMED','卖出待入账','Sale awaiting booking'],
+    ['EXIT_FILLED','卖出已入账','Sale booked'],
+    ['DUPLICATE','重复回调，未重复入账','Duplicate callback, no new booking'],
+    ['PENDING_ORDER','订单未决','Unresolved order'],
+    ['UNRESOLVED_ATTEMPT','重启后订单未决，须对账。','Order unresolved after restart. Reconciliation required.'],
+    ['REVIEW','等待对账','Reconciliation required'],
+    ['RECONCILED','重启对账完成','Restart reconciliation complete'],
+    ['NOT_FILLED','未识别事件','Unrecognized event'],
+    ['constructor','未识别事件','Unrecognized event'],
+  ]) {
+    assert.equal(eventLabel(code,zh),chinese,code)
+    assert.equal(eventLabel(code,en),english,code)
+  }
 })
 
 function snapshot(status='PAUSED') {

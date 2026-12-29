@@ -1,5 +1,5 @@
 import {Panel,Grid} from './shell.jsx'
-import {accountView,hundredths as amount,metricRow} from './state.mjs'
+import {accountView,eventLabel,hundredths as amount,metricRow} from './state.mjs'
 import {orderLabel,reasonLabel} from './exit.mjs'
 
 const stamp = iso => <time dateTime={iso}>{iso.replace('T',' ').replace('Z',' UTC')}</time>
@@ -34,7 +34,8 @@ export function Ledger({data,t}) {
       [t('executionId'),order,strategy,route,money,side,shares,price,fees,'UTC'],
       fills.map(f => [f.execution_id,f.order_id,f.strategy,f.route,f.currency,direction(f),f.qty,
         amount(f.price_minor),amount(f.fee_minor),stamp(f.at)])],
-    ['events',t('log'),'info',[t('code'),'UTC'],logs.map(l => [l.code,stamp(l.at)])],
+    ['events',t('log'),'info',[t('code'),t('meaning'),'UTC'],
+      logs.map(l => [l.code,eventLabel(l.code,t),stamp(l.at)])],
   ]
   return <div className="stack">
     <Panel id="positions" title={t('positions')} icon="account">
