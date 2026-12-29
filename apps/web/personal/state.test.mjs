@@ -232,14 +232,28 @@ test('missing scope, wrong switches, unauthorized controls and stopped runs fail
     assert.equal(permitted(snapshot('STOPPED'),action),false)
 })
 
-test('a STOP receipt with actions still enabled cannot confirm the request',async () => {
+test('a contradictory STOP receipt stays unverified in both languages and blocks controls',async () => {
   let latest
   const inconsistent = {...stopped('STOP'),allowed_actions:['start']}
-  const desk = controller(async command => command ? inconsistent : bought(),state => {latest=state})
+  const frames = [bought(),inconsistent,inconsistent]
+  const sent = []
+  const desk = controller(async command => {
+    if (command) sent.push(command.action)
+    return frames.shift()
+  },state => {latest=state})
   await desk.update()
-  await desk.update({action:'stop'})
-  assert.equal(latest.outcome,'unknown')
-  assert.equal(permitted(latest.data,'start'),false)
+  for (const command of [{action:'stop'},undefined]) {
+    await desk.update(command)
+    assert.equal(latest.action,'stop')
+    assert.equal(latest.outcome,'unknown')
+    assert.equal(stoppedLabel(latest.data,zh),'状态不一致，急停未核实')
+    assert.equal(stoppedLabel(latest.data,en),'Inconsistent state · emergency stop unverified')
+    for (const action of ['start','configure','pause','stop']) {
+      assert.equal(permitted(latest.data,action),false)
+      await desk.update({action,config:latest.data.config})
+    }
+    assert.deepEqual(sent,['stop'])
+  }
 })
 
 test('no duplicate start or stale success after an emergency stop',async () => {

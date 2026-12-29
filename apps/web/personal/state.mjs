@@ -61,7 +61,9 @@ export function stopReason(data) {
 export function stoppedLabel(data,t) {
   switch (stopReason(data)) {
     case 'STOP_LOSS': return t('Stop-loss halt','已止损停机')
-    case 'STOP': return t('Manual emergency stop','已手动急停')
+    case 'STOP': return confirmed(data,{action:'stop'}) ?
+      t('Manual emergency stop','已手动急停') :
+      t('Inconsistent state · emergency stop unverified','状态不一致，急停未核实')
     default: return t('Stopped · reason unknown','已停机 · 原因未知')
   }
 }
