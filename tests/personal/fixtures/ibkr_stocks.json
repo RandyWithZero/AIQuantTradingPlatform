@@ -1,0 +1,54 @@
+{
+  "US-S": {
+    "source": "IBKR",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "live_enabled": false,
+    "allow_options": false,
+    "contract_id": "US-S",
+    "venue": "SIM-US-EQ",
+    "instrument_id": "SYNTH",
+    "currency": "USD",
+    "qty_unit": "SHARE",
+    "at": "2026-03-09T13:30:00.000Z",
+    "orderId": "O-US",
+    "action": "BUY",
+    "totalQuantity": 10,
+    "status": "Filled",
+    "position": 10,
+    "execution": {
+      "orderId": "O-US",
+      "execId": "E-US",
+      "shares": 10,
+      "price": "10.00",
+      "commission": "1.25",
+      "commissionCurrency": "USD"
+    }
+  },
+  "HK-S": {
+    "source": "IBKR",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "live_enabled": false,
+    "allow_options": false,
+    "contract_id": "HK-S",
+    "venue": "SIM-HK-EQ",
+    "instrument_id": "HK_SYNTH",
+    "currency": "HKD",
+    "qty_unit": "SHARE",
+    "at": "2026-03-09T05:00:00.000Z",
+    "orderId": "O-HK",
+    "action": "BUY",
+    "totalQuantity": 200,
+    "status": "Filled",
+    "position": 200,
+    "execution": {
+      "orderId": "O-HK",
+      "execId": "E-HK",
+      "shares": 200,
+      "price": "20.00",
+      "commission": "2.30",
+      "commissionCurrency": "HKD"
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "US-S": {
+    "source": "TIGER",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "live_enabled": false,
+    "allow_options": false,
+    "contract_id": "US-S",
+    "venue": "SIM-US-EQ",
+    "instrument_id": "SYNTH",
+    "currency": "USD",
+    "qty_unit": "SHARE",
+    "at": "2026-03-09T13:30:00.000Z",
+    "order_id": "O-US",
+    "side": "BUY",
+    "quantity": 10,
+    "lots": 10,
+    "state": "FILLED",
+    "held_shares": 10,
+    "trade": {
+      "order_id": "O-US",
+      "trade_id": "E-US",
+      "quantity": 10,
+      "price_minor": 1000,
+      "fee_minor": 125,
+      "fee_currency": "USD"
+    }
+  },
+  "HK-S": {
+    "source": "TIGER",
+    "environment": "SIMULATOR",
+    "account_id": "A",
+    "live_enabled": false,
+    "allow_options": false,
+    "contract_id": "HK-S",
+    "venue": "SIM-HK-EQ",
+    "instrument_id": "HK_SYNTH",
+    "currency": "HKD",
+    "qty_unit": "SHARE",
+    "at": "2026-03-09T05:00:00.000Z",
+    "order_id": "O-HK",
+    "side": "BUY",
+    "quantity": 200,
+    "lots": 2,
+    "state": "FILLED",
+    "held_shares": 200,
+    "trade": {
+      "order_id": "O-HK",
+      "trade_id": "E-HK",
+      "quantity": 200,
+      "price_minor": 2000,
+      "fee_minor": 230,
+      "fee_currency": "HKD"
+    }
+  }
+}
