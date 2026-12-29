@@ -36,6 +36,14 @@ python -B -m backend.personal --db /work/demo.sqlite3
 2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。
 3. 跨过下一步进周期，后读须与停机快照一致。停机后 start 和 configure 应返回 400、`{"error":"CONTROL_DENIED"}`。原进程退出后再开同库，仅对账日志可新增 RECONCILED。复核原订单、成交键、标价序列、费用、持仓、现金、指标与停机原因，不以日志时间代行情时间。
 
+纯后端[回环专项](../../tests/personal/test_http.py)从仓库根串行运行，独占容器内 127.0.0.1:8765，由测试自行启动和回收服务子进程。独立监护须覆盖父进程和全部子进程，未获准不得运行。无需页面、Node、浏览器或字体。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
+```
+
+`test_http_stop_and_restart[STOP]` 与 `[STOP_LOSS]` 在停机后用新只读连接留存原单、账头和逐行流水，原服务退出后复核，再由新进程重开同库。另用 `test_http_stop_before_opening` 在首个买入机会前停机，核零单零账。若未赶上指定窗口则该例失败，不补发。只覆盖独占端口、自动步进及确认停机后的进程重开，不证明断电恢复、运行中撤单或平仓。
+
 ## 调用与验收
 
 - [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。

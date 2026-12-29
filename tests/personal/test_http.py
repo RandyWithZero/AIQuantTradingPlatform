@@ -1,0 +1,160 @@
+"""Serial, isolated loopback checks. Each writer owns the real CLI and one SQLite file."""
+import json
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+
+import pytest
+
+from backend.data.outbox import digest
+from backend.personal.__main__ import HOST, ORIGIN, PORT
+
+
+@contextmanager
+def service(path):
+    command = [sys.executable, "-B", "-m", "backend.personal", "--api-only", "--db", str(path)]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+        try:
+            # A busy port must fail startup, never send controls to another listener.
+            assert select.select([child.stdout], [], [], 15)[0], "service startup timed out"
+            assert child.stdout.readline() == f"SIMULATOR/A  {ORIGIN}/\n".encode()
+            assert child.poll() is None
+            yield
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
+        assert child.returncode == -signal.SIGTERM
+
+
+def exchange(command=None, *, expected=200, path=None):
+    method = "GET" if command is None else "POST"
+    if path is None:
+        path = "/api/state" if command is None else "/api/control"
+    headers = {"Origin": ORIGIN, "Content-Type": "application/json"}
+    with closing(HTTPConnection(HOST, PORT, timeout=5)) as conn:
+        conn.request(method, path, None if command is None else json.dumps(command), headers)
+        response = conn.getresponse()
+        assert response.status == expected
+        assert response.getheader("Cache-Control") == "no-store"
+        return json.loads(response.read())
+
+
+def wait_for_fill_or_stop(reason):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        state = exchange()
+        if reason == "STOP_LOSS" and state["status"] == "STOPPED":
+            return state
+        assert state["status"] == "RUNNING"
+        if reason == "STOP" and state["fills"]:
+            order, = state["orders"]
+            fill, = state["fills"]
+            assert order["status"] == "FILLED" and order["order_id"] == fill["order_id"]
+            assert fill["qty"] == 10
+            stopped = exchange({"action": "stop"})
+            assert stopped["fills"] == state["fills"]
+            assert stopped["quotes"][:len(state["quotes"])] == state["quotes"]
+            return stopped
+        time.sleep(0.1)
+    pytest.fail(f"no {reason} observation within deadline")
+
+
+def check_fence(stopped):
+    assert stopped["status"] == "STOPPED" and stopped["allowed_actions"] == []
+    assert exchange() == stopped
+    for command in ({"action": "start"}, {"action": "configure", "config": stopped["config"]},
+                    {"action": "pause"}, {"action": "stop"}):
+        assert exchange(command, expected=400) == {"error": "CONTROL_DENIED"}
+    # Cross a full automatic step without relying on the UI to suppress controls.
+    time.sleep(2.1)
+    assert exchange() == stopped
+
+
+def durable(path, stopped):
+    """Read the original OMS evidence and postings without opening another writer."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        raw, seal = db.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
+        oms = json.loads(raw)
+        assert digest(oms) == seal
+        for field in ("status", "stop_reason", "config", "quotes", "logs"):
+            assert oms[field] == stopped[field]
+        head = db.execute("SELECT revision,head FROM core_book WHERE id=1").fetchone()
+        journal = db.execute("SELECT * FROM core_journal ORDER BY seq").fetchall()
+    assert head[0] == len(journal)
+    if not stopped["fills"]:
+        assert not oms["orders"] and not journal
+    else:
+        original, = oms["orders"]
+        fill, = stopped["fills"]
+        assert original["order_id"] == fill["order_id"]
+        assert original["execution_id"] == fill["execution_id"]
+        assert original["state"]["reserved"] == 0
+        assert [original["counts"][key] for key in ("calls", "submissions", "acceptances", "fills")] == [1]*4
+        assert [row[1] for row in journal] == ["BUY"] + ["MARK"] * len(stopped["quotes"])
+        assert json.loads(journal[0][2]) == fill
+        assert [json.loads(row[2]) for row in journal[1:]] == stopped["quotes"]
+    return oms["orders"], head, journal
+
+
+@pytest.mark.parametrize("reason", ["STOP", "STOP_LOSS"])
+def test_http_stop_and_restart(tmp_path, reason):
+    path = tmp_path / "desk.sqlite3"
+    with service(path):
+        assert exchange(path="/", expected=404) == {}
+        initial = exchange()
+        assert initial["status"] == "PAUSED" and not initial["orders"]
+        assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
+        assert initial["live_enabled"] is initial["allow_options"] is False
+        assert exchange({"action": "start"})["status"] == "RUNNING"
+        stopped = wait_for_fill_or_stop(reason)
+        assert stopped["stop_reason"] == stopped["logs"][-1]["code"] == reason
+        assert stopped["valuation_invalid"] is False
+        order, = stopped["orders"]
+        fill, = stopped["fills"]
+        assert order["status"] == "FILLED" and order["order_id"] == fill["order_id"]
+        assert (fill["route"], fill["qty"], fill["price_minor"], fill["fee_minor"]) == ("US-S", 10, 1000, 100)
+        assert dict(currency="USD", shares=10, cash_minor=989900, reserved_minor=0) in stopped["accounts"]
+        count = len(stopped["quotes"])
+        assert (1 <= count <= 3) if reason == "STOP" else (count == 4)
+        assert stopped["quotes"] == [
+            dict(route="US-S", at=f"2026-03-09T13:30:0{i}.000Z", price_minor=price)
+            for i, price in enumerate((1000, 1020, 990, 950)[:count])
+        ]
+        metric, = stopped["metrics"]
+        assert metric["fees_minor"] == 100 and metric["win_rate_bps"] is None
+        assert metric["net_minor"] == 10 * stopped["quotes"][-1]["price_minor"] - 10100
+        evidence = durable(path, stopped)
+        check_fence(stopped)
+    assert durable(path, stopped) == evidence
+    with service(path):
+        reopened = exchange()
+        assert reopened["logs"][-1]["code"] == "RECONCILED"
+        assert dict(reopened, logs=reopened["logs"][:-1]) == stopped
+        check_fence(reopened)
+    assert durable(path, reopened) == evidence
+
+
+def test_http_stop_before_opening(tmp_path):
+    # The one-order cap cannot explain zero orders when the first BUY is still due.
+    path = tmp_path / "before.sqlite3"
+    with service(path):
+        assert exchange({"action": "start"})["status"] == "RUNNING"
+        stopped = exchange({"action": "stop"})
+        assert stopped["stop_reason"] == "STOP"
+        assert not any(stopped[k] for k in ("orders", "fills", "quotes", "metrics"))
+        assert all(a["reserved_minor"] == a["shares"] == 0 and a["cash_minor"] == 1000000
+                   for a in stopped["accounts"])
+        check_fence(stopped)
+    durable(path, stopped)
