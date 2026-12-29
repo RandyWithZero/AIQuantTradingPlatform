@@ -235,13 +235,18 @@ test('missing scope, wrong switches, unauthorized controls and stopped runs fail
 test('a contradictory STOP receipt stays unverified in both languages and blocks controls',async () => {
   let latest
   const inconsistent = {...stopped('STOP'),allowed_actions:['start']}
-  const frames = [bought(),inconsistent,inconsistent]
+  const polled = {...stopped('STOP'),allowed_actions:['start'],
+    logs:[{code:'RECONCILED',at:'2026-03-09T14:01:00.000Z'}]}
+  const frames = [bought(),inconsistent,polled]
+  const requests = []
   const sent = []
   const desk = controller(async command => {
+    requests.push(command ? 'POST '+command.action : 'GET')
     if (command) sent.push(command.action)
     return frames.shift()
   },state => {latest=state})
   await desk.update()
+  assert.deepEqual(requests,['GET'])
   for (const command of [{action:'stop'},undefined]) {
     await desk.update(command)
     assert.equal(latest.action,'stop')
@@ -253,6 +258,8 @@ test('a contradictory STOP receipt stays unverified in both languages and blocks
       await desk.update({action,config:latest.data.config})
     }
     assert.deepEqual(sent,['stop'])
+    assert.deepEqual(requests,command ? ['GET','POST stop'] : ['GET','POST stop','GET'])
+    assert.deepEqual(latest.data.logs,command ? [] : [{code:'RECONCILED',at:'2026-03-09T14:01:00.000Z'}])
   }
 })
 
