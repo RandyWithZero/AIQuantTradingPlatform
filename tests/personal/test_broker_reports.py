@@ -114,3 +114,24 @@ def test_reject_invalid_execution(source, fill, field, bad, reason):
     value[fill][field] = bad
     with pytest.raises(ValueError, match=f"^{reason}$"):
         convert_stock(source, encode(value))
+
+
+@pytest.mark.parametrize("source,fill,fee", [
+    ("IBKR", "execution", "commission"),
+    ("TIGER", "trade", "fee_minor"),
+])
+def test_missing_fee_or_fill_is_not_zero(source, fill, fee):
+    value = packet(source, "US-S")
+    del value[fill][fee]
+    with pytest.raises(ValueError, match="^EXECUTION_MISMATCH$"):
+        convert_stock(source, encode(value))
+    value[fill] = None
+    with pytest.raises(ValueError, match="^STATUS_MISMATCH$"):
+        convert_stock(source, encode(value))
+
+
+def test_reject_duplicate_status_before_normalization():
+    raw = encode(packet("IBKR", "US-S"))
+    ambiguous = raw.replace(b'"status":', b'"status":"UNMAPPED","status":')
+    with pytest.raises(ValueError, match="^INVALID_DOCUMENT$"):
+        convert_stock("IBKR", ambiguous)
