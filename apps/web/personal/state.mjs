@@ -24,11 +24,18 @@ export function hundredths(value) {
   return (value < 0 ? '−' : '')+digits.slice(0,-2)+'.'+digits.slice(-2)
 }
 
-export function metricRow(m,t) {
+export function metricRow(m,t,renderChange = text => text) {
   const unknown = t('unknown')
   const percent = value => value === null ? unknown : hundredths(value)+'%'
-  return [m.strategy,m.currency,m.net_minor === null ? unknown : hundredths(m.net_minor),
-    percent(m.return_bps),hundredths(m.fees_minor),
+  // The ledger rounds basis points independently. A nonzero P&L can have a flat return.
+  function change(value,suffix) {
+    if (value === null) return renderChange(unknown,'unknown',null)
+    const text = hundredths(value)+suffix
+    if (value > 0) return renderChange(text,'gain',t('gain'))
+    if (value < 0) return renderChange(text,'loss',t('loss'))
+    return renderChange(text,'flat',t('flat'))
+  }
+  return [m.strategy,m.currency,change(m.net_minor,''),change(m.return_bps,'%'),hundredths(m.fees_minor),
     m.win_rate_bps === null ? '—' : percent(m.win_rate_bps),percent(m.max_drawdown_bps),
     hundredths(m.realized_minor),m.closed_trades]
 }

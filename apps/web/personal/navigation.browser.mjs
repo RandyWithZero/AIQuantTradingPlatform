@@ -29,9 +29,61 @@ function pausedPurchase() {
     quotes:[{route:'US-S',at,price_minor:1000}],
     orders:[{...buy,side:'BUY',status:'FILLED',reason:null}],
     fills:[{...buy,execution_id:'nav-fill',fee_minor:100}],
-    metrics:[{strategy:'demo',currency:'USD',net_minor:-100,fees_minor:100,return_bps:-1,
-      win_rate_bps:null,max_drawdown_bps:1,realized_minor:0,closed_trades:0}],logs:[],
+    // Display-only rows exercise repeated strategy / currency keys across distinct pairs.
+    metrics:[
+      {strategy:'demo',currency:'USD',net_minor:-100,fees_minor:100,return_bps:-1,
+        win_rate_bps:null,max_drawdown_bps:1,realized_minor:0,closed_trades:0},
+      {strategy:'demo',currency:'HKD',net_minor:6800,fees_minor:200,return_bps:68,
+        win_rate_bps:null,max_drawdown_bps:1,realized_minor:2850,closed_trades:0},
+      {strategy:'rounded',currency:'USD',net_minor:-8,fees_minor:200,return_bps:0,
+        win_rate_bps:null,max_drawdown_bps:1,realized_minor:-68,closed_trades:0},
+      {strategy:'flat',currency:'HKD',net_minor:0,fees_minor:100,return_bps:0,
+        win_rate_bps:0,max_drawdown_bps:1,realized_minor:0,closed_trades:1},
+    ],logs:[],
   }
+}
+
+async function checkPerformance(page,en,invalid = false) {
+  const table = page.getByRole('table',{name:en ? 'Strategy results' : '策略表现',exact:true})
+  const rows = table.locator('tbody tr')
+  const gain = en ? 'Gain' : '盈利'
+  const loss = en ? 'Loss' : '亏损'
+  const flat = en ? 'Flat' : '持平'
+  const unknown = en ? 'Unknown' : '未知'
+  const expected = [
+    ['demo','USD','−1.00 '+loss,'−0.01% '+loss,'1.00','—','0.01%','0.00','0'],
+    ['demo','HKD','68.00 '+gain,'0.68% '+gain,'2.00','—','0.01%','28.50','0'],
+    ['rounded','USD','−0.08 '+loss,'0.00% '+flat,'2.00','—','0.01%','−0.68','0'],
+    ['flat','HKD','0.00 '+flat,'0.00% '+flat,'1.00','0.00%','0.01%','0.00','1'],
+  ]
+  assert.equal(await rows.count(),expected.length)
+  for (const [i,row] of expected.entries()) {
+    if (invalid) row[2] = row[3] = row[6] = unknown
+    assert.deepEqual(await rows.nth(i).locator('td').allTextContents(),row)
+  }
+  const markers = await table.locator('.metric-change').evaluateAll(nodes => {
+    function visible(node) {
+      const rect = node.getBoundingClientRect()
+      const style = getComputedStyle(node)
+      return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= innerWidth &&
+        style.visibility === 'visible' && Number(style.opacity) > 0 &&
+        !(style.color.startsWith('rgba(') && style.color.endsWith(', 0)'))
+    }
+    return nodes.map(node => {
+      const label = node.querySelector('small')
+      return [node.dataset.tone,getComputedStyle(node).color,visible(node) && (!label || visible(label))]
+    })
+  })
+  const tones = ['loss','loss','gain','gain','loss','flat','flat','flat']
+  assert.deepEqual(markers.map(([tone]) => tone),invalid ? tones.fill('unknown') : tones)
+  const palette = new Map()
+  for (const [tone,color,visible] of markers) {
+    assert.ok(visible)
+    if (palette.has(tone)) assert.equal(color,palette.get(tone))
+    palette.set(tone,color)
+  }
+  assert.equal(new Set(palette.values()).size,palette.size)
+  return palette
 }
 
 // Observe the original interval and fetch synchronously. A spare tick cannot pay for a later read.
@@ -64,7 +116,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const assets = new Set(['/','/app.css','/app.js'].map(path => origin+path))
   const sample = synthetic && pausedPurchase()
   let reads = 0
-  let clear = false
+  let stateReply = sample
   let allowSetup = false
   page.on('pageerror',error => faults.push(error.name))
   await page.addInitScript(observePolling)
@@ -76,7 +128,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       if (url === origin+'/api/state') {
         reads++
         if (!synthetic) return route.continue()
-        return route.fulfill({json:clear ? {...sample,allowed_actions:null} : sample})
+        return route.fulfill({json:stateReply})
       }
     }
     if (allowSetup && request.method() === 'POST' && url === origin+'/api/control') {
@@ -103,6 +155,13 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const draft = page.locator('.desk input[type=number]').first()
   const backtest = page.locator('#backtest input').first()
   const alert = page.locator('.state [role=alert]')
+  const sellQuantity = en => page.getByRole('spinbutton',{name:en ? 'Shares to sell' : '卖出股数',exact:true})
+  async function checkLocked(en) {
+    const input = sellQuantity(en)
+    assert.ok(await input.isDisabled())
+    // Include the enclosing fieldset's native lock. An ARIA flag alone cannot prevent editing.
+    assert.ok(await input.evaluate(node => node.matches('input:disabled')))
+  }
   const press = key => page.keyboard.press(key)
   const focused = locator => locator.evaluate(node => node === document.activeElement)
   await links.first().waitFor()
@@ -111,10 +170,16 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   assert.equal(assets.size,0)
   await page.evaluate(() => { window.navReads.armed = true })
   if (synthetic) {
-    await page.getByRole('spinbutton',{name:'卖出股数'}).fill('4')
+    assert.ok(data.allowed_actions.includes('exit'))
+    const input = sellQuantity(false)
+    assert.ok(await input.isEnabled())
+    await input.fill('4')
+    assert.equal(await input.inputValue(),'4')
+    assert.ok(await page.getByRole('button',{name:'提交模拟卖出'}).isEnabled())
     allowSetup = true
     await page.getByRole('button',{name:'提交模拟卖出'}).click()
     await alert.waitFor()
+    await checkLocked(false)
     assert.deepEqual(writes,[{action:'exit',exit_id:'nav-exit',qty:4}])
   } else {
     await draft.fill('11')
@@ -130,6 +195,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
         '卖出未核实，请核对订单与成交，勿重发。')
       assert.ok(await draft.isDisabled())
+      await checkLocked(en)
       assert.ok(await page.getByRole('button',{name:en ? 'Submit simulated sale' : '提交模拟卖出'}).isDisabled())
       assert.equal(await page.getByText('nav-fill',{exact:true}).count(),1)
     } else {
@@ -157,7 +223,9 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     const file = join(shots,['navigation',lang,width,phase].join('-')+'.png')
     writeFileSync(file,await page.screenshot(),{flag:'wx',mode:0o600})
   }
-  for (const width of [1280,320]) {
+  const widths = [1280,320]
+  let palette
+  for (const width of widths) {
     const narrow = width === 320
     await page.setViewportSize({width,height:900})
     for (const lang of ['zh-CN','en']) {
@@ -220,6 +288,11 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         assert.equal(page.url(),origin+'/')
         await checkStop()
         await preserved(en)
+        if (synthetic && id === 'performance') {
+          const current = await checkPerformance(page,en)
+          if (palette) assert.deepEqual(current,palette)
+          else palette = current
+        }
         await returnToStop()
       }
     }
@@ -230,24 +303,43 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   if (synthetic) {
     async function cleared(en) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
-      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,input').count(),0)
-      assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00/)
+      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,input,.metric-change').count(),0)
+      assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
       assert.ok(await stop.isDisabled())
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
         '卖出未核实，请核对订单与成交，勿重发。')
     }
-    clear = true
+    stateReply = {...sample,allowed_actions:null}
     await poll()
     await page.locator('.desk').waitFor({state:'detached'})
     await cleared(true)
     await page.locator('button[lang="zh-CN"]').click()
     await cleared(false)
-    // Restore only through the scheduled read, then exercise the original suspend handler.
-    clear = false
+    // An unspent ID rules out a lock caused only by reuse of nav-exit.
+    stateReply = {...sample,exit_id:'nav-next'}
     await poll()
     await page.getByText('nav-fill',{exact:true}).waitFor()
     assert.ok(await draft.isDisabled())
+    await checkLocked(false)
     assert.ok(await stop.isEnabled())
+    await checkPerformance(page,false)
+    stateReply = {...sample,status:'REVIEW',valuation_invalid:true,allowed_actions:[],
+      metrics:sample.metrics.map(row => ({...row,net_minor:null,return_bps:null,max_drawdown_bps:null}))}
+    await poll()
+    await page.locator('.metric-change[data-tone=unknown]').first().waitFor()
+    for (const width of widths) {
+      await page.setViewportSize({width,height:900})
+      for (const lang of ['en','zh-CN']) {
+        await page.locator('button[lang="'+lang+'"]').click()
+        const unknown = await checkPerformance(page,lang === 'en',true)
+        assert.ok(![...palette.values()].includes(unknown.get('unknown')))
+      }
+    }
+    stateReply = sample
+    await poll()
+    await page.locator('.metric-change[data-tone=loss]').first().waitFor()
+    await checkPerformance(page,false)
+    await checkLocked(false)
     await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
     await cleared(false)
   }

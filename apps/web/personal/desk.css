@@ -76,6 +76,12 @@ th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:any
 th { font-weight:500; color:var(--muted); background:#f5f8fa }
 td { font-family:var(--mono) }
 td span { display:block; max-width:26ch }
+.metric-change { display:inline-block; padding:4px 7px; border-radius:5px; font-size:16px }
+.metric-change small { display:block; color:inherit; font:600 13px/1.4 "Liberation Sans",sans-serif }
+.metric-change[data-tone=gain] { color:var(--accent); background:var(--tint) }
+.metric-change[data-tone=loss] { color:var(--danger); background:#fff0eb }
+.metric-change[data-tone=flat] { color:var(--ink); background:#edf1f4 }
+.metric-change[data-tone=unknown] { color:#704900; background:#fff5d6 }
 tr:last-child td { border:0 }
 footer { margin:20px 0 32px }
 @media(max-width:1100px) {

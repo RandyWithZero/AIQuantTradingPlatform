@@ -4,6 +4,12 @@ import {orderLabel,reasonLabel} from './exit.mjs'
 
 const stamp = iso => <time dateTime={iso}>{iso.replace('T',' ').replace('Z',' UTC')}</time>
 
+function changeCell(text,tone,label) {
+  return <strong className="metric-change" data-tone={tone}>
+    {text}{label && <small> {label}</small>}
+  </strong>
+}
+
 export function Ledger({data,t}) {
   const {accounts,orders,fills,metrics,logs} = data
   const strategy = t('strategy')
@@ -19,7 +25,7 @@ export function Ledger({data,t}) {
     ['performance',t('results'),'market',
       [strategy,money,t('net'),t('returns'),fees,t('winRate'),t('drawdown'),
         t('realized'),t('closed')],
-      metrics.map(m => metricRow(m,t))],
+      metrics.map(m => metricRow(m,t,changeCell))],
     ['orders',t('orders'),'sources',
       [order,strategy,route,money,side,shares,price,t('state'),t('reason'),'UTC'],
       orders.map(o => [o.order_id,o.strategy,o.route,o.currency,direction(o),o.qty,amount(o.price_minor),

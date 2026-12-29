@@ -61,7 +61,11 @@ export async function exerciseExit(page,paused,press) {
       if (await page.locator('html').getAttribute('lang') !== lang)
         await page.locator('button[lang="'+lang+'"]').click()
       const en = lang === 'en'
-      assert.deepEqual(await cells(en ? 'Strategy results' : '策略表现','td').allTextContents(),stats)
+      const [strategy,unit,net,rate,...rest] = stats
+      const outcome = i === 0 && !us ? (en ? 'Gain' : '盈利') : (en ? 'Loss' : '亏损')
+      const rateOutcome = i === 0 && us ? (en ? 'Flat' : '持平') : outcome
+      assert.deepEqual(await cells(en ? 'Strategy results' : '策略表现','td').allTextContents(),
+        [strategy,unit,net+' '+outcome,rate+' '+rateOutcome,...rest])
       assert.deepEqual(await book.locator('dd').allTextContents(),[
         i ? '9997.00' : us ? '9938.72' : '8028.00','0.00',i ? '0' : String(rest),'0',
         i ? (us ? '9.90' : '19.80') : (us ? '10.20' : '20.40')])

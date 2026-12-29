@@ -70,6 +70,29 @@ test('keep cents and basis points exact, including real zero and missing observa
   assert.throws(() => readState(data))
 })
 
+test('strategy P&L and return each use their own ledger sign, zero or null',() => {
+  const base = snapshot().metrics[0]
+  for (const t of [zh,en]) {
+    const loss = t === zh ? '亏损' : 'Loss'
+    const gain = t === zh ? '盈利' : 'Gain'
+    const flat = t === zh ? '持平' : 'Flat'
+    const unknown = [t === zh ? '未知' : 'Unknown','unknown',null]
+    for (const [net_minor,return_bps,net,rate] of [
+      [-8,0,['−0.08','loss',loss],['0.00%','flat',flat]],
+      [1,0,['0.01','gain',gain],['0.00%','flat',flat]],
+      [6800,68,['68.00','gain',gain],['0.68%','gain',gain]],
+      [-300,-3,['−3.00','loss',loss],['−0.03%','loss',loss]],
+      [0,0,['0.00','flat',flat],['0.00%','flat',flat]],
+      [null,null,unknown,unknown],
+      [null,0,unknown,['0.00%','flat',flat]],
+      [0,null,['0.00','flat',flat],unknown],
+    ]) {
+      const row = metricRow({...base,net_minor,return_bps},t,(...cell) => cell)
+      assert.deepEqual(row,['demo','USD',net,rate,'0.00','—','0.00%','0.00',0])
+    }
+  }
+})
+
 function bought() {
   const data = snapshot('RUNNING')
   data.allowed_actions = ['pause','stop']
