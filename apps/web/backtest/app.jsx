@@ -3,10 +3,23 @@ import {createRoot} from 'react-dom/client'
 import {languagePreference} from '../src/locale.ts'
 import {reportText, languageNames} from './locale.mjs'
 import {Icon} from '../src/Navigation.tsx'
+import {isDelisting, validSettlement} from './delisting.mjs'
 import '../src/status.css'
 import './style.css'
 
-const report = JSON.parse(document.getElementById('report').textContent)
+function readReport() {
+  const nodes = document.querySelectorAll('script#report[type="application/json"]')
+  if (nodes.length !== 1) return null
+  try {
+    const data = JSON.parse(nodes[0].textContent)
+    return data?.source === 'micro-129-v1' && data.markets && typeof data.markets === 'object' &&
+      !Array.isArray(data.markets) ? data : null
+  } catch {
+    return null
+  }
+}
+
+const initial = readReport()
 const preference = languagePreference(() => window.localStorage)
 const root = createRoot(document.getElementById('app'))
 const routes = [['US-S', 'US stocks', 'USD'], ['HK-S', 'HK stocks', 'HKD']]
@@ -42,13 +55,53 @@ function Ledger({result, t}) {
   </>
 }
 
-function Market({route, name, currency, scenario, t}) {
-  const market = report.markets[route]
-  const data = market?.currency === currency && market.scenarios?.[scenario]
-  const missing = Object.keys(report.markets).length ? t('Market data missing') : t('Not run')
+function Settlement({scenario,data,t}) {
+  const pending = scenario === 'unknown'
+  const legs = [data.strategy,data.hold]
+  return <div className="settlement" data-case={scenario}>
+    <div className={pending ? 'outcome pending' : 'outcome'}>
+      <b>{pending ? t('Holdings pending verification') : t('Settlement credited once')}</b>
+      <span>{t('Per share')} <b>{data.price}</b></span>
+    </div>
+    <table>
+      <thead><tr><th scope="col">{t('Metric')}</th>
+        <th scope="col">{t('Strategy')}</th><th scope="col">{t('Buy & hold')}</th>
+      </tr></thead>
+      <tbody>{[
+        ['equity',t('Final equity')], ['net',t('Net P&L')], ['credit',t('Distribution')],
+        ['cash',t('Final cash')], ['shares',t('Final shares')], ['pending',t('Pending shares')],
+        ['fees',t('Total fees')], ['drawdown',t('3-point max drawdown')],
+        ['initial',t('Initial equity')], ['quantity',t('Shares bought')], ['buyPrice',t('Fill price')],
+      ].map(([key,label]) => <tr key={key} data-metric={key}>
+        <th scope="row">{label}</th>{legs.map(leg => <td key={leg.book}>{leg[key]}</td>)}
+      </tr>)}</tbody>
+    </table>
+    <p className="comparison">{t('Net P&L difference vs hold')} <b>{data.comparison}</b></p>
+    <h3>{t('Equity through delisting')}</h3>
+    <table className="timeline">
+      <thead><tr><th scope="col">{t('Event')} · UTC</th>
+        <th scope="col">{t('Strategy')}</th><th scope="col">{t('Buy & hold')}</th>
+      </tr></thead>
+      <tbody>{data.strategy.points.map((p,i) => <tr key={p.id} data-event={p.id}>
+        <th scope="row">{p.id} <time dateTime={p.at}>{p.at}</time></th>
+        {legs.map(leg => <td key={leg.book}>{leg.points[i].equity}</td>)}
+      </tr>)}</tbody>
+    </table>
+  </div>
+}
+
+function Market({report, route, name, currency, scenario, t}) {
+  const market = report?.markets[route]
+  const current = market?.currency === currency &&
+    JSON.stringify(market) === JSON.stringify(initial?.markets[route])
+  const selected = current && market.scenarios?.[scenario]
+  const data = isDelisting(scenario) && !validSettlement(selected,route,scenario) ? null : selected
+  const missing = report && !Object.keys(initial.markets).length && !Object.keys(report.markets).length
+    ? t('Not run') : t('Market data missing')
   return <section id={route} aria-labelledby={route+'-title'}>
     <h2 id={route+'-title'}><Icon name="market"/>{t(name)} <small>{route}</small><span>{currency}</span></h2>
-    {!data?.strategy || !data.hold ? <p className="notice">{missing}</p> : <>
+    {!data?.strategy || !data.hold ? <p className="notice">{missing}</p>
+      : isDelisting(scenario) ? <Settlement {...{scenario,data,t}}/> : <>
       <table>
         <thead><tr><th scope="col">{t('Metric')}</th>
           <th scope="col">{t('Strategy')}</th><th scope="col">{t('Buy & hold')}</th>
@@ -79,6 +132,9 @@ function Market({route, name, currency, scenario, t}) {
 
 function App({locale}) {
   const [scenario, select] = useState('original')
+  // Read once per render for both markets, including language and scenario changes.
+  const live = readReport()
+  const report = initial && live?.digest === initial.digest && live?.strategy === initial.strategy ? live : null
   const t = key => reportText(locale, key)
   return <>
     <header><div className="bar">
@@ -107,12 +163,19 @@ function App({locale}) {
         ].map(([key, title]) => <button key={key} aria-pressed={key===scenario}
           onClick={() => select(key)}>{title}</button>)}
       </div>
+      <div className="delist-options" role="group" aria-label={t('Delisting')}>
+        <b>{t('Delisting')}</b>
+        <button aria-pressed={scenario === 'settled'} onClick={() => select('settled')}>{t('Settlement confirmed')}</button>
+        <button aria-pressed={scenario === 'unknown'} onClick={() => select('unknown')}>{t('Settlement unknown')}</button>
+      </div>
       <div className="markets" aria-live="polite">
-        {routes.map(([route, name, currency]) => <Market key={route} {...{route, name, currency, scenario, t}}/>)}
+        {routes.map(([route, name, currency]) => <Market key={route} {...{report, route, name, currency, scenario, t}}/>)}
       </div>
       <footer>
-        <p>{t('Drawdown uses only initial, last bar close and final quote equity. Fills include half-spread and slippage. Fees are charged separately.')}</p>
-        <p>{t('Synthetic source')} · {report.source} · {report.strategy} · SHA-256 <code>{report.digest}</code></p>
+        <p>{isDelisting(scenario)
+          ? t('Delisting ends the replay. A distribution is not a sale. Unverified equity and comparisons are unavailable.')
+          : t('Drawdown uses only initial, last bar close and final quote equity. Fills include half-spread and slippage. Fees are charged separately.')}</p>
+        {report && <p>{isDelisting(scenario) ? t('Base sample') : t('Synthetic source')} · {report.source} · {report.strategy} · SHA-256 <code>{report.digest}</code></p>}
       </footer>
     </main>
   </>

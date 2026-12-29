@@ -1,4 +1,20 @@
 pages	component	state	shot	en-key	zh-CN
+report	delisting	both	terminal	Delisting	退市
+report	delisting	both	terminal	Base sample	基础样例
+report	delisting	settled	terminal	Settlement confirmed	已确认结算
+report	delisting	unknown	terminal	Settlement unknown	缺结算依据
+report	delisting	unknown	terminal	Holdings pending verification	持仓待核
+report	delisting	settled	terminal	Settlement credited once	结算款已到账一次
+report	delisting	both	terminal	Per share	每股结算价
+report	delisting	both	terminal	Final equity	期末权益
+report	delisting	both	terminal	Distribution	结算到账
+report	delisting	both	terminal	Final cash	期末现金
+report	delisting	both	terminal	Pending shares	待核股数
+report	delisting	both	terminal	Shares bought	买入股数
+report	delisting	both	terminal	Net P&L difference vs hold	策略与持有的净收益差额
+report	delisting	both	terminal	Equity through delisting	退市前后权益
+report	delisting	both	terminal	Event	事件
+report	delisting	both	terminal	Delisting ends the replay. A distribution is not a sale. Unverified equity and comparisons are unavailable.	退市时回放结束。结算到账不计卖出。缺结算依据时，权益与收益比较不可用。
 shared	header	default	all	Language	语言
 shared	header	storage-disabled	all	Language preference cannot be saved	无法保存语言偏好
 shared	header	default	all	Read only	只读

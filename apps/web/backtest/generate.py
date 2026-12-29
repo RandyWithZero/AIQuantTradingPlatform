@@ -8,6 +8,7 @@ from datetime import timedelta
 from html import escape
 from pathlib import Path
 
+from backend.backtest import delisting
 from backend.backtest.__main__ import money
 from backend.backtest.micro import MARKETS, SAMPLE_SHA256, STRATEGY, replay, sample
 from backend.backtest.recovery import correction, resume, save_after_buy
@@ -38,6 +39,27 @@ def project(result):
     }
 
 
+def terminal_book(route, scenario, book, paths):
+    row = paths["continuous"]
+    if row != paths["resumed"]:
+        raise ValueError(f"{route}/{scenario}/{book}: recovery mismatch")
+    points = row["points"]
+    if (len(points) != 4 or points[-1]["signal"] is not None
+            or [p["trade"] is not None for p in points] != [False, False, True, False]):
+        raise ValueError(f"{route}/{scenario}/{book}: unexpected delisting tape")
+    buy = points[2]["trade"]
+    return dict(
+        book=book, initial=money(row["initial_minor"]), cash=money(row["cash_minor"]),
+        shares=row["shares"], pending=row["pending_shares"], reason=row["reason"],
+        credit=money(row["settlement_minor"]), equity=money(row["equity_minor"]),
+        net=money(row["net_minor"]), fees=money(row["fees_minor"]),
+        drawdown=row["drawdown"] if row["drawdown"] is not None else "NA",
+        buyPrice=money(buy["price"]), quantity=buy["shares"],
+        points=[dict(id=p["event"], at=p["at"], equity=money(p["equity"]), cash=money(p["cash"]),
+                     shares=p["shares"], fees=money(p["fees"])) for p in points],
+    )
+
+
 def market(route):
     tape = sample(route)
     saved = save_after_buy(route, tape[:3])
@@ -62,6 +84,17 @@ def market(route):
             "strategy": project(recovered),
             "hold": project(replay(route, events, benchmark=True)),
         }
+    terminal = delisting.market(route)
+    if terminal["currency"] != MARKETS[route].currency:
+        raise ValueError(f"{route}: inconsistent settlement currency")
+    for key in ("settled", "unknown"):
+        row = terminal["scenarios"][key]
+        scenarios[key] = dict(
+            route=route, scenario=key, price=money(row["price_minor"]),
+            comparison=money(row["comparison_minor"]),
+            strategy=terminal_book(route, key, "strategy", row["strategy"]),
+            hold=terminal_book(route, key, "hold", row["hold"]),
+        )
     return dict(currency=MARKETS[route].currency, cutoff=utc(cutoff), scenarios=scenarios)
 
 

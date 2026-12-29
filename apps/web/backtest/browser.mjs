@@ -11,6 +11,17 @@ const scenarios = {
   'at-cutoff': ['截止时修订', 'At cutoff'],
   late: ['晚 1 毫秒', '1 ms late'],
 }
+const terminal = {
+  settled: ['已确认结算', 'Settlement confirmed'],
+  unknown: ['缺结算依据', 'Settlement unknown'],
+}
+const choices = {...scenarios,...terminal}
+const settlementRows = [
+  ['equity','Final equity'], ['net','Net P&L'], ['credit','Distribution'],
+  ['cash','Final cash'], ['shares','Final shares'], ['pending','Pending shares'],
+  ['fees','Total fees'], ['drawdown','3-point max drawdown'], ['initial','Initial equity'],
+  ['quantity','Shares bought'], ['buyPrice','Fill price'],
+]
 
 const rows = readFileSync(new URL('messages.tsv', import.meta.url), 'utf8')
   .trimEnd().split('\n').slice(1).map(line => line.split('\t'))
@@ -27,7 +38,8 @@ function expectedText(name, report, scenario, en) {
   const parts = ['QuantLab','SIMULATOR / A', t('Read only'), '简体中文 / English',
     t('Stock backtest'),t('LOCAL_SIM · Synthetic sample'),'· UTC',
     t('One synthetic stock per market. Local currencies are shown separately without FX conversion. Options not covered.'),
-    ...Object.values(scenarios).map(pair => pair[en ? 1 : 0])]
+    ...Object.values(scenarios).map(pair => pair[en ? 1 : 0]), t('Delisting'),
+    ...Object.values(terminal).map(pair => pair[en ? 1 : 0])]
   function ledgerText(result) {
     const marks = ['Initial equity','Last bar close','Final quote']
     marks.forEach((key,i) => parts.push(t(key),result.marks[i]))
@@ -45,6 +57,26 @@ function expectedText(name, report, scenario, en) {
     }
     const market = report.markets[route]
     const {strategy,hold,basis,available} = market.scenarios[scenario]
+    if (terminal[scenario]) {
+      const {price,comparison} = market.scenarios[scenario]
+      const pending = scenario === 'unknown'
+      assert.equal(comparison, pending ? 'NA' : '0.00')
+      for (const leg of [strategy,hold]) {
+        assert.equal(leg.pending, pending ? lot : 0)
+        assert.equal(leg.shares, leg.pending)
+        assert.equal(leg.points.length, 4)
+        assert.equal(leg.points[3].equity, leg.equity)
+        for (const value of [price,leg.credit,leg.equity,leg.net,leg.drawdown])
+          assert.equal(value === 'NA', pending)
+      }
+      parts.push(t(pending ? 'Holdings pending verification' : 'Settlement credited once'),
+        t('Per share'),price,t('Metric'),t('Strategy'),t('Buy & hold'))
+      for (const [key,label] of settlementRows) parts.push(t(label),strategy[key],hold[key])
+      parts.push(t('Net P&L difference vs hold'),comparison,t('Equity through delisting'),
+        t('Event'),'· UTC',t('Strategy'),t('Buy & hold'))
+      strategy.points.forEach((p,i) => parts.push(p.id,p.at,p.equity,hold.points[i].equity))
+      continue
+    }
     const revised = scenario === 'corrected' || scenario === 'at-cutoff'
     assert.equal(strategy.shares, revised ? lot : 0)
     assert.equal(hold.shares, lot)
@@ -60,8 +92,10 @@ function expectedText(name, report, scenario, en) {
     parts.push(t('Final decision inputs'),'·',basis.join(' / '),t('Cutoff'),market.cutoff)
     if (scenario !== 'original') parts.push(t('Revision available'),available)
   }
-  parts.push(t('Drawdown uses only initial, last bar close and final quote equity. Fills include half-spread and slippage. Fees are charged separately.'),
-    t('Synthetic source'),'·',report.source,'·',report.strategy,'· SHA-256',report.digest)
+  parts.push(terminal[scenario]
+    ? t('Delisting ends the replay. A distribution is not a sale. Unverified equity and comparisons are unavailable.')
+    : t('Drawdown uses only initial, last bar close and final quote equity. Fills include half-spread and slippage. Fees are charged separately.'),
+    t(terminal[scenario] ? 'Base sample' : 'Synthetic source'),'·',report.source,'·',report.strategy,'· SHA-256',report.digest)
   return parts.join('')
 }
 
@@ -82,19 +116,20 @@ async function ledger(scope, result, en) {
 async function check(page, name, report, scenario, en) {
   const {markets} = report
   const language = en ? 'en' : 'zh-CN'
-  const selected = scenarios[scenario][en ? 1 : 0]
+  const selected = choices[scenario][en ? 1 : 0]
   await page.locator('.languages [lang="'+language+'"][aria-pressed=true]').waitFor()
   await page.getByRole('button', {name:selected, exact:true, pressed:true}).waitFor()
   assert.equal(await page.title(), en?'QuantLab · Stock backtest':'QuantLab · 股票回测')
   assert.equal(await page.locator('.languages').getAttribute('aria-label'), en?'Language':'语言')
   assert.equal(await page.locator('.scenarios').getAttribute('aria-label'), en?'Bar revision timing':'行情修订时点')
+  assert.equal(await page.locator('.delist-options').getAttribute('aria-label'), en?'Delisting':'退市')
   const compact = text => text.replace(/\s+/g,'')
   assert.equal(compact(await page.locator('#app').textContent()), compact(expectedText(name,report,scenario,en)))
   assert.equal(await page.locator('html').getAttribute('lang'), language)
   assert.equal(await page.locator('h1').innerText(), en?'Stock backtest':'股票回测')
   assert.match(await page.locator('.scope').innerText(), en?/Options not covered/:/期权未覆盖/)
   assert.match(await page.locator('.intro').innerText(), en?/Synthetic sample/:/合成样例/)
-  assert.equal(await page.locator('.scenarios [aria-pressed=true]').innerText(), selected)
+  assert.equal(await page.locator('main [aria-pressed=true]').innerText(), selected)
   for (const [route, currency, key] of routes) {
     const title = en ? key : translations.get(key)
     const card = page.locator('#'+route)
@@ -111,6 +146,23 @@ async function check(page, name, report, scenario, en) {
     const market = markets[route]
     const data = market.scenarios[scenario]
     assert.equal(market.currency, currency)
+    if (terminal[scenario]) {
+      const panel = card.locator('.settlement[data-case="'+scenario+'"]')
+      assert.ok(await panel.isVisible())
+      assert.equal(await card.locator('details,.fill,.basis').count(), 0)
+      assert.equal(await panel.locator('.comparison b').innerText(), scenario === 'unknown' ? 'NA' : '0.00')
+      assert.equal(await panel.locator('.outcome span b').innerText(), data.price)
+      for (const [key] of settlementRows) {
+        const cells = panel.locator('[data-metric="'+key+'"] td')
+        assert.deepEqual(await cells.allInnerTexts(), [String(data.strategy[key]),String(data.hold[key])])
+      }
+      for (const [i,p] of data.strategy.points.entries()) {
+        const row = panel.locator('[data-event="'+p.id+'"]')
+        assert.equal(await row.locator('time').textContent(), p.at)
+        assert.deepEqual(await row.locator('td').allInnerTexts(), [p.equity,data.hold.points[i].equity])
+      }
+      continue
+    }
     assert.deepEqual(await card.locator('tbody th').allTextContents(), en
       ? ['Net P&L','Total fees','3-point max drawdown','Final shares']
       : ['净收益','总手续费','三点最大回撤','期末股数'])
@@ -163,8 +215,8 @@ async function suite(browser, width, name) {
   await page.locator('h1').waitFor()
   const after = requests
   await check(page, name, report, 'original', true)
-  for (const key of ['corrected', 'at-cutoff', 'late', 'original']) {
-    await button(scenarios[key][1]).click()
+  for (const key of ['corrected', 'at-cutoff', 'late', 'original', 'settled', 'unknown', 'original']) {
+    await button(choices[key][1]).click()
     await check(page, name, report, key, true)
     await button('简体中文').click()
     await check(page, name, report, key, false)
@@ -173,9 +225,31 @@ async function suite(browser, width, name) {
   }
   await button('简体中文').click()
   await check(page, name, report, 'original', false)
-  for (const key of ['late', 'at-cutoff', 'corrected', 'original']) {
-    await button(scenarios[key][0]).click()
+  for (const key of ['late', 'at-cutoff', 'corrected', 'original', 'unknown', 'settled', 'original']) {
+    await button(choices[key][0]).click()
     await check(page, name, report, key, false)
+  }
+  if (name === 'index') {
+    const replace = text => page.locator('#report').evaluate((node,value) => { node.textContent = value }, text)
+    for (const [route,peer] of [['US-S','HK-S'],['HK-S','US-S']]) {
+      await button(terminal.settled[0]).click()
+      await check(page, name, report, 'settled', false)
+      const damaged = JSON.parse(raw)
+      delete damaged.markets[route].scenarios.unknown.hold
+      await replace(JSON.stringify(damaged))
+      await button(terminal.unknown[0]).click()
+      await check(page, peer, report, 'unknown', false)
+      await replace(raw)
+      await button('English').click()
+      await check(page, name, report, 'unknown', true)
+      delete damaged.markets[route]
+      await replace(JSON.stringify(damaged))
+      await button('简体中文').click()
+      await check(page, peer, report, 'unknown', false)
+      await replace(raw)
+      await button(scenarios.original[0]).click()
+      await check(page, name, report, 'original', false)
+    }
   }
   assert.equal(requests, after)
   await context.close()

@@ -2,8 +2,12 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
-from .generate import document
+from backend.backtest import delisting
+from backend.backtest.__main__ import money
+from backend.backtest.micro import replay, sample
+from .generate import document, utc
 
 
 def payload(*routes):
@@ -63,6 +67,53 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(result["marks"], ["10000.00", close, end])
                 self.assertEqual((result["net"], result["drawdown"]), (net, drawdown))
                 self.assertEqual(result, cases[key]["hold"])
+
+    def test_delisting_matches_both_paths_and_local_currency_examples(self):
+        report = payload("US-S", "HK-S")
+        for route, currency, size, price, cash, mark, final, net, drawdown in (
+            ("US-S", "USD", 10, "80.00", "8988.80", "9998.80", "9788.80", "-211.20", "2.112%"),
+            ("HK-S", "HKD", 100, "8.00", "8989.00", "9989.00", "9789.00", "-211.00", "2.110%"),
+        ):
+            market = report["markets"][route]
+            self.assertEqual(market["currency"], currency)
+            for scenario in ("settled", "unknown"):
+                known = scenario == "settled"
+                data = market["scenarios"][scenario]
+                self.assertEqual((data["route"], data["scenario"]), (route, scenario))
+                self.assertEqual((data["price"], data["comparison"]),
+                                 (price, "0.00") if known else ("NA", "NA"))
+                for book, benchmark in (("strategy", False), ("hold", True)):
+                    with self.subTest(route=route, scenario=scenario, book=book):
+                        leg = data[book]
+                        run, resumed = delisting.replay_pair(route, scenario, benchmark=benchmark)
+                        self.assertEqual(run, resumed)
+                        original = replay(route, sample(route), benchmark=benchmark)
+                        self.assertEqual(run.points[:3], original.points[:3])
+                        self.assertEqual(run.trades, [run.points[2].trade])
+                        self.assertEqual((leg["book"], leg["quantity"], leg["buyPrice"], leg["fees"]),
+                                         (book, size, money(run.trades[0].price), "1.00"))
+                        self.assertEqual(leg["points"], [
+                            dict(id=p.event, at=utc(p.at), equity=money(p.equity), cash=money(p.cash),
+                                 shares=p.shares, fees=money(p.fees)) for p in run.points
+                        ])
+                        self.assertEqual([p["equity"] for p in leg["points"]],
+                                         ["10000.00", "10000.00", mark, final if known else "NA"])
+                        self.assertEqual((leg["cash"], leg["shares"], leg["pending"], leg["reason"]),
+                                         (final, 0, 0, None) if known else
+                                         (cash, size, size, "SETTLEMENT_UNKNOWN"))
+                        self.assertEqual((leg["credit"], leg["equity"], leg["net"], leg["drawdown"]),
+                                         ("800.00", final, net, drawdown) if known else ("NA",) * 4)
+
+    def test_confirmed_zero_payout_stays_numeric(self):
+        with patch.dict(delisting.PAYOUT_MINOR, {"US-S": 0, "HK-S": 0}):
+            markets = payload("US-S", "HK-S")["markets"]
+        for market in markets.values():
+            data = market["scenarios"]["settled"]
+            self.assertEqual((data["price"], data["comparison"]), ("0.00", "0.00"))
+            for book in ("strategy", "hold"):
+                leg = data[book]
+                self.assertEqual((leg["credit"], leg["pending"], leg["shares"]), ("0.00", 0, 0))
+                self.assertEqual(leg["equity"], leg["points"][2]["cash"])
 
     def test_no_fabricated_markets(self):
         self.assertEqual(payload()["markets"], {})
