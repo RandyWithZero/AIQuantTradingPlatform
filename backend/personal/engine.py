@@ -5,12 +5,14 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from backend.backtest.personal import frame
 from backend.core import personal as book
 from backend.data.outbox import SCOPE, digest
 from backend.simulator.markets.evidence import encode, instant, require
 
+from . import exits
 from .broker import Broker, FEE, Simulator, quote_bytes, verified_fill
 
 
@@ -48,7 +50,8 @@ def position(snapshot, tick):
     ccy = CURRENCY[tick["route"]]
     account, = [a for a in snapshot["accounts"] if a["currency"] == ccy]
     fills = [f for f in snapshot["fills"] if f["currency"] == ccy]
-    cost = sum(f["qty"] * f["price_minor"] for f in fills)
+    # A single opening lot. Realized proceeds never change the remaining unit cost.
+    cost = account["shares"] * fills[0]["price_minor"] if fills else 0
     loss = max(0, cost - account["shares"] * tick["price_minor"])
     return account, cost, loss
 
@@ -94,6 +97,11 @@ class Engine:
             yield
 
     def _save(self, state):
+        # Only a new explicit decision on this paused snapshot can reduce exposure.
+        state.pop("exit_id", None)
+        if (state["status"] == "PAUSED" and state["quotes"] and not state["valuation_invalid"]
+                and all(r["status"] in ("FILLED", "REJECTED") for r in state["orders"])):
+            state["exit_id"] = uuid4().hex
         self.db.execute("INSERT OR REPLACE INTO demo VALUES(1,?,?)", (encode(state), digest(state)))
 
     def _load(self):
@@ -107,8 +115,35 @@ class Engine:
         s = self._load()
         snapshot = book.snapshot(self.db)
         pending, fills = [], []
-        require(len(s["orders"]) <= 1, "AMBIGUOUS_ATTEMPT")
-        for row in s["orders"]:
+        exit_ids = set()
+        last_sale = 0
+        shares = 0
+        for index, row in enumerate(s["orders"]):
+            require(not pending, "AMBIGUOUS_ATTEMPT")
+            if row.get("side") == "SELL":
+                token = row["exit_id"]
+                require(token not in exit_ids and row["route"] == s["config"]["route"],
+                        "INTENT_CONFLICT")
+                exit_ids.add(token)
+                if row["status"] == "REJECTED":
+                    require("attempt" not in row and "callback" not in row and "reserved_shares" not in row,
+                            "REJECTION_CONFLICT")
+                    continue
+                settings(row["config"])
+                cursor = s["quotes"].index(row["previous"]) + 1
+                require(cursor > last_sale, "CURSOR_MISMATCH")
+                exits.verify(row, s["quotes"][cursor - 1], fills, shares)
+                if row["status"] == "FILLED":
+                    require(s["quotes"][cursor] == row["quote"], "CURSOR_MISMATCH")
+                    last_sale = cursor
+                    shares -= row["qty"]
+                    fills.append(exits.verified_fill(row))
+                else:
+                    require(cursor == len(s["quotes"]) and row["config"] == s["config"],
+                            "CURSOR_MISMATCH")
+                    pending.append(row)
+                continue
+            require(index == 0 and row.get("side", "BUY") == "BUY", "AMBIGUOUS_ATTEMPT")
             tick = {k: row[k] for k in ("route", "at", "price_minor")}
             require(row["raw"] == s["opening_quote"]
                     and row["key"] == intent(row["config"], tick)
@@ -116,6 +151,7 @@ class Engine:
             if row["status"] == "FILLED":
                 require(row["state"]["reserved"] == 0, "HOLD_MISMATCH")
                 fills.append(verified_fill(row))
+                shares = row["qty"]
             elif row["status"] == "REJECTED":
                 require("state" not in row and "attempt" not in row, "REJECTION_CONFLICT")
             else:
@@ -139,9 +175,13 @@ class Engine:
             "SELECT original FROM core_journal WHERE kind='MARK' ORDER BY seq")]
         require(quotes == s["quotes"], "CURSOR_MISMATCH")
         if pending:
-            require(not quotes, "CURSOR_MISMATCH")
+            sale = pending[0].get("side") == "SELL"
+            require(sale or not quotes, "CURSOR_MISMATCH")
             if pending[0]["status"] == "CONFIRMED":
-                self._book(s, pending[0])
+                if sale:
+                    self._book_exit(s, pending[0])
+                else:
+                    self._book(s, pending[0])
             else:
                 s["status"] = "REVIEW"
                 record(s, "UNRESOLVED_ATTEMPT")
@@ -163,10 +203,16 @@ class Engine:
         for a in snap["accounts"]:
             a["reserved_minor"] = sum(r.get("state", {}).get("reserved", 0)
                                       for r in s["orders"] if r["currency"] == a["currency"])
+            a["reserved_shares"] = sum(r.get("reserved_shares", 0)
+                                       for r in s["orders"] if r["currency"] == a["currency"])
         visible = ("order_id", "strategy", "route", "currency", "at", "qty", "price_minor", "status", "reason")
-        s["orders"] = [{k: r[k] for k in visible} for r in s["orders"]]
+        s["orders"] = [dict({k: r[k] for k in visible}, side=r.get("side", "BUY"), exit_id=r.get("exit_id"))
+                       for r in s["orders"]]
+        actions = list(ACTIONS[s["status"]])
+        if "exit_id" in s:
+            actions.append("exit")
         return dict(s, **snap, environment=SCOPE[0], account_id=SCOPE[1],
-                    allowed_actions=list(ACTIONS[s["status"]]), live_enabled=False, allow_options=False)
+                    allowed_actions=actions, live_enabled=False, allow_options=False)
 
     def _resume(self, s):
         require(not s["valuation_invalid"], "INVALID_QUOTE")
@@ -183,6 +229,8 @@ class Engine:
     def control(self, request):
         require(type(request) is dict, "INVALID_CONTROL")
         action = request.get("action")
+        if action == "exit":
+            return self._exit(request)
         with self._write():
             s = self._load()
             require(action in ACTIONS[s["status"]], "CONTROL_DENIED")
@@ -204,6 +252,90 @@ class Engine:
                     s["status"] = "PAUSED"
             record(s, s["stop_reason"] or action.upper())
             self._save(s)
+        return self.state()
+
+    def _prepare_exit(self, s, request):
+        cfg, previous = s["config"], s["quotes"][-1]
+        snapshot = book.snapshot(self.db)
+        account, _, _ = position(snapshot, previous)
+        qty, shares = request["qty"], account["shares"]
+        self._check_history(s, snapshot)
+        if stop_reached(snapshot, previous, cfg):
+            s.update(status="STOPPED", stop_reason="STOP_LOSS")
+            record(s, "STOP_LOSS")
+            return False
+        tick = None
+        if not exits.denial(cfg, qty, shares):
+            point = frame(cfg["route"], len(s["quotes"]), cfg.copy())
+            if point is not None:
+                require(encode(point["signal"]) == encode(dict(action="HOLD", qty=0)), "INVALID_SIGNAL")
+                tick = dict(route=cfg["route"], at=point["at"], price_minor=point.get("price_minor"))
+                if stop_reached(snapshot, tick, cfg):
+                    s.update(status="STOPPED", stop_reason="STOP_LOSS")
+                    self._mark(s, tick, "STOP_LOSS")
+                    return False
+        row = exits.plan(cfg, request["exit_id"], qty, previous, tick, snapshot["fills"], shares)
+        s["orders"].append(row)
+        record(s, row["reason"] or "EXIT_READY")
+        return row["status"] == "READY"
+
+    def _check_history(self, s, snapshot):
+        fills = [exits.verified_fill(r) if r.get("side") == "SELL" else verified_fill(r)
+                 for r in s["orders"] if r["status"] == "FILLED"]
+        require(encode(fills) == encode(snapshot["fills"]), "LEDGER_MISMATCH")
+        marks = [json.loads(raw) for raw, in self.db.execute(
+            "SELECT original FROM core_journal WHERE kind='MARK' ORDER BY seq")]
+        require(encode(marks) == encode(s["quotes"]), "CURSOR_MISMATCH")
+
+    def _check_exit(self, s, row):
+        require(self.db.in_transaction and row is s["orders"][-1] and s["config"] == row["config"]
+                and not s["valuation_invalid"] and row["side"] == "SELL"
+                and all(r["status"] in ("FILLED", "REJECTED") for r in s["orders"][:-1]),
+                "EXIT_MISMATCH")
+        snapshot = book.snapshot(self.db)
+        self._check_history(s, snapshot)
+        previous = s["quotes"][-1]
+        account, _, _ = position(snapshot, previous)
+        exits.verify(row, previous, snapshot["fills"], account["shares"])
+        require(not any(stop_reached(snapshot, tick, s["config"]) for tick in (previous, row["quote"])),
+                "STOP_LOSS")
+        return account
+
+    def _book_exit(self, s, row):
+        require(row["status"] == "CONFIRMED", "EXIT_UNCONFIRMED")
+        self._check_exit(s, row)
+        require(book.post(self.db, exits.verified_fill(row)) == "BOOKED", "POSTING_CONFLICT")
+        row.update(status="FILLED", reserved_shares=0)
+        self._mark(s, row["quote"], "EXIT_FILLED")
+
+    def _exit(self, request):
+        accepted = False
+        try:
+            with self._write():
+                s = self._load()
+                exits.validate_request(s, request)
+                accepted = True
+                ready = self._prepare_exit(s, request)
+                self._save(s)
+            if ready:
+                for stage in ("READY", "ATTEMPTED", "CONFIRMED"):
+                    with self._write():
+                        s = self._load()
+                        row = s["orders"][-1]
+                        require(s["status"] == "PAUSED" and row["exit_id"] == request["exit_id"]
+                                and row["qty"] == request["qty"] and row["status"] == stage, "EXIT_MISMATCH")
+                        if stage == "CONFIRMED":
+                            self._book_exit(s, row)
+                        else:
+                            account = self._check_exit(s, row)
+                            s["orders"][-1] = (exits.claim(row) if stage == "READY"
+                                               else exits.execute(row, account["cash_minor"]))
+                            record(s, "EXIT_" + s["orders"][-1]["status"])
+                        self._save(s)
+        except Exception as exc:
+            if accepted:
+                self._halt(exc)
+            raise
         return self.state()
 
     def _read(self, key, ref):
@@ -252,7 +384,8 @@ class Engine:
                 row, = [r for r in s["orders"] if r["order_id"] == ref]
                 require(row["status"] == "FILLED" and row["callback"].encode() == raw,
                         "CALLBACK_MISMATCH")
-                require(book.post(self.db, verified_fill(row)) == "DUPLICATE", "POSTING_CONFLICT")
+                fill = exits.verified_fill(row) if row.get("side") == "SELL" else verified_fill(row)
+                require(book.post(self.db, fill) == "DUPLICATE", "POSTING_CONFLICT")
                 record(s, "DUPLICATE")
                 self._save(s)
         except Exception as exc:
