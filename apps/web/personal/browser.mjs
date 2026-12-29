@@ -1,0 +1,153 @@
+// One authorized run against an already running, isolated personal demo.
+// Never start a service, substitute a response or retry a control here.
+import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
+import {chromium} from 'playwright-core'
+import {readState} from './state.mjs'
+
+const [route,reason,reopen] = process.argv.slice(2)
+assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS'].includes(reason))
+assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
+assert.ok(process.env.CHROME_PATH)
+const origin = 'http://127.0.0.1:8765'
+const manual = reason === 'STOP'
+const us = route === 'US-S'
+const qty = us ? 10 : 200
+const currency = us ? 'USD' : 'HKD'
+const cash = us ? 989900 : 599900
+const tape = (us ? [1000,1020,990,950] : [2000,2040,1980,1900]).map((price_minor,i) =>
+  ({route,price_minor,at:'2026-03-09T'+(us ? '13:30' : '05:00')+':0'+i+'.000Z'}))
+
+function checkTerminal(data) {
+  assert.equal(data.status,'STOPPED')
+  assert.equal(data.stop_reason,reason)
+  assert.equal(data.valuation_invalid,false)
+  assert.deepEqual(data.allowed_actions,[])
+  assert.equal(data.config.route,route)
+  assert.equal(data.config.stop_loss_bps,500)
+  assert.equal(data.orders.length,1)
+  assert.equal(data.fills.length,1)
+  const [order] = data.orders
+  const [fill] = data.fills
+  assert.equal(order.status,'FILLED')
+  assert.equal(fill.order_id,order.order_id)
+  for (const row of [order,fill])
+    assert.deepEqual([row.route,row.currency,row.qty,row.price_minor,row.at],
+      [route,currency,qty,tape[0].price_minor,tape[0].at])
+  assert.equal(fill.fee_minor,100)
+  const count = data.quotes.length
+  assert.ok(manual ? count >= 1 && count < tape.length : count === tape.length)
+  assert.deepEqual(data.quotes,tape.slice(0,count))
+  assert.deepEqual(data.accounts.find(a => a.currency === currency),
+    {currency,cash_minor:cash,reserved_minor:0,shares:qty})
+  // The one permitted difference on the first restart is the reconciliation log.
+  if (reopen) assert.equal(data.logs.at(-1)?.code,'RECONCILED')
+  const logs = reopen ? data.logs.slice(0,-1) : data.logs
+  assert.equal(logs.at(-1)?.code,reason)
+  return createHash('sha256').update(JSON.stringify({...data,logs})).digest('hex')
+}
+
+async function checkPage(page,data,en) {
+  const label = manual ? (en ? 'Manual emergency stop' : '已手动急停') :
+    (en ? 'Stop-loss halt' : '已止损停机')
+  await page.locator('.state strong').filter({hasText:label}).waitFor()
+  assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+label)
+  assert.equal(await page.locator('html').getAttribute('lang'),en ? 'en' : 'zh-CN')
+  assert.equal(await page.locator('.actions button:disabled:not(:first-child)').count(),3)
+  const book = page.locator('.book').filter({hasText:route})
+  const last = data.quotes.at(-1)
+  const at = last.at.replace('T',' ').replace('Z',' UTC')
+  assert.deepEqual(await book.locator('dd').allTextContents(),
+    [us ? '9899.00' : '5999.00','0.00',String(qty),(last.price_minor/100).toFixed(2)])
+  assert.equal(await book.locator('time').getAttribute('datetime'),last.at)
+  assert.equal(await book.locator('small').textContent(),(en ? 'Last valuation as of ' : '末次估值截至 ')+at)
+  const warning = book.locator('.position-warning')
+  assert.ok(await warning.isVisible())
+  assert.equal(await warning.textContent(),en ?
+    'Position still open. Valuation has stopped. A stop-loss threshold does not cap losses.' :
+    '尚未平仓，估值已停止。止损阈值不保证损失上限。')
+  assert.equal(await page.locator('.book .position-warning').count(),1)
+  const fills = page.getByRole('table',{name:en ? 'Booked fills' : '已入账成交'})
+  assert.equal(await fills.locator('tbody tr').count(),1)
+  assert.deepEqual((await fills.locator('td').allTextContents()).slice(0,2),
+    [data.fills[0].execution_id,data.orders[0].order_id])
+}
+
+async function exercise(page) {
+  const writes = []
+  const faults = []
+  page.setDefaultTimeout(18000)
+  page.on('pageerror',error => faults.push(error.name))
+  page.on('request',r => {
+    if (r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
+    else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
+      faults.push('unexpected request')
+  })
+  const read = async (path,action) => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === origin+path),action?.(),
+    ])
+    assert.equal(response.status(),200)
+    return readState(await response.json())
+  }
+  const poll = action => read('/api/state',action)
+  const press = name => read('/api/control',() => page.getByRole('button',{name,exact:true}).click())
+  let data = await poll(() => page.goto(origin))
+  if (reopen) {
+    assert.equal(checkTerminal(data),reopen)
+  } else {
+    assert.equal(data.status,'PAUSED')
+    for (const key of ['orders','quotes','fills','metrics','logs']) assert.deepEqual(data[key],[])
+    assert.ok(data.accounts.every(a => a.cash_minor === 1000000 && !a.shares && !a.reserved_minor))
+    if (!us) {
+      await page.locator('fieldset select:has(option[value="HK-S"])').selectOption(route)
+      await page.getByRole('spinbutton',{name:/每单股数/}).fill(String(qty))
+      data = await press('应用配置')
+    }
+    assert.deepEqual([data.config.route,data.config.qty,data.config.stop_loss_bps],[route,qty,500])
+    assert.equal((await press('自动运行')).status,'RUNNING')
+    // Observe the page's own GET, not a synthetic fill or a separate API client.
+    const deadline = Date.now()+12000
+    do {
+      data = await poll()
+      assert.equal(data.status,'RUNNING')
+    } while (!data.fills.length && data.quotes.length === 0 && Date.now() < deadline)
+    assert.equal(data.fills.length,1)
+    assert.equal(data.orders[0].status,'FILLED')
+    assert.equal(data.fills[0].order_id,data.orders[0].order_id)
+    assert.equal(data.accounts.find(a => a.currency === currency).shares,qty)
+    await page.getByRole('table',{name:'已入账成交'}).locator('tbody tr').waitFor()
+    if (manual) {
+      data = await press('紧急停止')
+      await page.getByText('紧急停止 · 已确认',{exact:true}).waitFor()
+    } else {
+      await page.locator('.state strong').filter({hasText:'已止损停机'}).waitFor()
+      data = await poll()
+      assert.equal(await page.getByText('紧急停止 · 已确认',{exact:true}).count(),0)
+    }
+  }
+  const digest = checkTerminal(data)
+  await checkPage(page,data,false)
+  await page.locator('button[lang="en"]').click()
+  await checkPage(page,data,true)
+  assert.equal(checkTerminal(await poll(() => page.reload())),digest)
+  await checkPage(page,data,true)
+  await page.locator('button[lang="zh-CN"]').click()
+  for (let i=0; i<2; i++) assert.equal(checkTerminal(await poll()),digest)
+  await checkPage(page,data,false)
+  assert.deepEqual(writes,reopen ? [] : [...(us ? [] : ['configure']),'start',...(manual ? ['stop'] : [])])
+  assert.deepEqual(faults,[])
+  return digest
+}
+
+const browser = await chromium.launch({
+  executablePath:process.env.CHROME_PATH,
+  env:{HOME:process.env.HOME,PATH:process.env.PATH,LD_LIBRARY_PATH:process.env.CHROME_LIBS || ''},
+})
+let digest
+try {
+  digest = await exercise(await browser.newPage({viewport:{width:1280,height:900}}))
+} finally {
+  await browser.close()
+}
+console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
