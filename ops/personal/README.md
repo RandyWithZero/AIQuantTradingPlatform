@@ -17,10 +17,12 @@ sh ops/personal/offline.sh build
 预置 Python 3.11+、SQLite、时区数据及[离线依赖](../../tests/data/requirements.txt)。每个市场、每案独占一个持久可写目录挂到 `/work`，不得与源码或产物共用，禁止并发或中途换件。以下命令择一执行。
 
 ```sh
-sh ops/personal/offline.sh start-new       # 仅首次，/work 必须为空
-sh ops/personal/offline.sh start-existing  # 原进程退出后，只用本案原目录和原库
+sh ops/personal/offline.sh start-new       # --db-mode new，仅首次，/work 必须为空
+sh ops/personal/offline.sh start-existing  # --db-mode existing，原进程退出后重开本案原库
 ```
 
-两者均前台执行 `python -B -m backend.personal --db /work/demo.sqlite3`。等就绪行后仅在同一网络命名空间打开 `http://127.0.0.1:8765/`。重开前由外层核对原库身份，缺库、空库或对账失败即停，禁止改用新库绕过。
+脚本将上方对应的模式参数追加到前台命令 `python -B -m backend.personal --db /work/demo.sqlite3`。即使预检后文件状态变化，`new` 遇已有库也拒绝写入，`existing` 缺库也拒绝创建。缺件、模式不兼容或对账失败即停，不省略模式重试，也不换库。
+
+外层须核对同版投送、原进程退出及原库身份，并持续独占目录。等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，仅在同一网络命名空间访问该地址。
 
 关闭页面不会停止模拟。先确认暂停或急停，再由获准流程结束服务，保全整个数据目录和日志。回退只撤入口，禁止用旧版写含卖出的库。详见[服务约定](../../backend/personal/README.md)。
