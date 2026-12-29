@@ -80,8 +80,8 @@ bash apps/web/report_hub/compare.sh --regression
 使用获准提交的完整干净源码副本，含仓库内的合约、合成夹具、锁文件和 `apps/web/report_hub/sources/`。普通版无需 `.git`、其他分支、拉取或新包。只读源码与临时可写输出分开。`CLASSIC_STAGE` 指向源码目录外尚不存在的绝对路径，父目录须已存在。下列两步分别在源码根和隔离副本内执行，第二步须先满足下文材料与环境条件。
 
 ```bash
-bash apps/web/report_hub/stage.sh "${CLASSIC_STAGE:?}"
-(cd "$CLASSIC_STAGE" && sh apps/web/report_hub/offline.sh generate)
+bash apps/web/report_hub/stage.sh "${CLASSIC_STAGE:?}" &&
+  (cd "$CLASSIC_STAGE" && sh apps/web/report_hub/offline.sh generate)
 ```
 
 成功后打开副本的 `apps/web/dist/index.html`，保留同目录脚本和样式。选择美股 USD、港股 HKD 或相应市场的期权只读历史。股票包括单日、跨日、半日市和拆股。缺价保留 NA，期权冲回按原事件 ID 关联，不按相同金额猜测。回放和回归命令见下文。
@@ -92,13 +92,16 @@ bash apps/web/report_hub/stage.sh "${CLASSIC_STAGE:?}"
 
 ### 三档成本版
 
-本提交的成本版仍使用原本地 Git 对象，跨日用 #48 / #45。使用另一独立新目录，导出、生成及检查都要带 `--costs`。
+同一源码副本也包含成本版，仍无需 Git。使用独立的新目录 `COST_STAGE`，不要覆盖普通版。沿用上文两步的隔离要求，第二步须匹配本批成本版材料。
 
 ```bash
-bash apps/web/report_hub/stage.sh --costs "${COST_STAGE:?}"
+bash apps/web/report_hub/stage.sh --costs "${COST_STAGE:?}" &&
+  (cd "$COST_STAGE" && sh apps/web/report_hub/offline.sh --costs generate)
 ```
 
-成本版校验 #48 `69b92bd5` 与 #41 的祖先关系、#45 `23c7bc9d` 的父提交 #40，并按 `costs.sha256` 核两份来源的 12 件文件。省略参数仅选择原 #41 / #40 适配，沿用原 JSX、生成器摘要和 HUB_CHECK_LOG、HUB_CHECK_EXIT。两种导出必须分目录。两版数据都使用 overnight-v1，不能据此推断版本或降级读取。
+成本版共 102 件。与普通版共用 90 条清单记录，跨日专用输入由普通版 7 件换成 #48 `69b92bd5` 与 #45 `23c7bc9d` 的 12 件，并按 `costs.sha256` 核对。#48 沿用 #41 的语言工具，#45 沿用 #40 的两份账本源码，三件均为相同字节。两版都使用 overnight-v1，不能据此推断版本或降级读取。省略 `--costs` 只选普通版。
+
+两版都在新副本保留原入口。无 Git 模式按提交内清单逐项核文件，无法现场查询远端引用或父链。来源固定时已核 #48 的上两级为 #41、#45 的唯一父为 #40、#43 和 #44 各自直接基于 #40。任何换版都要同步核对来源与清单。
 
 导出和离线入口按 `day.sha256` 核单日六份页面源码、四份回放源码、一份后端专项及跨日生成器独用的 #37 词表。单日、跨日、半日市、拆股和期权各自独立，不能合并同名 Python 包。
 

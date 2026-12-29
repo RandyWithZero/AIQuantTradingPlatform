@@ -8,8 +8,8 @@ from pathlib import Path
 
 HUB = Path(__file__).resolve().parent
 ROOT = HUB.parents[2]
-MANIFEST = "0f4c7b07657e9e79bc0ac9973589cb6a3eb7afaf6419bde58d3a8c6cb032c4dd"
-COUNTS = {"comparison": 12, "classic": 97}
+MANIFEST = "18130fb1b40db4f59b9b84fd68d18b5512e5d1df9d52da0773bf208e737a62ab"
+COUNTS = {"comparison": 12, "classic": 97, "costs": 102}
 
 
 def relative(name):
