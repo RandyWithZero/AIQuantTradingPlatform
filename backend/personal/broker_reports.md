@@ -17,6 +17,34 @@
 
 `backend.options.broker_reports.convert_option(source, raw, *, route, context)` 的路由和上下文由本地计划独立给出。[样本生成与拒绝对照](../../tests/options/test_option_broker_reports.py) 使用 market-v2 的四个合约。结果为只读 `OptionReport`，状态固定为 `OPTIONS_DISABLED`。权利金总额按张数、报价、乘数相乘，交割股数按张数与每张交割股数相乘。缺乘数或交割物即拒绝。
 
+## 工作台只读字段
+
+`backend.personal.broker_view.broker_reports()` 无参数。供同源 `GET /api/broker-reports` 一次返回整份 JSON。每次从固定 market-v2 样本构造两种本地布局，经上述转换后取值。期权上下文只取 `fixtures/synthetic/options/market.json` 的 `context`，独立于报文和模拟账户。未接收外部输入，不访问模拟账库。
+
+顶层固定为 `synthetic=true`、`connected=false`、`live_enabled=false`、`allow_options=false` 和 `sources`。后者为数组，依次两项，各含 `source`（`IBKR`、`TIGER`）、`stocks` 和 `options`。两来源数值相同，切换时仅选择对应项。以下为每项的数组预期，非运行输出。
+
+`stocks` 的持仓已含美股原有 7 股、港股原有 100 股。费用为本币分。
+
+```json
+[
+  {"contract_id":"US-S","instrument_id":"SYNTH","currency":"USD","filled_shares":10,"position_shares":17,"fee_minor":125},
+  {"contract_id":"HK-S","instrument_id":"HK_SYNTH","currency":"HKD","filled_shares":200,"position_shares":300,"fee_minor":230}
+]
+```
+
+`options` 的交割总股数等于张数乘每张交割股数。计价乘数单列。
+
+```json
+[
+  {"contract_id":"US-C","instrument_id":"SYNTH-C10","currency":"USD","contracts":1,"multiplier":100,"shares_per_contract":100,"deliverable_shares":100,"status":"OPTIONS_DISABLED"},
+  {"contract_id":"US-P","instrument_id":"SYNTH-P12A","currency":"USD","contracts":3,"multiplier":37,"shares_per_contract":75,"deliverable_shares":225,"status":"OPTIONS_DISABLED"},
+  {"contract_id":"HK-C","instrument_id":"HK_SYNTH-C20","currency":"HKD","contracts":2,"multiplier":50,"shares_per_contract":50,"deliverable_shares":100,"status":"OPTIONS_DISABLED"},
+  {"contract_id":"HK-P","instrument_id":"HK_SYNTH-P18A","currency":"HKD","contracts":3,"multiplier":40,"shares_per_contract":60,"deliverable_shares":180,"status":"OPTIONS_DISABLED"}
+]
+```
+
+任一路样本读取或转换失败，函数抛出 `ValueError("BROKER_REPORTS_UNAVAILABLE")`，不返回半份结果。接线时整份拒显，清空旧值，不向模拟账户或盈亏汇总传递回报。
+
 ## 专项
 
 仅在获准且独立监护和指定断网隔离就绪后，从仓库根执行。
