@@ -1,0 +1,35 @@
+# QuantLab 个人模拟工作台
+
+仅供指定隔离环境里的本地合成演示。入口和接口同源，禁止外部数据、模型、券商、Paper 或实盘。保持 `live_enabled=false` 和 `allow_options=false`。不改原只读样例。复用 #31 `ed696ebc` 的 `src/locale.ts`、`src/Navigation.tsx`，默认中文，只有语言偏好写入本地存储。
+
+## 集成
+
+沿用 Relay `4052827d` 的内部 JSON 约定、Alpha `a84a6f85` 的策略字段和 Core `8bd01690` 的账本读口。由集成端提供以下入口。
+
+- `GET /api/state` 返回本次一致快照。控制只发同源 `POST /api/control`，使用 JSON `{"action":"start"}`、`pause`、`stop` 或 `configure` 加完整 `config`。每次响应均须包含服务端实际确认的状态。请求被拒时返回非 2xx。
+- 响应还需明确 `environment: "SIMULATOR"`、`account_id: "A"`、两个关闭的开关及服务端当前允许的 `allowed_actions` 数组。空数组只读，缺字段、未知环境或错币种清屏停控。服务端每次重验权限与状态，页面不能签发权限。首版内部约定没有发布 OpenAPI，以上授权字段须在集成端核实。
+- 页面每两秒读取一次，切到后台时清空，恢复后重新读。请求超时、未确认急停或异常中断均不得视作已停，控制不自动重发。订单和已入账成交用订单号关联，UTC 行情时间取合成事件，不能据此判断实时行情。金额只做整数分到原币的格式转换，策略指标按原基点展示。缺报价、未平仓胜率等空值用横线，真实零值保留。
+
+## 获准后复现
+
+在适用授权、本版材料、独立监护和指定断网 Docker 环境齐备后使用干净副本和既有离线 Web 依赖。在仓库根目录逐步执行，失败即停。
+
+```sh
+set -eu
+cd apps/web
+node --test personal/state.test.mjs
+mkdir personal/dist
+node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
+cp personal/index.html personal/dist/
+cd ../..
+python -B -m backend.personal --db /work/demo.sqlite3
+```
+
+Relay 集成端须将 `apps/web/personal/dist/` 中的 index.html、app.js、app.css 分别映射到 `/`、`/app.js`、`/app.css`。在同一隔离环境打开 `http://127.0.0.1:8765/`。不单独起静态服务。
+
+## 分项复核
+
+1. 新库初始暂停。中文首开、英文刷新，320 和 1280 像素分别核对双币、UTC、成交号及控制可用性。切换语言不提交操作。美港期权只显示禁用。
+2. 分别用新库选 US-S 10 股、HK-S 200 股，应用配置再自动运行。逐笔核订单、风控原因、成交、现金和持仓。对照同一账本的分币净盈亏、收益率、费用、胜率及最大回撤。检查暂停后不继续出单。
+3. 缩小持仓或单笔限额，核拒单无新成交、资金不变。止损和紧急停止分开核，急停确认后无新单。由集成测试投递重复回调并重启同库，确认不重复入账、先对账后允许操作。断网、重复点击、权限缺失和迟到响应不得导致自动重发或显示虚假确认。
+4. 回退先停止模拟并保全专用库，撤销页面挂接和界面提交，不删除账本。
