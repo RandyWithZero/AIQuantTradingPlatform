@@ -218,6 +218,16 @@ export async function exerciseOptionReplay(page,origin,market) {
     data => {data.contracts[index(market)].events[4].target = market+'-P/6'},
     data => {data.contracts[index(other)].events[3].reversed_by = market+'-P/5'},
     data => {delete data.contracts[index(market)].events[3].shares_delta},
+    data => {
+      const row = data.contracts[index('US')].events[4]
+      assert.deepEqual([row.event_id,row.cash_delta_minor],['US-P/5',180000])
+      row.cash_delta_minor = 179999
+    },
+    data => {
+      const row = data.contracts[index('HK')].events[4]
+      assert.deepEqual([row.event_id,row.shares_delta],['HK-P/5',-120])
+      row.shares_delta = -119
+    },
     null,
   ].entries()) {
     if (i) {

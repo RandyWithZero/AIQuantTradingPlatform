@@ -35,6 +35,8 @@ function complete(contract,[id,currency,kinds,count,multiplier,delivery]) {
     return row?.event_id === id+'/'+(i+1) && row.kind === kind &&
       row.target === target && row.reversed_by === reversal && utc(row.at) &&
       fields.every(key => Number.isSafeInteger(row[key])) &&
+      BigInt(row.cash_before_minor) + BigInt(row.cash_delta_minor) === BigInt(row.cash_minor) &&
+      BigInt(row.shares_before) + BigInt(row.shares_delta) === BigInt(row.shares) &&
       row.qty >= 0 && row.remaining >= 0 && (kind !== 'EXPIRY' || row.at === terms.expires_at) &&
       (previous ? row.at > previous.at && row.cash_before_minor === previous.cash_minor &&
         row.shares_before === previous.shares : row.qty === count) &&
