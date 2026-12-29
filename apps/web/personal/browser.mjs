@@ -4,10 +4,15 @@ import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
+import {exerciseBacktest} from './backtest.browser.mjs'
 
 const [route,reason,reopen] = process.argv.slice(2)
-assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS'].includes(reason))
-assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
+const offline = route === 'BACKTEST'
+if (offline) assert.equal(process.argv.length,3)
+else {
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS'].includes(reason))
+  assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
+}
 assert.ok(process.env.CHROME_PATH)
 const origin = 'http://127.0.0.1:8765'
 const manual = reason === 'STOP'
@@ -79,7 +84,8 @@ async function exercise(page) {
   page.setDefaultTimeout(18000)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
-    if (r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
+    if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
+    else if (!offline && r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
       faults.push('unexpected request')
   })
@@ -93,6 +99,15 @@ async function exercise(page) {
   const poll = action => read('/api/state',action)
   const press = name => read('/api/control',() => page.getByRole('button',{name,exact:true}).click())
   let data = await poll(() => page.goto(origin))
+  if (offline) {
+    assert.equal(data.status,'PAUSED')
+    assert.deepEqual(data.allowed_actions,['configure','start','stop'])
+    await exerciseBacktest(page,origin)
+    assert.deepEqual(await poll(),data)
+    assert.deepEqual(writes,['backtest','backtest','backtest'])
+    assert.deepEqual(faults,[])
+    return
+  }
   if (reopen) {
     assert.equal(checkTerminal(data),reopen)
   } else {
@@ -116,6 +131,7 @@ async function exercise(page) {
     assert.equal(data.orders[0].status,'FILLED')
     assert.equal(data.fills[0].order_id,data.orders[0].order_id)
     assert.equal(data.accounts.find(a => a.currency === currency).shares,qty)
+    const bought = data
     await page.getByRole('table',{name:'已入账成交'}).locator('tbody tr').waitFor()
     if (manual) {
       data = await press('紧急停止')
@@ -125,12 +141,16 @@ async function exercise(page) {
       data = await poll()
       assert.equal(await page.getByText('紧急停止 · 已确认',{exact:true}).count(),0)
     }
+    assert.deepEqual(data.fills,bought.fills)
+    assert.deepEqual(data.orders,bought.orders)
+    assert.deepEqual(data.quotes.slice(0,bought.quotes.length),bought.quotes)
   }
   const digest = checkTerminal(data)
   await checkPage(page,data,false)
   await page.locator('button[lang="en"]').click()
   await checkPage(page,data,true)
-  assert.equal(checkTerminal(await poll(() => page.reload())),digest)
+  await page.reload()
+  assert.equal(checkTerminal(await poll()),digest)
   await checkPage(page,data,true)
   await page.locator('button[lang="zh-CN"]').click()
   for (let i=0; i<2; i++) assert.equal(checkTerminal(await poll()),digest)
@@ -146,8 +166,9 @@ const browser = await chromium.launch({
 })
 let digest
 try {
-  digest = await exercise(await browser.newPage({viewport:{width:1280,height:900}}))
+  digest = await exercise(await browser.newPage({viewport:{width:offline ? 320 : 1280,height:900}}))
 } finally {
   await browser.close()
 }
-console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
+if (offline) console.log('BACKTEST · 3 responses')
+else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)

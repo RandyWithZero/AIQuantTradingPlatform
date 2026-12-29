@@ -30,6 +30,7 @@ section,.state { background:white; border:1px solid var(--edge); border-radius:9
 .state { margin-bottom:16px; border-left:5px solid var(--accent); gap:14px }
 .state strong { margin-right:auto; font-size:19px }
 .state p { flex-basis:100% }
+.actions a { color:var(--accent); text-underline-offset:3px; padding:8px 0 }
 .fault { color:var(--danger); background:#fff4f1; border-color:#dba095 }
 button,input,select { font:inherit; border:1px solid #98abb5; border-radius:5px; padding:8px 12px;
   color:var(--ink); background:white; min-height:42px }
@@ -48,6 +49,12 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .book dd { font:600 17px/1.5 var(--mono) }
 .book time { font:13px var(--mono); color:var(--muted) }
 .position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
+#backtest { margin-top:18px }
+#backtest form { margin:16px 0 }
+#backtest form > fieldset { grid-template-columns:repeat(2,minmax(0,1fr)) auto; align-items:end }
+#backtest fieldset fieldset { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end }
+#backtest legend { padding:0 0 6px; font-weight:600 }
+#backtest [role=alert] { color:var(--danger) }
 table { width:100%; border-collapse:collapse; font-size:14px; text-align:left }
 th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:anywhere }
 th { font-weight:500; color:var(--muted); background:#f5f8fa }
@@ -60,6 +67,7 @@ footer { margin:20px 0 32px }
   fieldset { grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); align-items:end }
 }
 @media(max-width:880px) {
+  #backtest form > fieldset { grid-template-columns:1fr }
   table,tbody,tr { display:block }
   thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
   td { display:flex; justify-content:space-between; gap:8px; border:none; text-align:right; padding:4px 0 }
