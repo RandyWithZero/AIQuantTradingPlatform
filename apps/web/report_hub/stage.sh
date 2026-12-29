@@ -10,10 +10,14 @@ fi
 test "$#" = 1
 out=${1:?new staging directory required}
 ui=ed696ebc24f5375bf3dba7aaae545bbe3ddf6a55
-day=9fc9eca367f5b06f982086f5938161e41866933a
+base_day=9fc9eca367f5b06f982086f5938161e41866933a
+day=8bd804699bb4184d8a61dd20b63a5e146ae22b27
 night=f3ed8f5e001ed7ab4c3ab97d75a687a0f3c8553e
 options=6814f885f5cfac12d0adfc5e0bc0fca88239b6e3
-single=e89ff3e4da7d7db9a1c48b30c4a6273395ebe3d8
+single=28ffeb4aa580d32bb0fe532e83c952843ede4899
+git merge-base --is-ancestor b7de5345afebaf16a79d144ad0892381fb105117 HEAD
+test "$(git rev-parse "$day~2")" = "$base_day"
+test "$(git rev-parse "$single~2")" = e89ff3e4da7d7db9a1c48b30c4a6273395ebe3d8
 multi=e65785ed5166e0096c21ab937ce7c43c7d3a4e68
 events=52f1dfdad0a5259b0912bd160b4827dedf82fe11
 half=6db8dc4164322bf9bffd27db0fcb74955782e7a2
@@ -43,9 +47,10 @@ git archive "$ui" apps/web/src/{locale.ts,Navigation.tsx,status.css} \
   apps/web/{package.json,package-lock.json} ops/simulator/isolation.sh | tar -xf - -C "$out"
 
 # The Python packages have overlapping names and different implementations.
-git archive "$day" apps/web/backtest/{app.jsx,generate.py,locale.mjs,messages.json,style.css} \
+git archive "$day" apps/web/backtest/{app.jsx,generate.py,locale.mjs,messages.json,style.css,delisting.mjs} \
   | tar -xf - -C "$out/backtest"
-git archive "$single" backend/backtest/{__main__,micro,recovery}.py | tar -xf - -C "$out/backtest"
+git archive "$single" backend/backtest/{__main__,micro,recovery,delisting}.py \
+  tests/backtest/test_delisting.py | tar -xf - -C "$out/backtest"
 if [[ $profile == costs ]]; then
   git archive "$cost_view" apps/web/overnight/{app.jsx,generate.py,locale.mjs,messages.json,style.css,results.mjs,results.test.mjs,regression.py} \
     | tar -xf - -C "$out/overnight"
@@ -57,7 +62,9 @@ else
     | tar -xf - -C "$out/overnight"
   git archive "$multi" backend/backtest/{micro,overnight}.py | tar -xf - -C "$out/overnight"
 fi
-git archive "$day" apps/web/backtest/messages.json | tar -xf - -C "$out/overnight"
+# Keep the overnight generator's shared vocabulary at its original revision.
+git archive "$base_day" apps/web/backtest/messages.json | tar -xf - -C "$out/overnight"
+(cd "$out" && sha256sum -c apps/web/report_hub/day.sha256)
 git archive "$options" apps/web/option_replay/{app.jsx,generate.py,history.mjs,locale.mjs,messages.json,style.css} \
   | tar -xf - -C "$out/option_replay"
 git archive "$events" tools/option_replay/__main__.py backend/core/markets/{prefix,samples}.py \

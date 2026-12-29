@@ -1,5 +1,6 @@
 import {readContracts} from '../option_replay/history.mjs'
 import {selectCost} from '../overnight/view.jsx'
+import {validSettlement} from '../backtest/delisting.mjs'
 
 export const products = {
   backtest:'Single-day stocks',
@@ -58,6 +59,26 @@ export function casesFor(product,route) {
 const utc = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
 const amount = value => typeof value === 'string' && /^-?\d+\.\d\d$/.test(value)
 const optional = value => value === 'NA' || amount(value)
+
+// A bad column invalidates this market, without blocking the other route.
+function validDay(stock,route) {
+  const revisions = ['original','corrected','at-cutoff','late']
+  const terminal = ['settled','unknown']
+  const grid = stock.scenarios
+  if (!utc(stock.cutoff) || !exactKeys(grid,[...revisions,...terminal])) return false
+  for (const mode of revisions) {
+    const pair = grid[mode]
+    if (!Array.isArray(pair?.basis) || pair.basis.length !== 2 ||
+        (mode === 'original' ? pair.available !== null : !utc(pair.available))) return false
+    for (const book of ['strategy','hold']) {
+      const leg = pair[book]
+      if (!Array.isArray(leg?.marks) || leg.marks.length !== 3 || !leg.marks.every(amount) ||
+          !amount(leg.net) || !amount(leg.fees) || !Number.isSafeInteger(leg.shares) ||
+          !Array.isArray(leg.fills) || !leg.fills.length || !leg.fills.every(f => utc(f?.at))) return false
+    }
+  }
+  return terminal.every(mode => validSettlement(grid[mode],route,mode,grid.original))
+}
 
 function validHalfDay(p,mode,i) {
   // #43 schedules the close probe at index 2. In no-slot this is the later open.
@@ -140,11 +161,8 @@ export async function openReport(market, product) {
     if (product === 'overnight') {
       return validOvernight(report) ? {state:'ready', report, current} : missing
     }
-    for (const mode of ['original','corrected','at-cutoff','late']) {
-      const pair = stock.scenarios[mode]
-      if (!pair?.strategy || !pair.hold) return missing
-    }
-    return {state:'ready', report, current}
+    return report.strategy === 'trend-2-v1' && validDay(stock,market+'-S')
+      ? {state:'ready', report, current} : missing
   } catch {
     return missing
   }

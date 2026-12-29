@@ -17,13 +17,12 @@ else
 CLASSIC
 fi
 sha256sum -c apps/web/report_hub/sessions.sha256
+sha256sum -c apps/web/report_hub/day.sha256
 sha256sum -c - <<'SUMS'
 62fe2e919044d2c96739f86a4476eb2b0cad8b793ee84d6786f3ecee7fc7fbd5  /check.sh
 f89fa7e091c96bd33194a612892225cc99b7f12ea6ce4920087527b392050bfd  apps/web/package.json
 e67c3854eca668d16aeae4f30ababf38d1df2b550906bf673da068592e6e8560  apps/web/package-lock.json
-83d2b03d89c9fe24ea040120a74a5da32696190b30c9ca9184a57a7324fedcfa  backtest/apps/web/backtest/generate.py
 468bdfda3cab499e2748f99138eb2df473b16fe76876d52af432b1795899b2e6  option_replay/apps/web/option_replay/generate.py
-9605c9d5882a86391aa7ef83462dac033d3d6c015432f84a53398f6d3392fcb4  backtest/backend/backtest/micro.py
 41303ce4e7e19024a1a83ba10196cbd8fe61b7fd6105ab669bd40e2b9d8fd639  overnight/backend/backtest/micro.py
 06df83a7aa7f4d1f9fa6119b70973e2e264ad415fd8a4f9b82f6543a93e62201  overnight/backend/backtest/overnight.py
 35ad2e21a8d025e51146010e347619b35f09e6894b35ab2c86df93befec8399b  option_replay/tools/option_replay/__main__.py

@@ -14,11 +14,29 @@ ROOT = WEB.parents[1]
 COSTS = os.environ.get("HUB_PROFILE") == "costs"
 COST_VIEW = "9cd3b87415788ce670a778196bb54b142a271e0dc468772588f071bd382a6603"
 VIEWS = {
-    "backtest": "ba7631c78a7037783a77d3b3fbc5c9eedbd0a62b46dd77f79eb9c6112609aefd",
+    "backtest": "cb4a4b5998256c88db59d3157f703e41951dd75b2f82a299691e44ce5f43f309",
     "overnight": "ac90b44a0ecc126dd9e3337be347b2e91ba68eec33c7dab830e195ab1c3bd35e",
     "option_replay": "12213daa4cfd739a01c3c3e333d3b01a1dbbe5898925de7e02ed38becd5db14e",
 }
 REPORTS = (*VIEWS, "half_day", "split")
+
+
+def day_body(body):
+    # The hub owns the immutable snapshot, slot checks and explicit skip state.
+    # Keep #107's per-book validation and both render paths unchanged.
+    start = body.index("  const current = market?.currency")
+    body = (body[:start] + "  const selected = market?.currency === currency && market.scenarios?.[scenario]\n"
+            + body[body.index("  const data = isDelisting", start):])
+    start = body.index("  const missing = report &&")
+    body = body[:start] + "  const missing = t('Market data missing')\n" + body[body.index("  return <section", start):]
+    start = body.index("  // Read once per render")
+    body = body[:start] + body[body.index("  const t = key =>", start):]
+    for arg in ("key", "'settled'", "'unknown'"):
+        handler = "onClick={() => select(" + arg + ")}"
+        if body.count(handler) != 1:
+            raise ValueError("unexpected daily scenario handler")
+        body = body.replace(handler, "onClick={() => canSelectScenario() && select(" + arg + ")}")
+    return body
 
 
 def cost_body(body):
@@ -56,7 +74,9 @@ def component(name, raw, costs=COSTS):
     else:
         body = (body.replace("function App({locale})", "export function App({locale, report, market, canSelectScenario})")
                 .replace("routes.map(", "routes.filter(([id]) => id === market+'-S').map("))
-        if tiered:
+        if name == "backtest":
+            body = day_body(body)
+        elif tiered:
             body = cost_body(body)
         else:
             click = "onClick={() => select(key)}"
@@ -84,6 +104,8 @@ def prepare(name):
     (dst / "view.jsx").write_text(view, encoding="utf-8")
     for filename in ("messages.json", "locale.mjs"):
         copyfile(src / filename, dst / filename)
+    if name == "backtest":
+        copyfile(src / "delisting.mjs", dst / "delisting.mjs")
     if name == "option_replay":
         copyfile(src / "history.mjs", dst / "history.mjs")
     if name == "overnight" and COSTS:

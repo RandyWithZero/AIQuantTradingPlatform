@@ -7,6 +7,19 @@ import {chromium} from 'playwright-core'
 const dist = new URL('../dist/',import.meta.url)
 const costs = process.env.HUB_PROFILE === 'costs'
 const costDetail = '.costs,.cost-note,.summary caption'
+const dayModes = {
+  original:['原始行情','Original'], corrected:['提前修订','Before cutoff'],
+  'at-cutoff':['截止时修订','At cutoff'], late:['晚 1 毫秒','1 ms late'],
+  settled:['已确认结算','Settlement confirmed'], unknown:['缺结算依据','Settlement unknown'],
+}
+const invalidDays = []
+for (const market of ['US','HK']) {
+  for (const mode of ['settled','unknown']) {
+    for (const book of ['strategy','hold']) {
+      invalidDays.push({market,mode,book,file:['day',market,mode,book].join('-')+'.html'})
+    }
+  }
+}
 const metrics = ['net','fills','buy','sell','total','turnover','spread','slippage',
   'fees','shares','drawdown','peak','trough']
 const invalidGrids = ['US','HK'].flatMap(market => ['full','gap'].map(mode =>
@@ -38,7 +51,7 @@ for (const market of ['US','HK']) {
   }
 }
 const allowed = new Set(['index.html','skipped.html','app.css','app.js',...invalidGrids.map(c => c.file),
-  ...invalidEquities.map(c => c.file),...invalidCloses.map(c => c.file)]
+  ...invalidEquities.map(c => c.file),...invalidCloses.map(c => c.file),...invalidDays.map(c => c.file)]
   .map(path => new URL(path,dist).href))
 const titles = {
   backtest:['股票回测','Stock backtest'],
@@ -102,15 +115,15 @@ async function suite(browser,width) {
     assert.deepEqual(await cells('[data-market]'),en ? ['US market USD','Hong Kong market HKD']
       : ['美国市场 USD','香港市场 HKD'])
     assert.deepEqual(await cells('[data-product]'),en ? [
-      'Single-day stocksRevisions, fills and fees',
+      'Single-day stocksRevisions, fills and delisting',
       costs ? 'Overnight stocksThree cost levels, equity and drawdown' : 'Overnight stocksNine observations and drawdown',
       'Option replayCall and put event histories',
       'Half-day stocksEarly close and later fills',
       'Stock splitShares and cash across the split',
-    ] : ['单日股票修订时点、逐笔成交与费用',costs ? '跨日股票三档成本、权益与最大回撤' : '跨日股票九点权益与最大回撤',
+    ] : ['单日股票修订时点、成交与退市结算',costs ? '跨日股票三档成本、权益与最大回撤' : '跨日股票九点权益与最大回撤',
       '期权回放看涨、看跌合约的事件明细','股票半日市提前收市与后续成交','股票拆股拆股前后股数与现金'])
     assert.equal(await find(costDetail).count(),0)
-    assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer').count(),0)
+    assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer,.settlement,.delist-options').count(),0)
     assert.doesNotMatch(await text('#app'),/\d/)
     await layout()
   }
@@ -134,7 +147,7 @@ async function suite(browser,width) {
     const labels = state === 'skipped' ? ['未运行','Not run'] : ['报告缺失或无效','Report missing or invalid']
     assert.equal(await text('.notice'),labels[Number(en)])
     assert.equal(await find(costDetail).count(),0)
-    assert.equal(await find('section,table,ol,.scenarios,.jump,time,.explanation,footer,dd').count(),0)
+    assert.equal(await find('section,table,ol,.scenarios,.jump,time,.explanation,footer,dd,.settlement,.delist-options').count(),0)
     await layout()
   }
   async function costTable(en,mode,cost,legs) {
@@ -157,10 +170,62 @@ async function suite(browser,width) {
       for (const leg of legs) assert.deepEqual([leg.spread,leg.slippage,leg.fees],['0.00','0.00','0.00'])
     }
   }
+  async function checkDay(market,mode,en,pair) {
+    const lang = en ? 'en' : 'zh-CN'
+    assert.equal(await find('html').getAttribute('lang'),lang)
+    assert.equal(await find('.languages [aria-pressed=true]').getAttribute('lang'),lang)
+    assert.deepEqual(await cells('.scenarios button,.delist-options button'),
+      Object.values(dayModes).map(labels => labels[Number(en)]))
+    assert.deepEqual(await cells('main button[aria-pressed=true]'),[dayModes[mode][Number(en)]])
+    assert.doesNotMatch(await text('#app'),market === 'US' ? /HKD|HK-S/ : /USD|US-S/)
+    if (mode !== 'settled' && mode !== 'unknown') {
+      assert.equal(await find('.settlement,.outcome,.comparison,.timeline').count(),0)
+      assert.deepEqual(await cells('.basis b'),[pair.basis.join(' / ')])
+      assert.deepEqual(await cells('.strategy .marks dd'),pair.strategy.marks)
+      assert.deepEqual(await cells('.basis time'),[originals.backtest.markets[market+'-S'].cutoff,pair.available].filter(Boolean))
+      assert.deepEqual(await cells('.strategy .fill time'),pair.strategy.fills.map(f => f.at))
+      assert.equal(await find('.points,.explanation').count(),0)
+      return
+    }
+    const pending = mode === 'unknown'
+    const legs = [pair.strategy,pair.hold]
+    assert.equal(await find('.strategy,.basis,details,.fill,.points').count(),0)
+    assert.equal(await find('.settlement').getAttribute('data-case'),mode)
+    const content = await text('#app')
+    const paid = originals.backtest.markets[market+'-S'].scenarios.settled
+    if (pending) {
+      for (const value of [paid.strategy.net,paid.strategy.equity,paid.strategy.credit])
+        assert.equal(content.includes(value),false)
+      assert.doesNotMatch(content,/Settlement credited once|结算款已到账一次/)
+    } else {
+      assert.doesNotMatch(content,/\bNA\b|Holdings pending verification|持仓待核/)
+    }
+    assert.equal(await text('.outcome > b'),pending
+      ? (en ? 'Holdings pending verification' : '持仓待核')
+      : (en ? 'Settlement credited once' : '结算款已到账一次'))
+    assert.deepEqual(await cells('.settlement table:first-of-type thead th'),
+      en ? ['Metric','Strategy','Buy & hold'] : ['指标','策略','买入持有'])
+    assert.equal(await text('.outcome span b'),pair.price)
+    assert.equal(await text('.comparison b'),pair.comparison)
+    assert.equal(pair.comparison,pending ? 'NA' : '0.00')
+    assert.equal(pair.price === 'NA',pending)
+    for (const key of ['equity','net','credit','cash','shares','pending','fees','drawdown','initial','quantity','buyPrice'])
+      assert.deepEqual(await cells('[data-metric="'+key+'"] td'),legs.map(l => String(l[key])))
+    for (const leg of legs) {
+      assert.equal(leg.net,pending ? 'NA' : market === 'US' ? '-211.20' : '-211.00')
+      assert.equal(leg.pending,pending ? (market === 'US' ? 10 : 100) : 0)
+      assert.equal(leg.shares,leg.pending)
+      for (const key of ['equity','credit','drawdown']) assert.equal(leg[key] === 'NA',pending)
+    }
+    assert.deepEqual(await cells('.timeline time'),pair.strategy.points.map(p => p.at))
+    assert.deepEqual(await cells('.timeline td'),pair.strategy.points.flatMap((_,i) =>
+      legs.map(l => l.points[i].equity)))
+  }
   async function ready(market,kind,en,mode=kind === 'backtest' ? 'original' : 'full',cost=1) {
     const options = kind === 'option_replay'
     const tiered = costs && kind === 'overnight'
     if (!tiered) assert.equal(await find(costDetail).count(),0)
+    if (kind !== 'backtest') assert.equal(await find('.settlement,.delist-options').count(),0)
     assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
     assert.equal((await text('#app')).includes(market === 'US' ? 'HKD' : 'USD'),false)
     const ids = options ? [market+'-C',market+'-P'] : [market+'-S']
@@ -199,9 +264,7 @@ async function suite(browser,width) {
             assert.deepEqual(await cells('[data-metric="'+key+'"] td'),['NA','NA'])
         }
       } else {
-        assert.deepEqual(await cells('.strategy .marks dd'),pair.strategy.marks.map(v => v ?? '—'))
-        assert.deepEqual(await cells('.basis time'),[data.markets[ids[0]].cutoff, pair.available].filter(Boolean))
-        assert.equal(await find('.points,.explanation').count(),0)
+        await checkDay(market,mode,en,pair)
       }
     }
     await layout()
@@ -240,6 +303,7 @@ async function suite(browser,width) {
     const stock = originals[kind].markets[route]
     const cases = Object.keys(stock.scenarios)
     async function inspect(mode,english) {
+      assert.equal(await find('.settlement,.delist-options').count(),0)
       const pair = stock.scenarios[mode]
       const legs = [pair.strategy,pair.hold]
       const points = legs[0].points
@@ -337,6 +401,64 @@ async function suite(browser,width) {
       node.textContent = raw
       document.getElementById('plan').textContent = manifest
     },{raw,manifest})
+  }
+
+  const chooseDay = (mode,en) => page.getByRole('button',{name:dayModes[mode][Number(en)],exact:true}).click()
+  async function daySwitches(market,en,id) {
+    for (const mode of ['corrected','at-cutoff','late','original','settled','unknown']) {
+      await chooseDay(mode,en)
+      await ready(market,'backtest',en,mode)
+      if (mode === 'settled' || mode === 'unknown') {
+        await capture(id+'-'+mode)
+        await language(!en)
+        await ready(market,'backtest',!en,mode)
+        await language(en)
+        await ready(market,'backtest',en,mode)
+      }
+    }
+    // Leave pending shares behind, check the peer's loss, then re-enter.
+    await back(market,'backtest',en)
+    const peer = market === 'US' ? 'HK' : 'US'
+    await open(peer,'backtest','ready')
+    await ready(peer,'backtest',en)
+    await chooseDay('settled',en)
+    await ready(peer,'backtest',en,'settled')
+    await back(peer,'backtest',en)
+    await open(market,'backtest','ready')
+    await ready(market,'backtest',en)
+    await chooseDay('settled',en)
+    await ready(market,'backtest',en,'settled')
+    await chooseDay('unknown',en)
+    await ready(market,'backtest',en,'unknown')
+    assert.equal(await page.evaluate(() => localStorage.getItem('quantlab.language')),en ? 'en' : 'zh-CN')
+  }
+
+  async function staleDay(market,en) {
+    const slot = find('script#backtest')
+    const raw = await slot.textContent()
+    for (const next of ['unknown','settled','language']) {
+      const mode = next === 'settled' ? 'unknown' : 'settled'
+      await open(market,'backtest','ready')
+      await chooseDay(mode,en)
+      await ready(market,'backtest',en,mode)
+      const damaged = JSON.parse(raw)
+      delete damaged.markets[market+'-S'].scenarios[mode].hold
+      await slot.evaluate((node,value) => { node.textContent = value },JSON.stringify(damaged))
+      if (next === 'language') await language(!en)
+      else await chooseDay(next,en)
+      await empty(next === 'language' ? !en : en,'missing')
+      assert.doesNotMatch(await text('#app'),/\d|SETTLEMENT_UNKNOWN|持仓待核|Holdings pending verification/)
+      assert.equal(new URL(page.url()).hash,'#'+market+'/backtest')
+      await slot.evaluate((node,value) => { node.textContent = value },raw)
+      await language(en)
+      await empty(en,'missing')
+      await back(market,'backtest',en)
+    }
+    await open(market,'backtest','ready')
+    await ready(market,'backtest',en)
+    await chooseDay('unknown',en)
+    await ready(market,'backtest',en,'unknown')
+    await back(market,'backtest',en)
   }
 
   async function overnightSwitches(market,en,id) {
@@ -484,6 +606,40 @@ async function suite(browser,width) {
     }
   }
 
+  async function checkDayFirstLoad({market,mode,book,file}) {
+    await page.goto(new URL(file+'#'+market+'/backtest',dist).href)
+    const before = requests
+    const raw = await text('script#backtest')
+    assert.equal(JSON.parse(await text('script#plan')).backtest,createHash('sha256').update(raw).digest('hex'))
+    const damaged = JSON.parse(raw)
+    const column = report => report.markets[market+'-S'].scenarios[mode][book]
+    const target = report => mode === 'settled' ? column(report) : column(report).points[2]
+    const field = mode === 'settled' ? 'net' : 'equity'
+    assert.equal(target(damaged)[field],'0.00')
+    assert.notEqual(target(originals.backtest)[field],'0.00')
+    target(damaged)[field] = target(originals.backtest)[field]
+    assert.deepEqual(damaged,originals.backtest)
+    await find('[data-state=ready],[data-state=missing]').waitFor()
+    assert.equal(await find('[data-state]').getAttribute('data-state'),'missing',file)
+    const en = await find('html').getAttribute('lang') === 'en'
+    await empty(en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await language(!en)
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    await back(market,'backtest',!en)
+    const peer = market === 'US' ? 'HK' : 'US'
+    await open(peer,'backtest','ready')
+    await ready(peer,'backtest',!en)
+    await chooseDay(mode,!en)
+    await ready(peer,'backtest',!en,mode)
+    await back(peer,'backtest',!en)
+    await open(market,'backtest','missing')
+    await empty(!en,'missing')
+    assert.doesNotMatch(await text('#app'),/\d/)
+    assert.equal(requests,before)
+  }
+
   async function checkFirstLoad({market,mode,tier,file}) {
     await page.goto(new URL(file+'#'+market+'/overnight',dist).href)
     const before = requests
@@ -527,7 +683,20 @@ async function suite(browser,width) {
 
   await page.goto(new URL('index.html',dist).href)
   await menu(false)
+  const first = requests
+  await open('US','backtest','ready')
+  await ready('US','backtest',false)
+  await chooseDay('settled',false)
+  await ready('US','backtest',false,'settled')
   await language(true)
+  await ready('US','backtest',true,'settled')
+  assert.equal(requests,first)
+  await page.reload()
+  await find('[data-state=ready]').waitFor()
+  const refreshed = requests
+  await ready('US','backtest',true)
+  await back('US','backtest',true)
+  assert.equal(requests,refreshed)
   await page.reload()
   await menu(true)
   const loaded = requests
@@ -551,8 +720,10 @@ async function suite(browser,width) {
         assert.doesNotMatch(await text('#app'),/SPLIT_UNCONFIRMED|SESSION_CLOSED|-split-1/)
         await ready(market,kind,en)
         await capture(id)
+        if (kind === 'backtest') await daySwitches(market,en,id)
         if (kind === 'overnight') await overnightSwitches(market,en,id)
         await back(market,kind,en)
+        if (kind === 'backtest') await staleDay(market,en)
         if (kind === 'overnight' && costs) await staleScenario(market,kind,en,'remove-hold')
         if (kind !== 'option_replay') {
           await staleScenario(market,kind,en,'remove-slot')
@@ -597,6 +768,7 @@ async function suite(browser,width) {
     await back('HK',kind,true)
   }
   assert.equal(requests,skipped)
+  for (const fixture of invalidDays) await checkDayFirstLoad(fixture)
   for (const fixture of invalidGrids) await checkFirstLoad(fixture)
   for (const fixture of invalidCloses) await checkCloseFirstLoad(fixture)
   for (const market of ['US','HK']) {

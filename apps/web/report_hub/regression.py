@@ -45,8 +45,19 @@ class Navigation(unittest.TestCase):
         day, night = [json.loads(data[key])["markets"] for key in ("backtest", "overnight")]
         for route, currency in (("US-S", "USD"), ("HK-S", "HKD")):
             self.assertEqual((day[route]["currency"], night[route]["currency"]), (currency, currency))
+            grid = day[route]["scenarios"]
+            self.assertEqual(set(grid), {"original", "corrected", "at-cutoff", "late", "settled", "unknown"})
+            self.assertEqual(grid["settled"]["comparison"], "0.00")
+            self.assertEqual(grid["unknown"]["comparison"], "NA")
             for leg in ("strategy", "hold"):
-                self.assertEqual(len(day[route]["scenarios"]["original"][leg]["marks"]), 3)
+                self.assertEqual(len(grid["original"][leg]["marks"]), 3)
+                settled, pending = grid["settled"][leg], grid["unknown"][leg]
+                for case in (settled, pending):
+                    self.assertEqual(case["points"][:3], grid["original"]["prefix"][leg])
+                self.assertEqual((settled["net"], settled["pending"]),
+                                 ("-211.20" if route == "US-S" else "-211.00", 0))
+                self.assertEqual(pending["pending"], 10 if route == "US-S" else 100)
+                self.assertEqual([pending[k] for k in ("credit", "equity", "net", "drawdown")], ["NA"] * 4)
                 scenarios = night[route]["scenarios"]
                 for cost in ((0, 1, 2) if COSTS else (None,)):
                     with self.subTest(route=route, book=leg, cost=cost):
@@ -92,6 +103,15 @@ class Navigation(unittest.TestCase):
             self.assertEqual(adapter, component(name, raw))
             self.assertNotIn("createRoot(", adapter)
             self.assertNotIn("getElementById(", adapter)
+            if name == "backtest":
+                self.assertNotIn("readReport(", adapter)
+                self.assertNotIn("initial.", adapter)
+                self.assertNotIn("initial?.", adapter)
+                self.assertIn("validSettlement(selected,route,scenario,market?.scenarios?.original)", adapter)
+                for arg in ("key", "'settled'", "'unknown'"):
+                    self.assertEqual(adapter.count("canSelectScenario() && select(" + arg + ")"), 1)
+                self.assertEqual((WEB / name / "delisting.mjs").read_bytes(),
+                                 (ROOT / name / "apps/web" / name / "delisting.mjs").read_bytes())
             if name == "overnight":
                 with self.assertRaises(ValueError):
                     component(name, raw, costs=not COSTS)
@@ -100,6 +120,19 @@ class Navigation(unittest.TestCase):
                 if COSTS:
                     self.assertEqual((WEB / name / "results.mjs").read_bytes(),
                                      (ROOT / name / "apps/web" / name / "results.mjs").read_bytes())
+
+
+def invalid_days(raw):
+    for market in ("US", "HK"):
+        for mode in ("settled", "unknown"):
+            for book in ("strategy", "hold"):
+                report = json.loads(raw)
+                leg = report["markets"][market + "-S"]["scenarios"][mode][book]
+                if mode == "settled":
+                    leg["net"] = "0.00"
+                else:
+                    leg["points"][2]["equity"] = "0.00"
+                yield f"day-{market}-{mode}-{book}", report
 
 
 def invalid_grids(raw):
@@ -161,7 +194,7 @@ if __name__ == "__main__":
         out.write(collect(set(REPORTS)))
     # Build the matching plan before the first navigation, never mutate a live slot.
     data = slots((WEB / "dist/index.html").read_text(encoding="utf-8"))
-    for kind, fixtures in (("overnight", invalid_grids), ("split", invalid_equities),
+    for kind, fixtures in (("backtest", invalid_days), ("overnight", invalid_grids), ("split", invalid_equities),
                            ("half_day", invalid_closes)):
         for name, report in fixtures(data[kind]):
             payload = json.dumps(report, allow_nan=False).replace("<", "\\u003c")
