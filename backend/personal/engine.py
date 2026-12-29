@@ -23,6 +23,10 @@ ACTIONS = {"PAUSED": ["configure", "start", "stop"], "RUNNING": ["pause", "stop"
            "REVIEW": [], "STOPPED": [], "COMPLETE": ["stop"]}
 
 
+class ExitUnconfirmed(RuntimeError):
+    """An accepted control failed. Do not advertise a definitive rejection."""
+
+
 def settings(value):
     require(type(value) is dict and set(value) in (set(DEFAULT), set(DEFAULT) - {"min_move_bps"})
             and value["model"] == "offline" and value["strategy"] == "demo"
@@ -99,8 +103,7 @@ class Engine:
     def _save(self, state):
         # Only a new explicit decision on this paused snapshot can reduce exposure.
         state.pop("exit_id", None)
-        if (state["status"] == "PAUSED" and state["quotes"] and not state["valuation_invalid"]
-                and all(r["status"] in ("FILLED", "REJECTED") for r in state["orders"])):
+        if exits.available(state):
             state["exit_id"] = uuid4().hex
         self.db.execute("INSERT OR REPLACE INTO demo VALUES(1,?,?)", (encode(state), digest(state)))
 
@@ -158,7 +161,7 @@ class Engine:
                 pending.append(row)
             if not pending:
                 require(s["quotes"][:1] == [tick], "CURSOR_MISMATCH")
-        require(fills == snapshot["fills"], "LEDGER_MISMATCH")
+        require(encode(fills) == encode(snapshot["fills"]), "LEDGER_MISMATCH")
         # Older REVIEW records have no durable valuation flag. Their bounded
         # log cannot prove the last mark is still usable for an open position.
         if "valuation_invalid" not in s:
@@ -171,12 +174,10 @@ class Engine:
         elif "stop_reason" not in s:
             s["stop_reason"] = next((entry["code"] for entry in reversed(s["logs"])
                                      if entry["code"] in ("STOP_LOSS", "STOP")), None)
-        quotes = [json.loads(raw) for raw, in self.db.execute(
-            "SELECT original FROM core_journal WHERE kind='MARK' ORDER BY seq")]
-        require(quotes == s["quotes"], "CURSOR_MISMATCH")
+        self._check_marks(s)
         if pending:
             sale = pending[0].get("side") == "SELL"
-            require(sale or not quotes, "CURSOR_MISMATCH")
+            require(sale or not s["quotes"], "CURSOR_MISMATCH")
             if pending[0]["status"] == "CONFIRMED":
                 if sale:
                     self._book_exit(s, pending[0])
@@ -209,7 +210,7 @@ class Engine:
         s["orders"] = [dict({k: r[k] for k in visible}, side=r.get("side", "BUY"), exit_id=r.get("exit_id"))
                        for r in s["orders"]]
         actions = list(ACTIONS[s["status"]])
-        if "exit_id" in s:
+        if "exit_id" in s and exits.available(s):
             actions.append("exit")
         return dict(s, **snap, environment=SCOPE[0], account_id=SCOPE[1],
                     allowed_actions=actions, live_enabled=False, allow_options=False)
@@ -283,6 +284,9 @@ class Engine:
         fills = [exits.verified_fill(r) if r.get("side") == "SELL" else verified_fill(r)
                  for r in s["orders"] if r["status"] == "FILLED"]
         require(encode(fills) == encode(snapshot["fills"]), "LEDGER_MISMATCH")
+        self._check_marks(s)
+
+    def _check_marks(self, s):
         marks = [json.loads(raw) for raw, in self.db.execute(
             "SELECT original FROM core_journal WHERE kind='MARK' ORDER BY seq")]
         require(encode(marks) == encode(s["quotes"]), "CURSOR_MISMATCH")
@@ -335,6 +339,7 @@ class Engine:
         except Exception as exc:
             if accepted:
                 self._halt(exc)
+                raise ExitUnconfirmed("EXIT_UNCONFIRMED") from exc
             raise
         return self.state()
 
@@ -397,8 +402,9 @@ class Engine:
             s = self._load()
             s.update(status="REVIEW", stop_reason=None)
             code = str(exc)
-            if isinstance(exc, ValueError) and code == "INVALID_QUOTE" and any(
-                    row["status"] == "FILLED" for row in s["orders"]):
+            if isinstance(exc, ValueError) and code == "INVALID_QUOTE" and sum(
+                    (-1 if row.get("side") == "SELL" else 1) * row["qty"]
+                    for row in s["orders"] if row["status"] == "FILLED") > 0:
                 s["valuation_invalid"] = True
             record(s, code if code.isascii() and code.isidentifier() and code.isupper() else "REVIEW")
             self._save(s)

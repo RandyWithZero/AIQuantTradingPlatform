@@ -9,15 +9,19 @@ from backend.simulator.markets.evidence import encode, instant, require
 from .broker import FEE
 
 
+def available(state):
+    return (state["status"] == "PAUSED" and bool(state["quotes"]) and not state["valuation_invalid"]
+            and all(r["status"] in ("FILLED", "REJECTED") for r in state["orders"]))
+
+
 def validate_request(state, request):
     qty = request.get("qty")
-    require(state["status"] == "PAUSED" and state["quotes"] and not state["valuation_invalid"]
+    require(available(state)
             and set(request) == {"action", "qty", "exit_id"}
             and type(request["exit_id"]) is str and request["exit_id"] == state.get("exit_id")
             and type(qty) is int and 0 < qty <= 999_999_999
             and (state["config"]["route"] == "US-S" or qty % 100 == 0)
-            and all(r["status"] in ("FILLED", "REJECTED") and r.get("exit_id") != request["exit_id"]
-                    for r in state["orders"]), "CONTROL_DENIED")
+            and all(r.get("exit_id") != request["exit_id"] for r in state["orders"]), "CONTROL_DENIED")
 
 
 def denial(config, qty, shares):
@@ -57,9 +61,13 @@ def plan(config, token, qty, previous, tick, fills, shares):
     return dict(row, status="READY", binding=digest(row), reserved_shares=qty)
 
 
+def _attempt(row):
+    return digest(["LOCAL_SIM", row["binding"]])
+
+
 def claim(row):
     require(row["status"] == "READY", "ALREADY_ATTEMPTED")
-    return dict(row, status="ATTEMPTED", attempt=digest(["LOCAL_SIM", row["binding"]]))
+    return dict(row, status="ATTEMPTED", attempt=_attempt(row))
 
 
 def _callback(row, price, fee):
@@ -100,7 +108,7 @@ def verify(row, previous, fills, shares):
     expected = plan(cfg, row["exit_id"], qty, previous, row["quote"], fills, shares)
     require(expected["status"] == "READY", "EXIT_UNAUTHORIZED")
     if row["status"] != "READY":
-        expected = claim(expected)
+        expected.update(status="ATTEMPTED", attempt=_attempt(expected))
     if row["status"] in ("CONFIRMED", "FILLED"):
         expected.update(status=row["status"], callback=_callback(expected, expected["price_minor"], FEE))
         if row["status"] == "FILLED":

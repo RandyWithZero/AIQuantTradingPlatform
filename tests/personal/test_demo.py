@@ -1,5 +1,5 @@
 """Approved, isolated, local-only integration suite. No external services."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 
@@ -41,10 +41,10 @@ def test_open_mark_and_stop(tmp_path, route, qty, currency, cash, net, rate, dra
         assert [row["counts"][k] for k in ("calls", "submissions", "acceptances", "fills")] == [1]*4
         fill, = state["fills"]
         assert fill["order_id"] == row["order_id"] and fill["execution_id"] == row["execution_id"]
-        assert dict(currency=currency, cash_minor=cash, shares=qty, reserved_minor=0) in state["accounts"]
+        assert dict(currency=currency, cash_minor=cash, shares=qty, reserved_minor=0, reserved_shares=0) in state["accounts"]
         assert state["metrics"] == [dict(strategy="demo", currency=currency, fees_minor=100,
                                          net_minor=net, return_bps=rate, max_drawdown_bps=drawdown,
-                                         win_rate_bps=None)]
+                                         win_rate_bps=None, realized_minor=0, closed_trades=0)]
         demo.tick()
         assert demo.state() == state
 
@@ -230,8 +230,8 @@ def test_restart_never_resends(tmp_path, monkeypatch, cut):
                 assert state["allowed_actions"] == [] and state["stop_reason"] is None
                 assert state["valuation_invalid"] is False and not state["metrics"]
                 assert state["accounts"] == [
-                    dict(currency="USD", cash_minor=1000000, shares=0, reserved_minor=10000),
-                    dict(currency="HKD", cash_minor=1000000, shares=0, reserved_minor=0),
+                    dict(currency="USD", cash_minor=1000000, shares=0, reserved_minor=10000, reserved_shares=0),
+                    dict(currency="HKD", cash_minor=1000000, shares=0, reserved_minor=0, reserved_shares=0),
                 ]
             else:
                 assert state["status"] == "PAUSED" and len(state["fills"]) == 1
@@ -276,7 +276,8 @@ def test_existing_database_is_not_reset(tmp_path):
         Engine(path)
 
 
-def test_bilingual_desk_contract(tmp_path):
+@contextmanager
+def desk(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from http.client import HTTPConnection
     from http.server import HTTPServer
@@ -301,6 +302,11 @@ def test_bilingual_desk_contract(tmp_path):
                 server.handle_request()
                 return result.result()
 
+        yield demo, exchange
+
+
+def test_bilingual_desk_contract(tmp_path):
+    with desk(tmp_path) as (demo, exchange):
         assert exchange("GET", "/api/state") == (200, demo.state())
         assert exchange("POST", "/api/control", dict(action="start"), "null")[0] == 403
         assert demo.state()["status"] == "PAUSED"
@@ -312,3 +318,32 @@ def test_bilingual_desk_contract(tmp_path):
         assert "opening_quote" not in state and "issued" not in state["orders"][0]
         assert exchange("POST", "/api/control", dict(action="stop"))[1]["status"] == "STOPPED"
         assert exchange("POST", "/api/control", dict(action="start"))[0] == 400
+
+
+def test_http_explicit_exit(tmp_path, monkeypatch):
+    with desk(tmp_path) as (demo, exchange):
+        def control(action, **params):
+            return exchange("POST", "/api/control", dict(action=action, **params))
+
+        assert control("start")[0] == 200
+        demo.tick()
+        code, paused = control("pause")
+        assert code == 200 and "exit" in paused["allowed_actions"]
+        code, refused = control("exit", exit_id=paused["exit_id"], qty=11)
+        assert code == 200 and refused["orders"][-1]["reason"] == "INSUFFICIENT_SHARES"
+        assert refused["accounts"] == paused["accounts"]
+        code, reduced = control("exit", exit_id=refused["exit_id"], qty=4)
+        assert code == 200 and reduced["status"] == "PAUSED"
+        assert reduced["orders"][-1]["exit_id"] == refused["exit_id"]
+        assert reduced["fills"][-1]["side"] == "SELL" and reduced["accounts"][0]["shares"] == 6
+        assert control("exit", exit_id=refused["exit_id"], qty=4)[0] == 400
+        assert exchange("GET", "/api/state") == (200, reduced)
+
+        def unavailable(*args):
+            raise TimeoutError
+
+        monkeypatch.setattr(engine.exits, "execute", unavailable)
+        assert control("exit", exit_id=reduced["exit_id"], qty=6) == (503, {"error": "EXIT_UNCONFIRMED"})
+        code, review = exchange("GET", "/api/state")
+        assert code == 200 and review["status"] == "REVIEW" and review["allowed_actions"] == []
+        assert review["accounts"][0]["reserved_shares"] == 6 and review["fills"] == reduced["fills"]
