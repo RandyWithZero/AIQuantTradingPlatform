@@ -117,7 +117,7 @@ export function permitted(data,action) {
 // No HTTP success alone confirms an action. A missing reply never triggers a retry.
 export function confirmed(data,command) {
   switch (command.action) {
-    case 'stop': return stopReason(data) === 'STOP'
+    case 'stop': return stopReason(data) === 'STOP' && data.allowed_actions.length === 0
     case 'start': return data.status === 'RUNNING' || data.status === 'COMPLETE'
     case 'pause': return data.status === 'PAUSED'
     case 'configure': return data.status === 'PAUSED' &&

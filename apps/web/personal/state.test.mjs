@@ -232,6 +232,16 @@ test('missing scope, wrong switches, unauthorized controls and stopped runs fail
     assert.equal(permitted(snapshot('STOPPED'),action),false)
 })
 
+test('a STOP receipt with actions still enabled cannot confirm the request',async () => {
+  let latest
+  const inconsistent = {...stopped('STOP'),allowed_actions:['start']}
+  const desk = controller(async command => command ? inconsistent : bought(),state => {latest=state})
+  await desk.update()
+  await desk.update({action:'stop'})
+  assert.equal(latest.outcome,'unknown')
+  assert.equal(permitted(latest.data,'start'),false)
+})
+
 test('no duplicate start or stale success after an emergency stop',async () => {
   let latest,finish
   const seen = []
