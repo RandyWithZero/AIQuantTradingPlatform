@@ -3,6 +3,7 @@ import {createRoot} from 'react-dom/client'
 import {flushSync} from 'react-dom'
 import {Desk,Panel} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
+import {Backtest} from './backtest.jsx'
 import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
 
@@ -79,6 +80,7 @@ function Workspace({data,action,outcome,busy,t}) {
         <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{labels.start}</button>
         <button disabled={!can('pause')} onClick={() => run('pause')}>{labels.pause}</button>
         <button className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{labels.stop}</button>
+        {data && <a href="#backtest">{t('Offline backtest','离线回测')}</a>}
       </div>
       {outcome && <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
       {dirty && <p className="quiet">{t('Apply your changes before starting.','配置尚未应用，请先保存再启动。')}</p>}
@@ -97,7 +99,10 @@ function Workspace({data,action,outcome,busy,t}) {
 const root = createRoot(document.getElementById('app'))
 const desk = controller(request,snapshot => {
   const key = JSON.stringify(snapshot.data?.config)
-  flushSync(() => root.render(<Desk>{t => <Workspace key={key} {...snapshot} t={t}/>}</Desk>))
+  flushSync(() => root.render(<Desk>{t => <>
+    <Workspace key={key} {...snapshot} t={t}/>
+    {snapshot.data && <Backtest t={t}/>}
+  </>}</Desk>))
 })
 document.addEventListener('visibilitychange',() => document.hidden ? desk.suspend() : desk.resume())
 window.addEventListener('pagehide',desk.suspend)
