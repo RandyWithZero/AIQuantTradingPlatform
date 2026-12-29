@@ -51,7 +51,7 @@ class Desk(BaseHTTPRequestHandler):
             return self._send(403, {})
         if self.path == "/api/state":
             return self._send(200, self.server.engine.state())
-        if self.path not in ASSETS:
+        if self.path not in ASSETS or not self.server.assets:
             return self._send(404, {})
         name, mime = ASSETS[self.path]
         return self._send(200, self.server.assets[name], mime)
@@ -79,8 +79,9 @@ class Desk(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--api-only", action="store_true", help="Skip the local web bundle")
     args = parser.parse_args()
-    assets = {name: (DIST / name).read_bytes() for name, _ in ASSETS.values()}
+    assets = {} if args.api_only else {name: (DIST / name).read_bytes() for name, _ in ASSETS.values()}
     with HTTPServer((HOST, PORT), Desk) as server, closing(Engine(args.db)) as engine:
         server.engine, server.assets = engine, assets
         print(f"SIMULATOR/A  {ORIGIN}/", flush=True)

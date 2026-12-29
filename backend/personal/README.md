@@ -28,6 +28,14 @@ python -B -m backend.personal --db /work/demo.sqlite3
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
 
+## 同服务急停与重启约定
+
+页面与验收端串行使用 `http://127.0.0.1:8765`，每案独立新库，重启只复用本案原库。页面继续使用上面的启动方式。后端专项用 `python -B -m backend.personal --api-only --db /work/http.sqlite3`，同一 Desk、引擎与两秒自动步进，静态资源返回 404，无需构建页面。两种方式均等服务打印就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。
+
+1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。`POST /api/control` 发 `{"action":"start"}` 一次。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
+2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。
+3. 跨过下一步进周期，后读须与停机快照一致。停机后 start 和 configure 应返回 400、`{"error":"CONTROL_DENIED"}`。原进程退出后再开同库，仅对账日志可新增 RECONCILED。复核原订单、成交键、标价序列、费用、持仓、现金、指标与停机原因，不以日志时间代行情时间。
+
 ## 调用与验收
 
 - [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
