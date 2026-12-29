@@ -16,6 +16,7 @@ from backend.core import personal as book
 from backend.data.outbox import digest
 from backend.personal import exits
 from backend.personal.__main__ import HOST, ORIGIN, PORT
+from personal_evidence import QUERIES, data_version
 
 
 def service_command(path, db_mode=None):
@@ -99,13 +100,15 @@ def check_fence(stopped):
 def read_evidence(db, state):
     """Read the original OMS evidence and postings without opening another writer."""
     db.execute("BEGIN")
-    raw, seal = db.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
+    (oms_id, raw, seal), = db.execute(QUERIES["demo"])
     oms = json.loads(raw)
     assert digest(oms) == seal
     for field in ("status", "stop_reason", "config", "quotes", "logs"):
         assert oms[field] == state[field]
-    head = db.execute("SELECT revision,head FROM core_book WHERE id=1").fetchone()
-    journal = db.execute("SELECT * FROM core_journal ORDER BY seq").fetchall()
+    (book_id, _, revision, fingerprint), = db.execute(QUERIES["core_book"])
+    assert oms_id == book_id == 1
+    head = revision, fingerprint
+    journal = db.execute(QUERIES["core_journal"]).fetchall()
     assert head[0] == len(journal)
     return oms, head, journal
 
@@ -318,7 +321,7 @@ def test_http_broker_reports_isolated(tmp_path):
         before = exchange()
         assert before["status"] == "PAUSED"
         assert all(before[k] == [] for k in ("orders", "quotes", "fills", "metrics"))
-        version = observer.execute("PRAGMA data_version").fetchone()
+        version = data_version(observer)
         original = durable(path, before)
         reports = exchange(path=endpoint)
         expected = dict(synthetic=True, connected=False, live_enabled=False, allow_options=False,
@@ -330,7 +333,7 @@ def test_http_broker_reports_isolated(tmp_path):
         assert exchange({"action": "start"}, path=endpoint, expected=404) == {}
         assert exchange() == before
         assert durable(path, before) == original
-        assert observer.execute("PRAGMA data_version").fetchone() == version
+        assert data_version(observer) == version
 
 
 def test_http_offline_backtest_isolated(tmp_path):
