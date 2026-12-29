@@ -40,6 +40,7 @@ def test_restart_replay_and_fees(db, tmp_path):
                                   dict(currency="HKD", cash_minor=1000000, shares=0)]
     assert before["fills"] == [_fill()]
     assert before["metrics"] == [dict(strategy="demo", currency="USD", net_minor=-100,
+                                       realized_minor=0, closed_trades=0,
                                        fees_minor=100, return_bps=-1, win_rate_bps=None,
                                        max_drawdown_bps=1)]
     db.close()
@@ -77,7 +78,8 @@ def test_caller_rollback(db):
     (dict(qty=1000), "INSUFFICIENT_CASH"),
     (dict(at="2026-01-05"), "INVALID_TIMESTAMP"),
     (dict(source="EXTERNAL"), "INVALID_EVENT"),
-    (dict(side="SELL"), "INVALID_EVENT"),
+    (dict(side="SHORT"), "INVALID_EVENT"),
+    (dict(side="SELL"), "NO_POSITION"),
 ])
 def test_invalid_input_keeps_cash(db, changes, reason):
     before = personal.snapshot(db)
@@ -104,10 +106,129 @@ def test_independent_strategies_and_currencies(db):
     rows = {(m["strategy"], m["currency"]): m for m in view["metrics"]}
     assert len(rows) == 3
     assert rows["demo", "USD"] == dict(strategy="demo", currency="USD", net_minor=-10100,
+                                        realized_minor=0, closed_trades=0,
                                         return_bps=-101, fees_minor=100, win_rate_bps=None,
                                         max_drawdown_bps=198)
     assert rows["other", "USD"]["net_minor"] == -1000
     assert rows["demo", "HKD"]["net_minor"] == -25
+
+
+def _sell(buy, number, qty, price):
+    return dict(buy, side="SELL", order_id=f"S{number}", execution_id=f"SX{number}",
+                at=_mark(price, 30 + number)["at"], qty=qty, price_minor=price)
+
+
+@pytest.mark.parametrize("route,ccy,qty,entry,part,p1,quote,p2,cash,realized,net", [
+    ("US-S", "USD", 10, 1000, 4, 1018, 1020, 988, 993872, -68, -8),
+    ("HK-S", "HKD", 200, 2000, 100, 2030, 2040, 1970, 802800, 2850, 6800),
+])
+def test_split_exit_and_restart(db, tmp_path, route, ccy, qty, entry, part, p1, quote, p2,
+                                cash, realized, net):
+    buy = _fill(route=route, currency=ccy, qty=qty, price_minor=entry)
+    first = _sell(buy, 1, part, p1)
+    last = _sell(buy, 2, qty - part, p2)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        assert personal.post(db, buy) == "BOOKED"
+        assert personal.post(db, first) == "BOOKED"
+        assert personal.mark(db, dict(_mark(quote), route=route)) == "MARKED"
+        assert personal.post(db, first) == "DUPLICATE"
+    partial = personal.snapshot(db)
+    assert dict(currency=ccy, shares=qty - part, cash_minor=cash) in partial["accounts"]
+    row, = partial["metrics"]
+    assert (row["fees_minor"], row["realized_minor"], row["net_minor"]) == (200, realized, net)
+    assert row["closed_trades"] == 0 and row["win_rate_bps"] is None
+    db.close()
+    with closing(sqlite3.connect(tmp_path / "demo.sqlite3", isolation_level=None)) as reopened:
+        assert personal.snapshot(reopened) == partial
+        with reopened:
+            reopened.execute("BEGIN IMMEDIATE")
+            assert personal.post(reopened, first) == "DUPLICATE"
+            assert personal.post(reopened, last) == "BOOKED"
+        final = personal.snapshot(reopened)
+        assert final["fills"] == [buy, first, last]
+        assert dict(currency=ccy, shares=0, cash_minor=999700) in final["accounts"]
+        row, = final["metrics"]
+        assert row["net_minor"] == row["realized_minor"] == -300
+        assert (row["fees_minor"], row["closed_trades"], row["win_rate_bps"]) == (300, 1, 0)
+        assert reopened.execute(
+            "SELECT securities_debit, fee_debit, cash_credit FROM core_journal "
+            "WHERE kind='SELL' ORDER BY seq").fetchall() == [
+                (-part * p1, 100, 100 - part * p1),
+                (-(qty - part) * p2, 100, 100 - (qty - part) * p2)]
+        with reopened:
+            reopened.execute("BEGIN IMMEDIATE")
+            assert personal.post(reopened, first) == "DUPLICATE"
+            assert personal.post(reopened, last) == "DUPLICATE"
+        assert personal.snapshot(reopened) == final
+
+
+def test_full_exit_by_currency_and_closed_samples(db):
+    us = _fill(qty=10)
+    hk = _fill(route="HK-S", currency="HKD", qty=200, price_minor=2000,
+               order_id="HK", execution_id="HK1")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        personal.post(db, us)
+        personal.post(db, hk)
+        personal.post(db, _sell(us, 1, 10, 1020))  # Exactly flat after fees.
+        personal.post(db, _sell(hk, 2, 200, 2030))
+        personal.mark(db, _mark(None, 33))  # Flat, no price needed.
+    view = personal.snapshot(db)
+    rows = {m["currency"]: m for m in view["metrics"]}
+    for ccy, pnl, rate in (("USD", 0, 0), ("HKD", 5800, 10000)):
+        row = rows[ccy]
+        assert (row["realized_minor"], row["net_minor"], row["fees_minor"]) == (pnl, pnl, 200)
+        assert (row["closed_trades"], row["win_rate_bps"]) == (1, rate)
+        assert dict(currency=ccy, cash_minor=1000000 + pnl, shares=0) in view["accounts"]
+
+
+def test_fractional_entry_fee_and_missing_quote(db):
+    buy = _fill(qty=3)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        personal.post(db, buy)
+        for i, realized in enumerate((-33, -67, -100), start=1):
+            personal.post(db, _sell(buy, i, 1, 1100))
+            personal.mark(db, _mark(None, 30 + i))
+            row, = personal.snapshot(db)["metrics"]
+            assert (row["realized_minor"], row["fees_minor"]) == (realized, 100 * (i + 1))
+            if i < 3:
+                assert row["net_minor"] is row["win_rate_bps"] is None
+        assert row["net_minor"] == -100 and row["max_drawdown_bps"] is None
+        assert row["closed_trades"] == 1 and row["win_rate_bps"] == 0
+
+
+def test_exit_rejections_and_rollback(db):
+    buy = _fill(qty=10)
+    sale = _sell(buy, 1, 4, 1018)
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        personal.post(db, buy)
+        personal.post(db, sale)
+    before = personal.snapshot(db)
+    next_sale = _sell(buy, 2, 6, 988)
+    for item, reason in [
+        (dict(next_sale, qty=7), "INSUFFICIENT_SHARES"),
+        (dict(next_sale, strategy="other"), "NO_POSITION"),
+        (dict(next_sale, route="HK-S", currency="HKD", qty=100, price_minor=2000), "NO_POSITION"),
+        (dict(next_sale, qty=-1), "INVALID_QUANTITY"),
+        (dict(next_sale, qty=True), "INVALID_QUANTITY"),
+        (dict(next_sale, side="BUY"), "INVALID_EVENT"),
+        (dict(sale, fee_minor=101), "EXECUTION_CONFLICT"),
+        (dict(next_sale, execution_id=buy["execution_id"]), "EXECUTION_CONFLICT"),
+        (dict(next_sale, order_id=sale["order_id"]), "ORDER_ALREADY_FILLED"),
+    ]:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            with pytest.raises(ValueError, match=reason):
+                personal.post(db, item)
+        assert personal.snapshot(db) == before
+    with pytest.raises(RuntimeError, match="OMS_FAILED"), db:
+        db.execute("BEGIN IMMEDIATE")
+        assert personal.post(db, next_sale) == "BOOKED"
+        raise RuntimeError("OMS_FAILED")
+    assert personal.snapshot(db) == before
 
 
 def test_missing_price_and_recovery(db):

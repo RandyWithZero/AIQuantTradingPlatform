@@ -1,4 +1,4 @@
-"""Personal SIMULATOR/A BUY-only demo. The local OMS owns the SQLite transaction."""
+"""Personal SIMULATOR/A long-only stocks. The local OMS owns the SQLite transaction."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -41,17 +41,24 @@ def initialize(db):
 
 
 def _validate(kind, event):
-    _require(kind in ("BUY", "MARK") and type(event) is dict and
-             set(event) == (_FILL if kind == "BUY" else _QUOTE), "INVALID_EVENT")
+    _require(type(event) is dict, "INVALID_EVENT")
+    if kind == "MARK":
+        _require(set(event) == _QUOTE, "INVALID_EVENT")
+    elif kind == "BUY":
+        # Existing BUY callbacks have no side. Keep their original bytes and chain.
+        _require(set(event) == _FILL, "INVALID_EVENT")
+    else:
+        _require(kind == "SELL" and set(event) == (_FILL | {"side"}) and
+                 event["side"] == "SELL", "INVALID_EVENT")
     route, at, price = event["route"], event["at"], event["price_minor"]
     _require(type(route) is str and route in _MARKETS, "INVALID_STOCK_ROUTE")
     currency, lot, tick = _MARKETS[route]
     _require(type(at) is str and len(at) == 24 and at.endswith("Z") and
              datetime.fromisoformat(at[:-1]).isoformat(timespec="milliseconds") == at[:-1],
              "INVALID_TIMESTAMP")
-    if kind == "BUY" or price is not None:
+    if kind != "MARK" or price is not None:
         _require(positive(price) and price % tick == 0, "INVALID_PRICE")
-    if kind == "BUY":
+    if kind != "MARK":
         for key in ("strategy", "order_id", "execution_id"):
             value = event[key]
             _require(type(value) is str and 0 < len(value) <= 128 and value.isprintable()
@@ -70,27 +77,47 @@ def _bps(rate):
 class _Performance:
     # The denominator is the one account's opening cash in this currency.
     shares: int = 0
-    spent: int = 0
+    cash_flow: int = 0
+    open_cost: Fraction = Fraction(0)
     fees: int = 0
+    closed_net: int = 0
+    closed_trades: int = 0
+    wins: int = 0
     peak: int = _OPENING
     net: int | None = None
     drawdown: Fraction | None = Fraction(0)
 
+    def fill(self, shares_delta, cash_credit, fee):
+        if shares_delta > 0:
+            self.open_cost += cash_credit
+        else:
+            # Carry the exact unallocated entry fees until the final share exits.
+            self.open_cost *= Fraction(self.shares + shares_delta, self.shares)
+        self.shares += shares_delta
+        self.cash_flow -= cash_credit
+        self.fees += fee
+        if not self.shares:
+            self.closed_trades += 1
+            self.wins += int(self.cash_flow > self.closed_net)
+            self.closed_net = self.cash_flow
+
     def mark(self, price):
-        if price is None:
+        if self.shares and price is None:
             self.net = self.drawdown = None
             return
-        self.net = self.shares * price - self.spent
+        self.net = self.cash_flow + (self.shares * price if self.shares else 0)
         equity = _OPENING + self.net
         self.peak = max(self.peak, equity)
         if self.drawdown is not None:
             self.drawdown = max(self.drawdown, Fraction(self.peak - equity, self.peak))
 
     def metrics(self):
-        # No closed trades in this BUY-only contract. Never count an open gain as a win.
         return dict(net_minor=self.net, fees_minor=self.fees,
+                    realized_minor=round(self.cash_flow + self.open_cost),
+                    closed_trades=self.closed_trades,
                     return_bps=None if self.net is None else _bps(Fraction(self.net, _OPENING)),
-                    win_rate_bps=None, max_drawdown_bps=_bps(self.drawdown))
+                    win_rate_bps=_bps(Fraction(self.wins, self.closed_trades)) if self.closed_trades else None,
+                    max_drawdown_bps=_bps(self.drawdown))
 
 
 class _Book:
@@ -108,23 +135,25 @@ class _Book:
         at, price = event["at"], event["price_minor"]
         execution, order = event.get("execution_id"), event.get("order_id")
         cost = fee = 0
-        if kind == "BUY":
+        if kind != "MARK":
             if execution in self.fills:
                 _require(self.fills[execution] == event, "EXECUTION_CONFLICT")
                 return None
             _require(order not in self.orders, "ORDER_ALREADY_FILLED")
             qty, fee = event["qty"], event["fee_minor"]
-            cost = qty * price
             account = self.accounts[currency]
+            group = self.performance.setdefault((event["strategy"], currency), _Performance())
+            if kind == "SELL":
+                _require(group.shares > 0, "NO_POSITION")
+                _require(qty <= group.shares, "INSUFFICIENT_SHARES")
+                qty = -qty
+            cost = qty * price
             _require(cost + fee <= account["cash_minor"], "INSUFFICIENT_CASH")
             account["cash_minor"] -= cost + fee
             account["shares"] += qty
             self.orders.add(order)
             self.fills[execution] = event
-            group = self.performance.setdefault((event["strategy"], currency), _Performance())
-            group.shares += qty
-            group.spent += cost + fee
-            group.fees += fee
+            group.fill(qty, cost + fee, fee)
         else:
             key = (currency, at)
             if key in self.marks:
@@ -172,12 +201,14 @@ def _append(db, kind, event):
                             WHERE id=1 AND revision=? AND head=?""",
                          (book.seq, book.head, book.seq - 1, previous))
     _require(updated.rowcount == 1, "BOOK_CHANGED")
-    return "BOOKED" if kind == "BUY" else "MARKED"
+    return "MARKED" if kind == "MARK" else "BOOKED"
 
 
 def post(db, fill):
     """Internal, only after OMS has verified the original full fill and source."""
-    return _append(db, "BUY", fill)
+    _require(type(fill) is dict, "INVALID_EVENT")
+    kind = "SELL" if fill.get("side") == "SELL" else "BUY"
+    return _append(db, kind, fill)
 
 
 def mark(db, quote):
