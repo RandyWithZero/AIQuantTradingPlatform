@@ -72,7 +72,7 @@ for (const name of Object.keys(titles)) {
 const shots = process.env.HUB_SHOTS
 if (shots) mkdirSync(shots)
 
-async function suite(browser,width) {
+async function suite(browser,width,firstRoute) {
   const context = await browser.newContext({viewport:{width,height:900}})
   const page = await context.newPage()
   const errors = []
@@ -92,7 +92,8 @@ async function suite(browser,width) {
     assert.deepEqual(await page.evaluate(() => {
       const bad = []
       if (document.documentElement.scrollWidth > innerWidth) bad.push('document')
-      for (const el of document.querySelectorAll('button, h1, h2, td, th, .notice, .jump a, .return span, #cost-label, .cost-note')) {
+      const details = '.event, .event time, .event p, .movement, .quantities, .option_replay dd, .strategy dd, .replay-check, .replay-check [data-check]'
+      for (const el of document.querySelectorAll('button, h1, h2, td, th, .notice, .jump a, .return span, #cost-label, .cost-note, '+details)) {
         const r = el.getBoundingClientRect()
         if (!r.width || !r.height || r.left < -1 || r.right > innerWidth+1 ||
             el.scrollWidth > el.clientWidth+1) bad.push(el.tagName)
@@ -127,7 +128,7 @@ async function suite(browser,width) {
       '期权回放看涨、看跌合约的事件明细','股票半日市提前收市与后续成交','股票拆股拆股前后股数与现金'])
     assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('[data-state],.notice,section,table,ol,.scenarios,.jump,time,footer,.settlement,.delist-options').count(),0)
-    assert.doesNotMatch(await text('#app'),/\d/)
+    assert.doesNotMatch(await text('#app'),/\d|(?:US|HK)-[CPS]\b/)
     await layout()
   }
   async function open(market,kind,state) {
@@ -152,6 +153,7 @@ async function suite(browser,width) {
     assert.equal(await text('.notice'),labels[Number(en)])
     assert.equal(await find(costDetail).count(),0)
     assert.equal(await find('section,table,ol,.scenarios,.jump,time,.explanation,footer,dd,.settlement,.delist-options').count(),0)
+    assert.doesNotMatch(await text('#app'),/\d|(?:US|HK)-[CPS]\b/)
     await layout()
   }
   async function costTable(en,mode,cost,legs) {
@@ -240,12 +242,41 @@ async function suite(browser,width) {
     assert.equal(await find('.notice,.error').count(),0)
     const data = originals[kind]
     if (options) {
-      assert.deepEqual(await cells('.event b'),data.contracts.filter(c => c.market === market)
-        .flatMap(c => c.events.map(row => row.event_id)))
-      await find('.jump a').last().click()
-      assert.equal(await page.evaluate(() => document.activeElement.id),market+'-P-heading')
-      assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
+      assert.equal(await find('table,.scenarios,.strategy,.basis,.session,.points').count(),0)
+      assert.doesNotMatch(await text('#app'),market === 'US' ? /HK-[CP]|US-S/ : /US-[CP]|HK-S/)
+      const contracts = data.contracts.filter(c => c.market === market)
+      assert.deepEqual(await cells('.event b'),contracts.flatMap(c => c.events.map(row => row.event_id)))
+      assert.deepEqual(await cells('.reversal .event span'),[en ? 'Reversal' : '冲回'])
+      const signed = n => n > 0 ? '+'+n : String(n)
+      for (const contract of contracts) {
+        const prefix = '#'+contract.contract_id+' '
+        const rows = contract.events
+        assert.deepEqual(await cells(prefix+'.movement b'),rows.flatMap(() =>
+          en ? ['Cash (cents)','Delivery (shares)'] : ['现金（分）','交割（股）']))
+        assert.deepEqual(await cells(prefix+'.event time'),rows.map(row => row.at))
+        assert.deepEqual(await cells(prefix+'.quantities dd'),rows.flatMap(row =>
+          [String(row.qty),String(row.remaining)]))
+        assert.deepEqual(await cells(prefix+'.movement dd'),rows.flatMap(row => [
+          String(row.cash_before_minor),signed(row.cash_delta_minor),String(row.cash_minor),
+          String(row.shares_before),signed(row.shares_delta),String(row.shares),
+        ]))
+        assert.deepEqual(await find(prefix+'.event').evaluateAll(events =>
+          events.map(event => event.querySelector('p')?.textContent ?? null)),rows.map(row => {
+          if (row.reversed_by) return en ? 'Reversed by '+row.reversed_by : '由 '+row.reversed_by+' 冲回'
+          if (row.kind === 'REVERSE') return (en ? 'Reverses ' : '冲回 ')+row.target
+          if (row.kind === 'CANCEL') return (en ? 'Cancels ' : '撤销 ')+row.target
+          return null
+        }))
+      }
+      // Keep first-open and reload samples free of contract jumps.
+      if (!firstRoute) {
+        await find('.jump a').last().click()
+        assert.equal(await page.evaluate(() => document.activeElement.id),market+'-P-heading')
+        assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
+      }
     } else {
+      assert.equal(await find('.jump,.event,.movement,.quantities,.reversal').count(),0)
+      assert.doesNotMatch(await text('#app'),/(US|HK)-[CP]\b/)
       const scenario = data.markets[ids[0]].scenarios[mode]
       const pair = tiered ? scenario[cost] : scenario
       const legs = [pair.strategy,pair.hold]
@@ -314,7 +345,7 @@ async function suite(browser,width) {
     assert.equal(await find('.scope time').count(),0)
   }
 
-  async function sessionSwitches(market,kind,en) {
+  function sessionInspector(market,kind) {
     const route = market+'-S'
     const stock = originals[kind].markets[route]
     const cases = Object.keys(stock.scenarios)
@@ -366,6 +397,10 @@ async function suite(browser,width) {
       }
       await layout()
     }
+    return {inspect,cases,route}
+  }
+  async function sessionSwitches(market,kind,en) {
+    const {inspect,cases,route} = sessionInspector(market,kind)
     const choose = mode => click('[data-case="'+mode+'"]')
     await open(market,kind,'ready')
     assert.equal(cases[0],kind === 'half_day' ? 'before' : 'confirmed')
@@ -439,6 +474,7 @@ async function suite(browser,width) {
     await ready(peer,'backtest',en)
     await chooseDay('settled',en)
     await ready(peer,'backtest',en,'settled')
+    await capture(id+'-to-'+peer+'-settled')
     await back(peer,'backtest',en)
     await open(market,'backtest','ready')
     await ready(market,'backtest',en)
@@ -764,11 +800,49 @@ async function suite(browser,width) {
     assert.equal(await find('.points tbody tr').count(),9)
   }
 
+  async function checkPreference(en) {
+    const lang = en ? 'en' : 'zh-CN'
+    assert.equal(await find('html').getAttribute('lang'),lang)
+    assert.equal(await find('.languages [aria-pressed=true]').getAttribute('lang'),lang)
+    assert.equal(await page.evaluate(() => localStorage.getItem('quantlab.language')),en ? 'en' : null)
+  }
   await page.goto(new URL('index.html',dist).href)
   await menu(false)
+  await checkPreference(false)
   const first = requests
+  // A fresh context per route. The original US single-day path below also
+  // checks that reloading after settlement resets the selected scenario.
+  if (firstRoute) {
+    const [market,kind] = firstRoute
+    const id = market+'-'+kind
+    const session = Object.hasOwn(sessions,kind) && sessionInspector(market,kind)
+    const verify = async en => {
+      assert.equal(new URL(page.url()).hash,'#'+market+'/'+kind)
+      await checkPreference(en)
+      if (session) await session.inspect(kind === 'split' ? 'confirmed' : 'before',en)
+      else await ready(market,kind,en)
+    }
+    await open(market,kind,'ready')
+    await verify(false)
+    await capture('zh-first-'+id)
+    await language(true)
+    await verify(true)
+    assert.equal(requests,first)
+    await page.reload()
+    await find('[data-state=ready]').waitFor()
+    const afterReload = requests
+    await verify(true)
+    await capture('en-reload-'+id)
+    await back(market,kind,true)
+    assert.equal(requests,afterReload)
+    await context.close()
+    assert.deepEqual(errors,[])
+    return
+  }
   await open('US','backtest','ready')
   await ready('US','backtest',false)
+  await checkPreference(false)
+  await capture('zh-first-US-backtest')
   await chooseDay('settled',false)
   await ready('US','backtest',false,'settled')
   await language(true)
@@ -778,6 +852,8 @@ async function suite(browser,width) {
   await find('[data-state=ready]').waitFor()
   const refreshed = requests
   await ready('US','backtest',true)
+  await checkPreference(true)
+  await capture('en-reload-US-backtest')
   await back('US','backtest',true)
   assert.equal(requests,refreshed)
   await page.reload()
@@ -806,6 +882,15 @@ async function suite(browser,width) {
         if (kind === 'backtest') await daySwitches(market,en,id)
         if (kind === 'overnight') await overnightSwitches(market,en,id)
         await back(market,kind,en)
+        if (kind === 'option_replay') {
+          await open(other,kind,'ready')
+          await ready(other,kind,en)
+          await capture(id+'-to-'+other)
+          await back(other,kind,en)
+          await open(other,'backtest','ready')
+          await ready(other,'backtest',en)
+          await back(other,'backtest',en)
+        }
         if (kind === 'backtest') await staleDay(market,en)
         if (kind === 'overnight' && costs) await staleScenario(market,kind,en,'remove-hold')
         if (kind !== 'option_replay') {
@@ -871,7 +956,14 @@ const browser = await chromium.launch({
 let failed = false
 try {
   assert.equal(browser.version(),'149.0.7827.55')
-  for (const width of [1280,360,320]) await suite(browser,width)
+  for (const width of [1280,360,320]) {
+    await suite(browser,width)
+    for (const market of ['US','HK']) {
+      for (const kind of [...Object.keys(titles),...Object.keys(sessions)]) {
+        if (market !== 'US' || kind !== 'backtest') await suite(browser,width,[market,kind])
+      }
+    }
+  }
 } catch (error) {
   failed = true
   throw error
