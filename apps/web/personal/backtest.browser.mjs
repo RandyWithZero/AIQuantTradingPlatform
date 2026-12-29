@@ -18,6 +18,7 @@ export async function exerciseBacktest(page,origin) {
       assert.deepEqual(await cells.allTextContents(),expected)
     }
   }
+  await page.getByRole('button',{name:'页面导航'}).click()
   await page.getByRole('link',{name:'离线回测'}).click()
   assert.equal(await table.count(),0)
   async function run(qty,threshold) {

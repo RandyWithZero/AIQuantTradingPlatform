@@ -25,7 +25,7 @@ export function hundredths(value) {
 }
 
 export function metricRow(m,t) {
-  const unknown = t('Unknown','未知')
+  const unknown = t('unknown')
   const percent = value => value === null ? unknown : hundredths(value)+'%'
   return [m.strategy,m.currency,m.net_minor === null ? unknown : hundredths(m.net_minor),
     percent(m.return_bps),hundredths(m.fees_minor),
@@ -42,16 +42,15 @@ export function accountView(account,data,t) {
   return {
     id,
     fields:[
-      [t('Total cash','总现金'),hundredths(account.cash_minor)],
-      [t('Of which reserved','其中预留'),hundredths(account.reserved_minor)],
-      [t('Remaining shares','剩余持仓（股）'),account.shares],
-      [t('Of which reserved for sale','其中卖出冻结（股）'),account.reserved_shares],
-      [t('Historical quote','历史报价'),last ? hundredths(last.price_minor) : '—'],
+      [t('cash'),hundredths(account.cash_minor)],
+      [t('reserved'),hundredths(account.reserved_minor)],
+      [t('remaining'),account.shares],
+      [t('frozen'),account.reserved_shares],
+      [t('historical'),last ? hundredths(last.price_minor) : '—'],
     ],
     asOf:last?.at,
-    timeLabel:stopped ? t('Last valuation as of','末次估值截至') : t('Quote as of','报价截至'),
-    warning:stopped ? t('Position still open. Valuation has stopped. A stop-loss threshold does not cap losses.',
-      '尚未平仓，估值已停止。止损阈值不保证损失上限。') : null,
+    timeLabel:stopped ? t('lastValuation') : t('quoteAt'),
+    warning:stopped ? t('openPosition') : null,
   }
 }
 
@@ -62,11 +61,11 @@ export function stopReason(data) {
 
 export function stoppedLabel(data,t) {
   switch (stopReason(data)) {
-    case 'STOP_LOSS': return t('Stop-loss halt','已止损停机')
+    case 'STOP_LOSS': return t('stopLossHalt')
     case 'STOP': return confirmed(data,{action:'stop'}) ?
-      t('Manual emergency stop','已手动急停') :
-      t('Inconsistent state · emergency stop unverified','状态不一致，急停未核实')
-    default: return t('Stopped · reason unknown','已停机 · 原因未知')
+      t('manualStop') :
+      t('inconsistentStop')
+    default: return t('unknownStop')
   }
 }
 

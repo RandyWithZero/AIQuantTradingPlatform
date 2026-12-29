@@ -1,5 +1,5 @@
 // One authorized run against an already running, isolated personal demo.
-// Only BROKER_REPORTS_SYNTHETIC replaces reports. Never start a service or retry a control.
+// Synthetic cases intercept only in the test page. Never start a service or retry a control.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
@@ -9,17 +9,19 @@ import {exerciseBacktest} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
+import {exerciseNavigation} from './navigation.browser.mjs'
 
 const [route,reason,argument] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
 const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
 const reports = route === 'BROKER_REPORTS' || synthetic
-const shots = route === 'BROKER_REPORTS' && reason === '--screenshots' ? argument : null
-const reopen = reports ? undefined : argument
+const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
+const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
+const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
 const buyLimit = reason === 'BUY_LIMIT'
 if (shots) assert.equal(process.argv.length,5)
-else if (offline || reports) assert.equal(process.argv.length,3)
+else if (offline || reports || navigation) assert.equal(process.argv.length,3)
 else {
   assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
   if (exiting || buyLimit) assert.equal(process.argv.length,4)
@@ -71,7 +73,8 @@ async function checkPage(page,data,en) {
   await page.locator('.state strong').filter({hasText:label}).waitFor()
   assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+label)
   assert.equal(await page.locator('html').getAttribute('lang'),en ? 'en' : 'zh-CN')
-  assert.equal(await page.locator('.actions button:disabled:not(:first-child)').count(),3)
+  assert.equal(await page.locator('.actions button:disabled:not(:first-child)').count(),2)
+  assert.ok(await page.locator('button.stop').isDisabled())
   const book = page.locator('.book').filter({hasText:route})
   const last = data.quotes.at(-1)
   const at = last.at.replace('T',' ').replace('Z',' UTC')
@@ -96,6 +99,7 @@ async function exercise(page) {
   const faults = []
   let reportReads = 0
   page.setDefaultTimeout(18000)
+  if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
     if (reports && r.method() !== 'GET') writes.push(r.method())
@@ -220,7 +224,8 @@ try {
 } finally {
   await browser.close()
 }
-if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
+if (navigation) console.log(route,'· 7 sections, 2 languages, 2 widths, no forwarded writes')
+else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')

@@ -1,11 +1,41 @@
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import test from 'node:test'
+import {languageNames,messages,translator} from './messages.mjs'
 import {controller} from './control.mjs'
 import {exitBasis,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
-const zh = (_,cn) => cn
-const en = english => english
+const zh = translator('zh-CN')
+const en = translator('en')
+const warningText = t => t === zh ? '卖出未核实，请核对订单与成交，勿重发。' :
+  'Sale unverified. Check orders and fills. Do not resubmit.'
+
+test('all desk labels have explicit keys and both translations',() => {
+  const read = file => readFileSync(new URL(file,import.meta.url),'utf8')
+  const used = new Set()
+  const call = /\bt\(\s*'(\w+)'\s*\)/g
+  for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','broker-reports.jsx','state.mjs','exit.mjs']) {
+    const source = read(file)
+    assert.doesNotMatch(source,/\p{Script=Han}/u,file)
+    for (const [,key] of source.matchAll(call)) used.add(key)
+    assert.doesNotMatch(source.replace(call,''),/\bt\s*\(/,file)
+  }
+  assert.deepEqual(new Set(Object.keys(messages)),used)
+  assert.equal([...read('messages.mjs').matchAll(/^  \w+:\[/gm)].length,used.size)
+  assert.deepEqual(languageNames,{'zh-CN':'简体中文',en:'English'})
+  for (const key of used) {
+    assert.match(zh(key),/\p{Script=Han}/u,key)
+    assert.doesNotMatch(en(key),/\p{Script=Han}/u,key)
+  }
+  assert.deepEqual(['net','backtestNet','closed','backtestClosed'].map(zh),
+    ['净盈亏','净收益','完整平仓次数','已平仓笔数'])
+  for (const t of [zh,en]) {
+    assert.throws(() => t('missingKey'),/Missing personal message/)
+    assert.throws(() => t('constructor'),/Missing personal message/)
+  }
+  assert.throws(() => translator('invalid'),RangeError)
+})
 
 function snapshot(status='PAUSED') {
   const at = '2026-03-09T13:30:00.000Z'
@@ -241,7 +271,7 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
   for (const t of [zh,en]) {
     const {data} = latest
     assert.equal(exitWarning(latest.exitPending,latest.outcome,t),null)
-    assert.equal(orderLabel(data.orders[1].status,t),t('Filled','已成交'))
+    assert.equal(orderLabel(data.orders[1].status,t),t === zh ? '已成交' : 'Filled')
     assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9938.72','0.00',6,0,'10.20'])
     assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−0.08','0.00%','2.00','—','0.01%','−0.68',0])
   }
@@ -291,7 +321,7 @@ test('a sale needs net cash and cumulative fees on both the response and origina
     assert.equal(latest.exitPending,true)
     assert.equal(latest.data,null)
     for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),
-      t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。'))
+      warningText(t))
     await desk.update(sell)
     await desk.update({...sell,exit_id:'second'})
     await desk.update({action:'start'})
@@ -389,9 +419,9 @@ for (const lost of [false,true]) {
         assert.deepEqual(latest.data,change ? null : reply)
         for (const t of [zh,en]) {
           assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
-            t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。') : null)
+            warningText(t) : null)
           if (!change) assert.equal(orderLabel(latest.data.orders.at(-1).status,t),
-            result === 'filled' ? t('Filled','已成交') : t('Rejected','已拒绝'))
+            result === 'filled' ? (t === zh ? '已成交' : 'Filled') : (t === zh ? '已拒绝' : 'Rejected'))
         }
         await desk.update(sell)
         if (change) {
@@ -501,7 +531,7 @@ for (const lost of [false,true]) {
       assert.equal(latest.exitPending,!!change)
       assert.equal(latest.outcome,change || lost ? 'unknown' : 'halted')
       for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
-        t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。') : null)
+        warningText(t) : null)
       if (change) {
         assert.equal(latest.data,null)
       } else {

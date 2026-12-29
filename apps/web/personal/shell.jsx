@@ -1,14 +1,15 @@
-import {useLayoutEffect,useState} from 'react'
-import {languagePreference,translate,zh} from '../src/locale.ts'
+import {useLayoutEffect,useRef,useState} from 'react'
+import {languagePreference} from '../src/locale.ts'
 import {Icon} from '../src/Navigation.tsx'
+import {translator,languageNames} from './messages.mjs'
 import './desk.css'
 
 const preference = languagePreference(() => window.localStorage)
 
 export function Desk({children}) {
   const [locale,setLocale] = useState(preference.locale)
-  const t = (en,cn) => locale === 'en' ? en : cn ?? (Object.hasOwn(zh,en) ? translate(locale,en) : en)
-  const title = t('Simulation desk','模拟工作台')
+  const t = translator(locale)
+  const title = t('desk')
   useLayoutEffect(() => {
     document.documentElement.lang = locale
     document.title = 'QuantLab · '+title
@@ -22,26 +23,71 @@ export function Desk({children}) {
       <strong><svg width="32" height="26" viewBox="0 0 32 26" aria-hidden="true">
         <path d="M1 22 12 4h7L8 22zm11 0 7-11 4 6-3 5zm12 0 3-5 4 5z" fill="currentColor"/>
       </svg>QuantLab</strong>
-      <span className="tag">{t('Synthetic only','仅合成模拟')}</span>
-      <div role="group" className="languages" aria-label={t('Language')}>
+      <span className="tag">{t('synthetic')}</span>
+      <div role="group" className="languages" aria-label={t('language')}>
         {['zh-CN','en'].map(key => <button key={key} lang={key} aria-pressed={locale === key}
-          onClick={() => select(key)}>{key === 'en' ? 'English' : '简体中文'}</button>)}
+          onClick={() => select(key)}>{languageNames[key]}</button>)}
       </div>
     </div></header>
     <main>
       <div className="intro"><h1>{title}</h1>
-        <span>{t('Local simulator · Live and options trading disabled','本地模拟器 · 实盘与期权交易已禁用')}</span>
+        <span>{t('scopeHint')}</span>
       </div>
-      {preference.unavailable && <p role="status">{t('Language preference cannot be saved')}</p>}
-      {children(t,locale)}
-      <footer>{t('US options')} · {t('HK options')} — {t('Disabled')}　/　{t('Broker link')} — {t('Not connected')}</footer>
+      {preference.unavailable && <p role="status">{t('preferenceError')}</p>}
+      <div className="workbench">{children(t,locale)}</div>
+      <footer>{t('usOptions')} · {t('hkOptions')} — {t('disabled')}　/　{t('brokerLink')} — {t('disconnected')}</footer>
     </main>
   </>
 }
 
-export function Panel({title,icon,children}) {
+export function Sections({t}) {
+  const [current,setCurrent] = useState('strategy')
+  const [open,setOpen] = useState(false)
+  const toggle = useRef(null)
+  const links = [
+    ['strategy','market',t('settings')],
+    ['positions','account',t('navCash')],
+    ['performance','market',t('results')],
+    ['orders','sources',t('navOrders')],
+    ['events','info',t('log')],
+    ['backtest','market',t('backtest')],
+    ['broker-reports','sources',t('reports')],
+  ]
+  function visit(event,id) {
+    event.preventDefault()
+    const heading = document.getElementById(id+'-title')
+    if (!heading) return
+    setCurrent(id)
+    setOpen(false)
+    heading.focus({preventScroll:true})
+    heading.scrollIntoView({block:'start'})
+  }
+  return <nav aria-label={t('sections')}
+    onBlur={event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+    }}
+    onKeyDown={event => {
+      if (event.key === 'Escape' && open && toggle.current.offsetWidth) {
+        setOpen(false)
+        toggle.current.focus()
+      }
+    }}>
+    <button type="button" className="section-toggle" ref={toggle} aria-expanded={open}
+      aria-controls="desk-links" onClick={() => setOpen(!open)}>
+      <Icon name={open ? 'close' : 'menu'}/>{t('sections')}
+    </button>
+    <div id="desk-links">
+      {links.map(([key,icon,label]) => <a key={key} href={'#'+key+'-title'} aria-controls={key+'-title'}
+        aria-current={current === key ? 'location' : undefined} onClick={event => visit(event,key)}>
+        <Icon name={icon}/>{label}
+      </a>)}
+    </div>
+  </nav>
+}
+
+export function Panel({id,title,icon,children}) {
   return <section aria-label={title}>
-    <h2><Icon name={icon}/>{title}</h2>
+    <h2 id={id && id+'-title'} tabIndex={id ? -1 : undefined}><Icon name={icon}/>{title}</h2>
     {children}
   </section>
 }
