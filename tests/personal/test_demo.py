@@ -133,6 +133,13 @@ def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
                 assert state[key] == before[key]
 
 
+def check_risk_rejection(initial, state, row):
+    order, = state["orders"]
+    assert (order["status"], order["reason"]) == ("REJECTED", "LIMIT_EXCEEDED")
+    assert "attempt" not in row
+    assert state["accounts"] == initial["accounts"] and not state["fills"] and not state["metrics"]
+
+
 @pytest.mark.parametrize("changes", [dict(max_shares=9), dict(max_order_minor=9999),
                                      dict(qty=1000, max_shares=1000, max_order_minor=1000000)])
 def test_risk_rejection_preserves_cash(tmp_path, changes):
@@ -140,11 +147,82 @@ def test_risk_rejection_preserves_cash(tmp_path, changes):
         start(demo, **changes)
         initial = demo.state()
         demo.tick()
-        state = demo.state()
-        order, = state["orders"]
-        assert (order["status"], order["reason"]) == ("REJECTED", "LIMIT_EXCEEDED")
-        assert "attempt" not in demo._load()["orders"][0]
-        assert state["accounts"] == initial["accounts"] and not state["fills"] and not state["metrics"]
+        check_risk_rejection(initial, demo.state(), demo._load()["orders"][0])
+
+
+def committed_opening(path):
+    # Pin OMS, the verified ledger projection and raw postings to one read transaction.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.execute("BEGIN")
+        body, seal = reader.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
+        oms = json.loads(body)
+        assert engine.digest(oms) == seal
+        journal = reader.execute("""SELECT kind, original, securities_debit, fee_debit, cash_credit
+                                    FROM core_journal ORDER BY seq""")
+        postings = [(kind, json.loads(raw), cost, fee, cash) for kind, raw, cost, fee, cash in journal]
+        return oms, engine.book.snapshot(reader), postings
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at,low,exact", [
+    ("US-S", "USD", 10, 1000, "2026-03-09T13:30:00.000Z", 9999, 10000),
+    ("HK-S", "HKD", 200, 2000, "2026-03-09T05:00:00.000Z", 399999, 400000),
+], ids=["US-S", "HK-S"])
+def test_opening_order_limit(tmp_path, route, currency, qty, price, at, low, exact):
+    assert low + 1 == exact == qty * price
+    tick = dict(route=route, at=at, price_minor=price)
+    key = engine.digest(["SIMULATOR", "A", "demo", route, at])
+    accounts = [dict(currency=c, cash_minor=1_000_000, shares=0) for c in ("USD", "HKD")]
+    base = dict(strategy="demo", model="offline", route=route, qty=qty, max_shares=200,
+                stop_loss_bps=500, min_move_bps=0)
+    requests = []
+    for limit in (low, exact):
+        path = tmp_path / f"{route}-{limit}.db"
+        config = dict(base, max_order_minor=limit)
+        with closing(Engine(path, db_mode="new")) as demo:
+            start(demo, **config)
+            initial = demo.state()
+            before, opening, entries = committed_opening(path)
+            assert before["orders"] == before["quotes"] == entries == []
+            assert opening == dict(accounts=accounts, fills=[], metrics=[])
+            demo.tick()
+            state = demo.state()
+            oms, ledger, postings = committed_opening(path)
+
+        row, = oms["orders"]
+        assert before["config"] == oms["config"] == row["config"] == config
+        assert oms["quotes"] == [tick] and oms["status"] == "RUNNING"
+        assert row["signal"] == dict(action="BUY", qty=qty)
+        assert (row["key"], row["order_id"], row["strategy"], row["currency"]) == (key, "I" + key, "demo", currency)
+        assert (row["route"], row["at"], row["price_minor"], row["qty"]) == (route, at, price, qty)
+        assert row["raw"] == oms["opening_quote"]
+        t1 = row["audit"][0]
+        assert (t1["stage"], t1["route"], t1["at"]) == ("T1", route, at)
+        assert t1["request_hash"] and t1["quote_hash"]
+        requests.append((row["raw"], t1["request_hash"], t1["quote_hash"]))
+        assert state["accounts"] == [dict(a, reserved_minor=0, reserved_shares=0) for a in ledger["accounts"]]
+        assert state["fills"] == ledger["fills"] and state["metrics"] == ledger["metrics"]
+        mark = ("MARK", tick, 0, 0, 0)
+        if limit == low:
+            check_risk_rejection(initial, state, row)
+            assert row["status"] == "REJECTED" and row["reason"] == t1["primary"] == "LIMIT_EXCEEDED"
+            assert row["audit"] == [t1] and t1["reserved_delta"] == 0
+            assert not {"issued", "work", "state", "consumption", "accepted", "callback"} & row.keys()
+            assert ledger == opening and postings == [mark]
+        else:
+            assert (t1["primary"], t1["reserved_delta"]) == ("SIM_ISSUED", exact)
+            assert row["issued"]["mandate"]["limits"]["order_cents"] == exact
+            assert row["status"] == row["state"]["status"] == "FILLED" and row["state"]["reserved"] == 0
+            assert [row["counts"][k] for k in ("calls", "submissions", "acceptances", "fills")] == [1]*4
+            fill = dict(tick, strategy="demo", currency=currency, order_id="I" + key,
+                        execution_id="X" + key, qty=qty, fee_minor=100)
+            assert ledger["fills"] == [broker.verified_fill(row)] == [fill]
+            assert postings == [("BUY", fill, exact, 100, exact + 100), mark]
+            assert ledger["accounts"] == [
+                dict(a, cash_minor=1_000_000 - exact - 100, shares=qty) if a["currency"] == currency else a
+                for a in accounts]
+            metric, = ledger["metrics"]
+            assert (metric["strategy"], metric["currency"], metric["fees_minor"]) == ("demo", currency, 100)
+    assert requests[0] == requests[1]
 
 
 def test_pause_and_latched_stop(tmp_path):
