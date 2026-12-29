@@ -6,6 +6,7 @@ import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
+import {exitProblem,reasonLabel,sharesHeld} from './exit.mjs'
 
 function Configuration({current,t,disabled,save,dirty,setDirty}) {
   const [form,setForm] = useState(current)
@@ -51,7 +52,36 @@ function Configuration({current,t,disabled,save,dirty,setDirty}) {
   </Panel>
 }
 
-function Workspace({data,action,outcome,busy,t}) {
+function ExitPosition({data,t,disabled}) {
+  const [input,setInput] = useState('')
+  const qty = Number(input)
+  const route = data.config.route
+  const lot = route === 'HK-S' ? 100 : 1
+  const held = sharesHeld(data)
+  const problem = exitProblem(data,qty)
+  return <Panel title={t('Reduce position','模拟减仓')} icon="account">
+    <form onSubmit={event => {
+      event.preventDefault()
+      if (disabled || problem) return
+      setInput('')
+      desk.update({action:'exit',exit_id:data.exit_id,qty})
+    }}>
+      <fieldset disabled={disabled || held === 0}>
+        <strong>{route} · {currency[route]} · {t('Remaining shares','剩余持仓（股）')} {held}</strong>
+        <label>{t('Shares to sell','卖出股数')}
+          <input type="number" required min={lot} max={held} step={lot} value={input}
+            onChange={event => setInput(event.target.value)}/>
+        </label>
+        {problem && (input || !held) && <p role="status">{reasonLabel(problem,t)}</p>}
+        <p className="quiet">{t('Simulated sale at the next quote with slippage and a fee. Stopping does not sell.',
+          '按下一帧报价模拟卖出，含滑点和费用。停机不会卖出。')}</p>
+        <button type="submit" disabled={!!problem}>{t('Submit simulated sale','提交模拟卖出')}</button>
+      </fieldset>
+    </form>
+  </Panel>
+}
+
+function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
   const state = {
@@ -61,16 +91,21 @@ function Workspace({data,action,outcome,busy,t}) {
   const labels = {
     start:t('Start','自动运行'),pause:t('Pause','暂停'),stop:t('Emergency stop','紧急停止'),
     configure:t('Apply settings','应用配置'),
+    exit:t('Reduce position','模拟减仓'),
   }
   const results = {
     pending:t('Request pending','请求中'), confirmed:t('Confirmed','已确认'),
-    halted:t('Stop loss triggered before resuming','恢复前触发止损'),
+    filled:t('Sale booked','卖出已入账'),
+    rejected:t('Sale rejected','卖出已拒绝')+' · '+reasonLabel(reason,t),
+    halted:action === 'exit' ? t('Stop loss took priority. Check remaining shares.','止损优先，请核对剩余持仓。') :
+      t('Stop loss triggered before resuming','恢复前触发止损'),
     denied:t('Request failed · rejected','请求失败 · 已拒绝'),
     unknown:t('Outcome unknown. Check the state before continuing.','结果未知，请先核对状态。'),
     scope:t('Unverified environment or permissions','环境或权限未核实'),
   }
   const run = key => desk.update({action:key})
-  const can = key => permitted(data,key) && (!pending || (key === 'stop' && action !== 'stop'))
+  const can = key => permitted(data,key) && (!exitPending || key === 'stop') &&
+    (!pending || (key === 'stop' && action !== 'stop'))
   return <>
     <div className={'state'+(!data || ['REVIEW','STOPPED'].includes(data.status) ? ' fault' : '')}>
       <strong role="status">{data ? 'SIMULATOR / A · '+state[data.status] :
@@ -83,6 +118,9 @@ function Workspace({data,action,outcome,busy,t}) {
         {data && <a href="#backtest">{t('Offline backtest','离线回测')}</a>}
       </div>
       {outcome && <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
+      {exitPending && !pending && <p className="position-warning" role="alert">{t(
+        'Sale not reconciled. Check orders and fills. Do not resubmit.',
+        '减仓未核清，请核对订单与成交，勿重发。')}</p>}
       {dirty && <p className="quiet">{t('Apply your changes before starting.','配置尚未应用，请先保存再启动。')}</p>}
     </div>
     {data && <div className="desk">
@@ -90,6 +128,8 @@ function Workspace({data,action,outcome,busy,t}) {
         <Configuration current={data.config} t={t} dirty={dirty} setDirty={setDirty}
           save={config => desk.update({action:'configure',config})} disabled={!can('configure')}/>
         <p className="quiet">{t('Edit while paused. 100 bps = 1%.','暂停时可修改。100 基点为 1%。')}</p>
+        {permitted(data,'exit') && <ExitPosition key={data.exit_id} data={data} t={t}
+          disabled={dirty || exitUsed || !can('exit')}/>}
       </div>
       <Ledger data={data} t={t}/>
     </div>}
