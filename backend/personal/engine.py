@@ -137,7 +137,8 @@ class Engine:
                 require(cursor > last_sale, "CURSOR_MISMATCH")
                 exits.verify(row, s["quotes"][cursor - 1], fills, shares)
                 if row["status"] == "FILLED":
-                    require(s["quotes"][cursor] == row["quote"], "CURSOR_MISMATCH")
+                    require(cursor < len(s["quotes"]) and s["quotes"][cursor] == row["quote"],
+                            "CURSOR_MISMATCH")
                     last_sale = cursor
                     shares -= row["qty"]
                     fills.append(exits.verified_fill(row))
@@ -210,6 +211,8 @@ class Engine:
         s["orders"] = [dict({k: r[k] for k in visible}, side=r.get("side", "BUY"), exit_id=r.get("exit_id"))
                        for r in s["orders"]]
         actions = list(ACTIONS[s["status"]])
+        if any(r["side"] == "SELL" and r["status"] not in ("FILLED", "REJECTED") for r in s["orders"]):
+            actions = []
         if "exit_id" in s and exits.available(s):
             actions.append("exit")
         return dict(s, **snap, environment=SCOPE[0], account_id=SCOPE[1],
@@ -235,6 +238,8 @@ class Engine:
         with self._write():
             s = self._load()
             require(action in ACTIONS[s["status"]], "CONTROL_DENIED")
+            require(all(r.get("side") != "SELL" or r["status"] in ("FILLED", "REJECTED")
+                        for r in s["orders"]), "CONTROL_DENIED")
             if action == "configure":
                 require(set(request) == {"action", "config"}, "INVALID_CONTROL")
                 config = settings(request["config"])

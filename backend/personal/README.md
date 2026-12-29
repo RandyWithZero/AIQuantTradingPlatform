@@ -23,10 +23,20 @@ python -B -m backend.personal --db /work/demo.sqlite3
 ```
 
 - 美股和港股用独立新文件。港股选 HK-S、200 股，100 股一手。每个文件首帧后锁定市场，持仓后不能放宽止损。仅首帧可买，后续行情持续估值。阈值 102 基点时首帧为 HOLD。异常信号停在 REVIEW，不出单。
-- 暂停保留游标。急停经服务端确认后锁定。止损按持仓成本与现价比较，达到阈值即持久停机，保留当帧估值。原模拟器只支持买入，未卖出平仓。关闭页面不会自动停机，先暂停或急停并核实返回。
+- 暂停保留游标。急停经服务端确认后锁定。止损按剩余股数的原买价与现价比较，达到阈值即持久停机，保留当帧估值。只有暂停时主动请求[显式退出](EXIT.md)才会模拟卖出。关闭页面不会自动停机，先暂停或急停并核实返回。
 - 持仓恢复运行前按最后已核且未失效的估值复核止损线。命中时 start 的响应直接为 STOPPED，先于下一帧或回放结束。快照顶层 `stop_reason` 取 `STOP_LOSS`（止损）或 `STOP`（手动急停），无停机原因时为 `null`。停机后仍持仓，估值停止，阈值不保证损失上限。
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
+
+## 显式退出的待验路径
+
+冻结版 `627eb4e6` 的两项测试授权仅适用于原快照。退出增量、页面与新测试另待批准。以下均为手算预期。
+
+1. 美股配置 10 股或港股配置 200 股。用独立新库，在首帧成交后、第二帧前暂停。检查 `allowed_actions` 中的 `exit` 和本次 `exit_id`。改配置、退出请求落库或重开会更换可用编号，普通查询不变。客户端不能传价格或成交回报。
+2. 用当前编号显式退出 4 股或 100 股。核第二帧成交、剩余 6 股或 100 股。两案累计费用均为 200 原币分，已实现分别为 −68 美分、2850 港分，胜率为空。同号重复或改量应返回 400。超量用新编号核订单拒因，账与游标不变。
+3. 再以新编号退出余股。第三帧后两案各闭合一次，原币现金 999700 分、已实现 −300 分、费用 300 分，胜率为 0%。急停或止损优先，均不得生成卖出单。若退出已受理后丢失确认，HTTP 503 表示结果未知。只读原单和股数预留，禁止自动重试。
+
+许可齐备后，分别核 `tests/personal/test_exits.py`、`tests/personal/test_demo.py::test_http_explicit_exit` 和 `tests/core/test_personal_ledger.py`。HTTP 节点用独立回环临时端口，和冻结版指定端口专项分开。重启对照覆盖同库关闭重开，不能证明断电或共同回退。保全库及日志后逆撤本轮变更，禁止用旧版写含退出记录的库。
 
 ## 同服务急停与重启约定
 
@@ -46,13 +56,13 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 
 ## 独立离线回测
 
-同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，直接返回 `mode="BACKTEST"`、原配置和分币指标。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计，模拟账户仍仅支持买入。回测请求不暂停正在运行的模拟器。
+同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，直接返回 `mode="BACKTEST"`、原配置和分币指标。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计。模拟退出仅复用撮合计算，不采用回测订单。回测请求不暂停正在运行的模拟器。
 
 `test_http_offline_backtest_isolated` 在暂停状态分别核两市盈利、美股闭合亏损与港股无闭合样本。回测与控制的请求体互换均应拒绝。用独立只读连接的 `PRAGMA data_version` 与前后 HTTP 快照核此窗口无账户提交。读证只覆盖提交变化，代码中的调用边界另作静审。
 
 ## 调用与验收
 
-- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
+- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop，configure 加完整 config，或 exit 加 exit_id 和 qty。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
 - [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
 - 两个成功快照均在 `accounts[]` 分列总现金 `cash_minor`、其中预留 `reserved_minor` 和股数 `shares`。未决保留原预留，不重复扣减现金。持仓后遇 `INVALID_QUOTE`，`valuation_invalid=true` 与 REVIEW 同笔保存。`metrics[]` 的 `net_minor`、`return_bps`、`max_drawdown_bps` 均为 `null`，已付 `fees_minor` 保留。零值仍为数值 0。只展示 `quotes[]` 中截至原 `at` 的已核报价，不用日志时间生成 MARK，不推进游标。重启不恢复旧估值。
 - 对没有失效标记的旧版库，持仓且处于 REVIEW 时保守地将估值视为未知。旧 STOPPED 仅在留存日志可辨认时回填停机原因。新记录独立保存原因和失效标记。

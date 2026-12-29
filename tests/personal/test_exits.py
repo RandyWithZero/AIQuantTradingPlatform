@@ -233,3 +233,25 @@ def test_exit_lost_match_result(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="CONTROL_DENIED"):
             demo.control(original)
     assert len(matches) == 1 and matches[0][0].shares == -4
+
+
+def test_exit_different_quote_same_economics(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    match = exits.estimate
+
+    def swapped(*args):
+        trade, reason = match(*args)
+        return replace(trade, quote="another-frame"), reason
+
+    with closing(Engine(tmp_path / "other.db")) as demo:
+        s = pause(demo)
+        before = journal(demo)
+        monkeypatch.setattr(exits, "estimate", swapped)
+        with pytest.raises(ExitUnconfirmed) as error:
+            demo.control(request(s, 4))
+        assert str(error.value.__cause__) == "EXIT_MATCH_MISMATCH"
+        review = demo.state()
+        assert review["status"] == "REVIEW" and account(review)["reserved_shares"] == 4
+        assert review["orders"][-1]["status"] == "ATTEMPTED"
+        assert review["fills"] == s["fills"] and journal(demo) == before

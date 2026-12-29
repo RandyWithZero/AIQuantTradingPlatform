@@ -86,7 +86,9 @@ def execute(row, cash):
     quote = Event(digest(row["quote"]), "Q", now, now, now, row["quote"]["price_minor"])
     trade, reason = estimate(decision, quote, now, -row["qty"], cash, MARKETS[row["route"]].tick, 1)
     require(trade is not None, reason or "MATCH_FAILED")
-    require(trade.shares == -row["qty"] and trade.at == now and trade.price == row["price_minor"]
+    require(trade.signal == decision.id and trade.quote == quote.id and trade.at == now
+            and all(type(n) is int for n in (trade.shares, trade.price, trade.fee, trade.cash))
+            and trade.shares == -row["qty"] and trade.price == row["price_minor"]
             and trade.fee == FEE and trade.cash == cash + row["qty"] * trade.price - FEE,
             "EXIT_MATCH_MISMATCH")
     return dict(row, status="CONFIRMED", callback=_callback(row, trade.price, trade.fee))
