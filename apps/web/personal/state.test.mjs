@@ -4,7 +4,7 @@ import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
 import {controller} from './control.mjs'
 import {exitBasis,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+import {accountView,canApplyConfig,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
@@ -303,6 +303,7 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
   assert.equal(latest.outcome,'filled')
   assert.equal(exitProblem(latest.data,1),'NO_POSITION')
   await desk.update({...sell,exit_id:'third'})
+  await desk.update({action:'configure',config:{...flat.config,stop_loss_bps:501}})
   assert.deepEqual(posts,[sell,rest])
   for (const t of [zh,en]) {
     const {data} = latest
@@ -776,6 +777,69 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
   assert.equal(validConfig({...config,qty:10}),false)
   assert.equal(validConfig({...config,min_move_bps:-1}),false)
   assert.equal(validConfig({...config,route:'HK-C'}),false)
+})
+
+test('the first quote locks the market, but a rejected buy does not cap the stop',async () => {
+  const opening = pausedExit()
+  const empty = {...opening,quotes:[],orders:[],fills:[],metrics:[],allowed_actions:['configure','start','stop'],
+    config:{...opening.config,max_order_minor:9999},
+    accounts:opening.accounts.map(a => ({...a,cash_minor:1000000,shares:0}))}
+  const quoted = {...empty,quotes:opening.quotes,
+    orders:[{...opening.orders[0],status:'REJECTED',reason:'LIMIT_EXCEEDED'}]}
+  const other = {...empty.config,route:'HK-S',qty:200}
+  const looser = {...empty.config,stop_loss_bps:501}
+  const frames = [empty,quoted,{...quoted,config:looser}]
+  const calls = []
+  let latest
+  const desk = controller(async command => {
+    calls.push(command)
+    return frames.shift()
+  },state => {latest=state})
+  await desk.update()
+  assert.ok(canApplyConfig(latest.data,other))
+  const quoteOnly = {...empty,quotes:opening.quotes}
+  assert.equal(canApplyConfig(quoteOnly,other),false)
+  assert.ok(canApplyConfig(quoteOnly,looser))
+  await desk.update()
+  await desk.update({action:'configure',config:other})
+  assert.deepEqual(calls,[undefined,undefined])
+  assert.equal(latest.data,quoted)
+  await desk.update({action:'configure',config:looser})
+  assert.deepEqual(calls,[undefined,undefined,{action:'configure',config:looser}])
+  assert.equal(latest.outcome,'confirmed')
+})
+
+test('the last confirmed stop caps drafts and local rejection preserves the paused desk',async () => {
+  const before = pausedExit()
+  const tighter = {...before.config,stop_loss_bps:400}
+  const frames = [before,{...before,config:tighter}]
+  const posts = []
+  let latest
+  const desk = controller(async command => {
+    if (command) posts.push(command)
+    if (!frames.length) throw new Error('denied')
+    return frames.shift()
+  },state => {latest=state})
+  await desk.update()
+  const apply = config => desk.update({action:'configure',config})
+  const draft = {...before.config,max_order_minor:10000}
+  assert.ok(canApplyConfig(latest.data,draft))
+  await apply({...draft,stop_loss_bps:501})
+  await apply({...draft,route:'HK-S',qty:200})
+  assert.deepEqual(posts,[])
+  assert.equal(latest.data,before)
+  assert.equal(latest.outcome,null)
+  await apply(tighter)
+  assert.equal(latest.outcome,'confirmed')
+  await apply(draft)
+  assert.deepEqual(posts,[{action:'configure',config:tighter}])
+  assert.equal(latest.data.config.stop_loss_bps,400)
+  assert.ok(permitted(latest.data,'exit'))
+  assert.ok(permitted(latest.data,'stop'))
+  await apply({...draft,stop_loss_bps:400})
+  assert.equal(posts.length,2)
+  assert.equal(latest.outcome,'denied')
+  assert.equal(latest.data,null)
 })
 
 test('permission loss on pause clears the old ledger and blocks further commands',async () => {

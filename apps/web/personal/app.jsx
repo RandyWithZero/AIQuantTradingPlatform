@@ -5,18 +5,25 @@ import {Desk,Panel,Sections} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
-import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
+import {canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
 import {exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
-function Configuration({current,t,disabled,save,dirty,setDirty}) {
+function Configuration({data,t,disabled,save,dirty,setDirty}) {
+  const current = data.config
   const [form,setForm] = useState(current)
+  const {lockedRoute,stopCap} = configLimits(data)
+  const aboveLimit = stopCap !== null && form.stop_loss_bps > stopCap
+  const canSave = !disabled && dirty && canApplyConfig(data,form)
+  function change(key,value) {
+    const next = {...form,[key]:value}
+    setForm(next)
+    setDirty(Object.keys(next).some(k => next[k] !== current[k]))
+  }
   function field(key) {
     return {value:form[key],onChange:event => {
       const value = event.target.value
-      const next = {...form,[key]:event.target.type === 'number' && value ? Number(value) : value}
-      setForm(next)
-      setDirty(Object.keys(next).some(k => next[k] !== current[k]))
+      change(key,event.target.type === 'number' && value ? Number(value) : value)
     }}
   }
   const lot = form.route === 'HK-S' ? 100 : 1
@@ -24,31 +31,40 @@ function Configuration({current,t,disabled,save,dirty,setDirty}) {
     ['qty',t('orderSize')+' · '+t('lot')+' '+lot],
     ['max_shares',t('positionLimit')],
     ['max_order_minor',t('orderCap')+' · '+currency[form.route]],
-    ['stop_loss_bps',t('stopLoss')],
+    ['stop_loss_bps',t('stopLoss'),stopCap ?? 10000],
   ]
   if (Object.hasOwn(current,'min_move_bps'))
-    numbers.push(['min_move_bps',t('signalThreshold')])
+    numbers.push(['min_move_bps',t('signalThreshold'),10000])
   return <Panel id="strategy" title={t('settings')} icon="market">
     <form onSubmit={e => {
       e.preventDefault()
-      if (!disabled && dirty && validConfig(form)) save(form)
+      if (canSave) save(form)
     }}>
       <fieldset disabled={disabled}>
         <label>{t('strategy')}<input value={form.strategy} readOnly/></label>
         <label>{t('model')}<select {...field('model')}>
           <option value="offline">{t('offlineModel')}</option>
         </select></label>
-        <label>{t('market')}<select {...field('route')}>
+        <label>{t('market')}<select {...field('route')} disabled={!!lockedRoute}
+          aria-describedby={lockedRoute ? 'market-lock' : undefined}>
           <option value="US-S">{t('usStocks')} · USD</option>
           <option value="HK-S">{t('hkStocks')} · HKD</option>
         </select></label>
-        {numbers.map(([key,label]) => <label key={key}>{label}
+        {numbers.map(([key,label,max]) => <label key={key}>{label}
           <input type="number" min={key === 'min_move_bps' ? 0 : key === 'qty' ? lot : 1}
-            step={key === 'qty' ? lot : 1} required max={key.endsWith('_bps') ? 10000 : undefined}
+            step={key === 'qty' ? lot : 1} required max={max}
+            aria-describedby={key === 'stop_loss_bps' && stopCap !== null ? 'stop-limit' : undefined}
+            aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
             {...field(key)}/>
         </label>)}
-        <button type="submit" disabled={!dirty || !validConfig(form)}>{t('apply')}</button>
+        <button type="submit" disabled={!canSave}>{t('apply')}</button>
+        {lockedRoute && form.route !== lockedRoute &&
+          <button type="button" onClick={() => change('route',lockedRoute)}>{t('restoreMarket')}</button>}
       </fieldset>
+      {lockedRoute && <p id="market-lock" className="quiet">{t('marketLocked')} {lockedRoute}</p>}
+      {stopCap !== null && <p id="stop-limit" className={aboveLimit ? 'position-warning' : 'quiet'} role="status">
+        {aboveLimit && t('aboveLimit')+' '}{t('stopLimit')} {stopCap}
+      </p>}
     </form>
   </Panel>
 }
@@ -127,7 +143,7 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
     </div>
     {data && <div className="desk">
       <div className="stack">
-        <Configuration current={data.config} t={t} dirty={dirty} setDirty={setDirty}
+        <Configuration data={data} t={t} dirty={dirty} setDirty={setDirty}
           save={config => desk.update({action:'configure',config})} disabled={!can('configure')}/>
         <p className="quiet">{t('editHint')}</p>
         {permitted(data,'exit') && <ExitPosition key={data.exit_id} data={data} t={t}

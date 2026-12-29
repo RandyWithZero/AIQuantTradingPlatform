@@ -1,4 +1,4 @@
-import {confirmed,permitted,readState,stopReason,validConfig} from './state.mjs'
+import {canApplyConfig,confirmed,permitted,readState,stopReason} from './state.mjs'
 import {exitBasis,exitProblem,exitResult} from './exit.mjs'
 
 export async function request(command,signal) {
@@ -27,7 +27,8 @@ export function controller(send,paint) {
   async function update(command) {
     if (!visible) return
     if (command) {
-      if (!permitted(data,command.action) || (command.action === 'configure' && !validConfig(command.config))) return
+      if (!permitted(data,command.action)) return
+      if (command.action === 'configure' && !canApplyConfig(data,command.config)) return
       if (ticket && action && outcome === 'pending' &&
           (command.action !== 'stop' || action === 'stop')) return
       if (unresolved && command.action !== 'stop') return

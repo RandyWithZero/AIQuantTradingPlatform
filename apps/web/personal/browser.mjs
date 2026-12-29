@@ -166,8 +166,20 @@ async function exercise(page) {
       assert.deepEqual(faults,[])
       return
     }
+    const market = page.locator('fieldset select:has(option[value="HK-S"])')
+    if (exiting) {
+      await market.waitFor()
+      assert.ok(await market.isEnabled())
+      assert.equal(await page.locator('#market-lock, #stop-limit').count(),0)
+      if (us) {
+        await market.selectOption('HK-S')
+        assert.equal(await market.inputValue(),'HK-S')
+        await market.selectOption(route)
+        assert.equal(await market.inputValue(),route)
+      }
+    }
     if (!us) {
-      await page.locator('fieldset select:has(option[value="HK-S"])').selectOption(route)
+      await market.selectOption(route)
       await page.getByRole('spinbutton',{name:/每单股数/}).fill(String(qty))
       data = await press('应用配置')
     }
@@ -208,7 +220,7 @@ async function exercise(page) {
     if (exiting) {
       const paused = await press('暂停',until(pauseBy))
       assert.deepEqual(paused.fills,bought.fills)
-      await exerciseExit(page,paused,press)
+      await exerciseExit(page,paused,press,writes)
       assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
       assert.deepEqual(faults,[])
       return

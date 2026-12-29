@@ -87,6 +87,21 @@ export function validConfig(config) {
     positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
 }
 
+// These limits follow the last accepted snapshot, even after a full exit.
+export function configLimits(data) {
+  return {
+    lockedRoute:data.quotes.length ? data.config.route : null,
+    stopCap:data.fills.length ? data.config.stop_loss_bps : null,
+  }
+}
+
+export function canApplyConfig(data,config) {
+  if (!validConfig(config)) return false
+  const {lockedRoute,stopCap} = configLimits(data)
+  return (!lockedRoute || config.route === lockedRoute) &&
+    (stopCap === null || config.stop_loss_bps <= stopCap)
+}
+
 export function readState(data) {
   if (!data || data.environment !== 'SIMULATOR' || data.account_id !== 'A' ||
       data.live_enabled !== false || data.allow_options !== false ||
