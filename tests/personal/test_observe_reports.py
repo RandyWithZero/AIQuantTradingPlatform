@@ -1,12 +1,17 @@
 """Observer controls only. Never launch the browser or a service during these checks."""
+import json
+import pathlib
+import runpy
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
 
 import observe_reports as reports
+import personal_evidence
 from backend.personal.engine import Engine
 
 
@@ -20,8 +25,9 @@ from backend.personal.engine import Engine
     ("both", "FAIL", "FAIL", "FAIL", "FAIL"),
     ("lost_version", "PASS", "UNKNOWN", "PASS", "BLOCKED"),
     ("changed_then_lost", "PASS", "UNKNOWN", "FAIL", "FAIL"),
+    pytest.param("browser_then_lost", "FAIL", "UNKNOWN", "PASS", "FAIL", id="browser_then_lost"),
 ])
-def test_report_observer(tmp_path, monkeypatch, case, browser, commits, rows, verdict):
+def test_report_observer(tmp_path, monkeypatch, capsys, case, browser, commits, rows, verdict):
     path = tmp_path / "data" / "demo.sqlite3"
     path.parent.mkdir()
     versions = []
@@ -30,7 +36,7 @@ def test_report_observer(tmp_path, monkeypatch, case, browser, commits, rows, ve
     def version(db):
         assert not db.in_transaction
         versions.append(db)
-        if len(versions) == 2 and case in ("lost_version", "changed_then_lost"):
+        if len(versions) == 2 and case in ("lost_version", "changed_then_lost", "browser_then_lost"):
             raise sqlite3.OperationalError("version unavailable")
         return read(db)
 
@@ -49,6 +55,9 @@ def test_report_observer(tmp_path, monkeypatch, case, browser, commits, rows, ve
         elif case == "lost_table":
             monkeypatch.setitem(reports.QUERIES, "core_book", "SELECT * FROM unavailable")
         marker = b"" if case == "missing_marker" else (reports.SUCCESS + "\n").encode()
+        if case == "browser_then_lost":
+            assert len(versions) == 1 and not versions[0].in_transaction
+            return subprocess.CompletedProcess(command, 7, marker)
         return subprocess.CompletedProcess(command, 1 if case in ("both", "browser_error") else 0, marker)
 
     launch = Mock(side_effect=run)
@@ -57,7 +66,25 @@ def test_report_observer(tmp_path, monkeypatch, case, browser, commits, rows, ve
     monkeypatch.setattr(reports, "DATABASE", path)
     shots = tmp_path / "shots" if case == "clean" else None
     with closing(Engine(path, db_mode="new")) as writer:
-        result = reports.observe(path, shots)
+        if case == "browser_then_lost":
+            # Run the CLI once instead of calling observe separately. Redirect its fixed
+            # database at construction, before even the first lstat can reach /work.
+            script = reports.__file__
+            paths = {script: pathlib.Path(script), "/work/demo.sqlite3": path}
+            with monkeypatch.context() as cli:
+                cli.setattr(sys, "argv", [script])
+                cli.setattr(pathlib, "Path", paths.__getitem__)
+                cli.setattr(personal_evidence, "data_version", version)
+                with pytest.raises(SystemExit) as stopped:
+                    runpy.run_path(script, run_name="__main__")
+            assert stopped.value.code == 1
+            result = json.loads(capsys.readouterr().out)
+            assert result["database"] == [path.stat().st_dev, path.stat().st_ino]
+            assert result["returncode"] == 7
+            assert type(result["before"]) is int
+            assert result["errors"] == ["data_version: OperationalError: version unavailable"]
+        else:
+            result = reports.observe(path, shots)
     command = ["node", "personal/browser.mjs", "BROKER_REPORTS"]
     if shots:
         command.extend(["--screenshots", str(shots.resolve())])
