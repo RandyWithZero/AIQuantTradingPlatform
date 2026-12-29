@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client'
 import {flushSync} from 'react-dom'
 import {Desk,Panel} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
-import {permitted,validConfig,currency} from './state.mjs'
+import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
 
 function Configuration({current,t,disabled,save,dirty,setDirty}) {
@@ -54,7 +54,7 @@ function Workspace({data,action,outcome,busy,t}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
   const state = {
-    PAUSED:t('Paused','已暂停'), RUNNING:t('Running','自动运行中'), STOPPED:t('Emergency stop locked','已急停锁定'),
+    PAUSED:t('Paused','已暂停'), RUNNING:t('Running','自动运行中'), STOPPED:stoppedLabel(data,t),
     COMPLETE:t('Replay complete','回放结束'), REVIEW:t('Reconciliation required','等待对账'),
   }
   const labels = {
@@ -63,6 +63,7 @@ function Workspace({data,action,outcome,busy,t}) {
   }
   const results = {
     pending:t('Request pending','请求中'), confirmed:t('Confirmed','已确认'),
+    halted:t('Stop loss triggered before resuming','恢复前触发止损'),
     denied:t('Request failed · rejected','请求失败 · 已拒绝'),
     unknown:t('Outcome unknown. Check the state before continuing.','结果未知，请先核对状态。'),
     scope:t('Unverified environment or permissions','环境或权限未核实'),

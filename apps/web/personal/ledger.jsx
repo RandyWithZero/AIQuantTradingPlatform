@@ -1,11 +1,10 @@
 import {Panel,Grid} from './shell.jsx'
-import {hundredths as amount} from './state.mjs'
+import {accountView,hundredths as amount,metricRow} from './state.mjs'
 
-const percent = value => value === null ? '—' : amount(value)+'%'
 const stamp = iso => <time dateTime={iso}>{iso.replace('T',' ').replace('Z',' UTC')}</time>
 
 export function Ledger({data,t}) {
-  const {accounts,quotes,orders,fills,metrics,logs} = data
+  const {accounts,orders,fills,metrics,logs} = data
   const strategy = t('Strategy','策略')
   const money = t('Currency','币种')
   const shares = t('Shares','股数')
@@ -16,8 +15,7 @@ export function Ledger({data,t}) {
   const tables = [
     [t('Strategy results','策略表现'),'market',
       [strategy,money,t('Net P&L','净盈亏'),t('Return','收益率'),fees,t('Win rate','胜率'),t('Max drawdown','最大回撤')],
-      metrics.map(m => [m.strategy,m.currency,amount(m.net_minor),percent(m.return_bps),
-        amount(m.fees_minor),percent(m.win_rate_bps),percent(m.max_drawdown_bps)])],
+      metrics.map(m => metricRow(m,t))],
     [t('Orders and risk checks','订单与风控'),'sources',
       [order,strategy,route,money,shares,price,t('State','状态'),t('Reason','原因'),'UTC'],
       orders.map(o => [o.order_id,o.strategy,o.route,o.currency,o.qty,amount(o.price_minor),
@@ -30,26 +28,29 @@ export function Ledger({data,t}) {
   ]
   return <div className="stack">
     <Panel title={t('Cash, positions and quotes','资金、持仓与行情')} icon="account">
+      {data.valuation_invalid && <p className="position-warning" role="status">{t(
+        'Current valuation unknown. Historical quotes are shown below.',
+        '当前估值未知，下方仅显示历史报价。')}</p>}
       <div className="books">
         {accounts.map(account => {
           const us = account.currency === 'USD'
-          const id = us ? 'US-S' : 'HK-S'
-          const quote = quotes.filter(q => q.route === id).sort((a,b) => b.at.localeCompare(a.at))[0]
+          const {id,fields,asOf,timeLabel,warning} = accountView(account,data,t)
           return <div className="book" key={id}>
             <h3>{t(us ? 'US stocks' : 'HK stocks')} · {id} · {account.currency}</h3>
             <dl>
-              <div><dt>{t('Cash','现金')}</dt><dd>{amount(account.cash_minor)}</dd></div>
-              <div><dt>{t('Position (shares)','持仓（股）')}</dt><dd>{account.shares}</dd></div>
-              <div><dt>{t('Last quote','最近报价')}</dt><dd>{quote ? amount(quote.price_minor) : '—'}</dd></div>
+              {fields.map(([label,value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
             </dl>
-            {quote ? stamp(quote.at) : <small>{t('Missing')}</small>}
+            {warning && <p className="position-warning" role="status">{warning}</p>}
+            <small>{timeLabel} {asOf ? stamp(asOf) : t('Unknown','未知')}</small>
           </div>
         })}
       </div>
     </Panel>
     {tables.map(([title,icon,headers,rows]) => <Panel key={icon} title={title} icon={icon}>
       <Grid label={title} headers={headers} rows={rows} empty={t('No records','暂无记录')}/>
-      {icon === 'market' && <p className="quiet">{t('Local currencies only. A dash means unavailable.','按原币分列，横线表示暂无数据。')}</p>}
+      {icon === 'market' && <p className="quiet">{t(
+        'Local currencies only. Unknown metrics have no valid valuation. A dash means no closed trades.',
+        '按原币分列。未知表示缺少有效估值，胜率横线表示尚无平仓交易。')}</p>}
     </Panel>)}
   </div>
 }
