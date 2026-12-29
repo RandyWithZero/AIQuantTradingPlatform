@@ -54,8 +54,10 @@ db=/work/demo.sqlite3
 if [ "$1" = start-new ]; then
     entries=$(find /work -mindepth 1 -print -quit)
     [ -z "$entries" ] || personal_error "new account requires an empty /work"
+    db_mode=new
 else
     require_file "$db"
     [ -w "$db" ] && [ "$(stat -c %h "$db")" = 1 ] || personal_error "need writable database with one link"
+    db_mode=existing
 fi
-exec python -B -m backend.personal --db "$db"
+exec python -B -m backend.personal --db "$db" --db-mode "$db_mode"
