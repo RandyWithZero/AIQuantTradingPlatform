@@ -1,5 +1,6 @@
 // Relay personal demo. Only formatter conversions happen in the browser.
 export const currency = {'US-S':'USD','HK-S':'HKD'}
+export const MAX_ORDER_MINOR = 999_999_999
 export const actions = ['configure','start','pause','stop','exit']
 const integer = Number.isSafeInteger
 const natural = n => integer(n) && n >= 0
@@ -83,7 +84,8 @@ export function validConfig(config) {
     Object.keys(config).length === (Object.hasOwn(config,'min_move_bps') ? 8 : 7) &&
     route(config.route) && positive(config.qty) &&
     (config.route !== 'HK-S' || config.qty % 100 === 0) &&
-    positive(config.max_shares) && positive(config.max_order_minor) &&
+    positive(config.max_shares) &&
+    positive(config.max_order_minor) && config.max_order_minor <= MAX_ORDER_MINOR &&
     positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
 }
 

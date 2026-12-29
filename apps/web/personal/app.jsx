@@ -5,7 +5,7 @@ import {Desk,Panel,Sections} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {BrokerReports} from './broker-reports.jsx'
-import {canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
+import {MAX_ORDER_MINOR,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
 import {exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
@@ -30,7 +30,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
   const numbers = [
     ['qty',t('orderSize')+' · '+t('lot')+' '+lot],
     ['max_shares',t('positionLimit')],
-    ['max_order_minor',t('orderCap')+' · '+currency[form.route]],
+    ['max_order_minor',t('orderCap')+' · '+currency[form.route],MAX_ORDER_MINOR],
     ['stop_loss_bps',t('stopLoss'),stopCap ?? 10000],
   ]
   if (Object.hasOwn(current,'min_move_bps'))

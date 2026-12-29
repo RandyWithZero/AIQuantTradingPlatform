@@ -824,6 +824,8 @@ test('the last confirmed stop caps drafts and local rejection preserves the paus
   const apply = config => desk.update({action:'configure',config})
   const draft = {...before.config,max_order_minor:10000}
   assert.ok(canApplyConfig(latest.data,draft))
+  assert.ok(canApplyConfig(latest.data,{...before.config,max_order_minor:999_999_999}))
+  await apply({...before.config,max_order_minor:1_000_000_000})
   await apply({...draft,stop_loss_bps:501})
   await apply({...draft,route:'HK-S',qty:200})
   assert.deepEqual(posts,[])
