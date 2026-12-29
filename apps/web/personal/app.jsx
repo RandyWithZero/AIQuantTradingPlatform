@@ -6,7 +6,7 @@ import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
 import {permitted,validConfig,currency,stoppedLabel} from './state.mjs'
 import {controller,request} from './control.mjs'
-import {exitProblem,reasonLabel,sharesHeld} from './exit.mjs'
+import {exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
 
 function Configuration({current,t,disabled,save,dirty,setDirty}) {
   const [form,setForm] = useState(current)
@@ -84,6 +84,7 @@ function ExitPosition({data,t,disabled}) {
 function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
+  const warning = exitWarning(exitPending,outcome,t)
   const state = {
     PAUSED:t('Paused','已暂停'), RUNNING:t('Running','自动运行中'), STOPPED:stoppedLabel(data,t),
     COMPLETE:t('Replay complete','回放结束'), REVIEW:t('Reconciliation required','等待对账'),
@@ -117,10 +118,9 @@ function Workspace({data,action,outcome,reason,busy,exitPending,exitUsed,t}) {
         <button className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{labels.stop}</button>
         {data && <a href="#backtest">{t('Offline backtest','离线回测')}</a>}
       </div>
-      {outcome && <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
-      {exitPending && !pending && <p className="position-warning" role="alert">{t(
-        'Sale not reconciled. Check orders and fills. Do not resubmit.',
-        '减仓未核清，请核对订单与成交，勿重发。')}</p>}
+      {outcome && !(exitPending && action === 'exit' && outcome === 'unknown') &&
+        <p role="status">{action && labels[action]+' · '}{results[outcome]}</p>}
+      {warning && <p className="position-warning" role="alert">{warning}</p>}
       {dirty && <p className="quiet">{t('Apply your changes before starting.','配置尚未应用，请先保存再启动。')}</p>}
     </div>
     {data && <div className="desk">

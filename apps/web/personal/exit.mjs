@@ -1,7 +1,19 @@
 import {currency,permitted} from './state.mjs'
 
+function account(data) {
+  return data.accounts.find(a => a.currency === currency[data.config.route])
+}
+
 export function sharesHeld(data) {
-  return data.accounts.find(a => a.currency === currency[data.config.route]).shares
+  return account(data).shares
+}
+
+// Copy primitives before sending. A later poll must not move the baseline.
+export function exitBasis(data) {
+  const {route,strategy} = data.config
+  const {shares,cash_minor} = account(data)
+  const metric = data.metrics.find(m => m.strategy === strategy && m.currency === currency[route])
+  return {route,strategy,shares,cash_minor,fees_minor:metric?.fees_minor}
 }
 
 export function exitProblem(data,qty) {
@@ -10,11 +22,19 @@ export function exitProblem(data,qty) {
   if (!shares) return 'NO_POSITION'
   if (!Number.isSafeInteger(qty) || qty <= 0 || qty > 999999999 || (data.config.route === 'HK-S' && qty % 100))
     return 'QUANTITY_INVALID'
-  return qty > shares ? 'INSUFFICIENT_SHARES' : null
+  if (qty > shares) return 'INSUFFICIENT_SHARES'
+  return exitBasis(data).fees_minor === undefined ? 'MISSING_FEES' : null
+}
+
+export function exitWarning(exitPending,outcome,t) {
+  if (!exitPending || outcome === 'pending') return null
+  return t('Sale unverified. Check orders and fills. Do not resubmit.',
+    '卖出未核实，请核对订单与成交，勿重发。')
 }
 
 export function reasonLabel(code,t) {
   switch (code) {
+    case 'MISSING_FEES': return t('Cumulative fees unavailable','缺少累计费用')
     case 'UNAVAILABLE': return t('Pause with a valid quote and no pending orders to sell.',
       '须先暂停，有有效报价且无未决订单时方可减仓。')
     case 'QUANTITY_INVALID': return t('Use whole shares, in lots of 100 for Hong Kong.',
@@ -40,18 +60,26 @@ export function orderLabel(status,t) {
 
 // A status alone cannot identify the requested sale. Match its order and booking.
 export function exitResult(data,attempt) {
-  const {exit_id,route,qty,shares} = attempt
+  const {exit_id,route,strategy,qty,shares} = attempt
   const matches = data.orders.filter(o => o.exit_id === exit_id)
   if (!matches.length && data.status === 'STOPPED' && data.stop_reason === 'STOP_LOSS' &&
       !data.allowed_actions.length && data.config.route === route && sharesHeld(data) === shares)
     return {outcome:'halted'}
   const [order] = matches
   if (matches.length !== 1 || data.config.route !== route || order.route !== route ||
-      order.side !== 'SELL' || order.qty !== qty || order.strategy !== data.config.strategy)
+      order.side !== 'SELL' || order.qty !== qty || order.strategy !== strategy || data.config.strategy !== strategy)
     return null
   if (order.status === 'REJECTED' && order.reason && sharesHeld(data) === shares)
     return {outcome:'rejected',reason:order.reason}
-  // readState already verified the unique matching fill for this FILLED sale.
-  if (order.status !== 'FILLED' || sharesHeld(data) !== shares - qty) return null
+  if (order.status !== 'FILLED') return null
+  // readState verified one matching SELL fill. Never paint a contradictory ledger.
+  const fill = data.fills.find(f => f.order_id === order.order_id)
+  const after = exitBasis(data)
+  const fee = BigInt(fill.fee_minor)
+  const proceeds = BigInt(fill.qty) * BigInt(fill.price_minor) - fee
+  if (after.shares !== shares - qty || after.fees_minor === undefined ||
+      BigInt(after.cash_minor) !== BigInt(attempt.cash_minor) + proceeds ||
+      BigInt(after.fees_minor) !== BigInt(attempt.fees_minor) + fee)
+    throw new Error('unreconciled sale')
   return {outcome:'filled'}
 }
