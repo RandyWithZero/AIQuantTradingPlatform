@@ -8,33 +8,49 @@
 
 本分支从 #108 `1058af24555ac3f962bd6619cd6c08d5944865f5` 分出。两配置的单日入口均使用 #106 `28ffeb4aa580d32bb0fe532e83c952843ede4899` 和 #107 `8bd804699bb4184d8a61dd20b63a5e146ae22b27`。原导航及单份报告的批准、材料和产物不能移用。仅在本组合适用授权、指定断网 Docker 与独立监护就绪后，按下面顺序分段执行。缺件、版本变化或任一步失败即停，分别保留双流、退出码和原目录。
 
-### 单独比较跨日回放
+### 直接查看美港跨日回测
 
-使用本次获准的完整导航提交，`COMPARE_STAGE` 为尚不存在的仓外绝对路径。最小导出只依赖本提交及下列三个本地 Git 版本，无需导出其他报告。
+在同一提交的干净源码副本根目录任选一条。无需 `.git`、拉取、导出、安装包或构建网页。使用已核的 Python 3.12、Node 24.15.0、Bash 和 sha256sum。沿用上述授权与监护条件，保持只读根、非特权和 `MODE=SIMULATOR ACCOUNT_ID=A LIVE_ENABLED=false ALLOW_OPTIONS=false`。
+
+```bash
+bash apps/web/report_hub/compare.sh --summary       # 中文
+bash apps/web/report_hub/compare.sh --summary en    # English
+bash apps/web/report_hub/compare.sh --regression    # 独立四案，含双语核对
+```
+
+按美股 USD、港股 HKD 分列默认成本 1× 的策略与买入持有，各看正常开盘和次日缺开盘价。恢复核对涵盖两次从头回放和一次收盘恢复的九个时点。只有三路一致时，才用该组首跑的原始账点和期初资金，按上游 `_point`、`Overnight.profit` 和 `Overnight.drawdown` 读取本币期末净收益和最大回撤。缺开盘价时，第 5 点权益与最大回撤为 NA，保留后续估值和期末净收益。
+
+八组一致退出 0。组内差异或缺结果退出 1，该组指标显示 NA，列出可定位的首差点、路径和字段。回放失败、输出截断或退出与判定矛盾时，不发布摘要。只读结果不能证明进程重启或监护有效。
+
+### 来源和原始比较
+
+原作者 **Alpha (Multica)**。本目录 `overnight/backend/backtest/` 按下表从各提交的 `backend/backtest/` 同名文件逐字保留源码。三个版本是来源索引，独立命令只读随附副本，每次先核原 `replay.sha256` 五项。
 
 | 来源 | 提交 | 使用方式 |
 |---|---|---|
-| #40 | `e65785ed5166e0096c21ab937ce7c43c7d3a4e68` | 两个交易日共九点，默认成本 1× |
-| #46 | `ea7aa60b24e54a5eddcdbdd8921ba903a6cf3750` | 每组用相同输入调用两次 `overnight_record.trace` |
-| #42 | `33b6ce852fb382be9405d9de13259ce9cc2bfcc1` | `overnight_recovery.save_close` 保存前四点，`resume` 只接次日事件，同时恢复两账 |
+| #40 | `e65785ed5166e0096c21ab937ce7c43c7d3a4e68` | `micro.py`、`overnight.py` 提供两日九点回放与指标 |
+| #46 | `ea7aa60b24e54a5eddcdbdd8921ba903a6cf3750` | `overnight_record.py` 的 trace 每组用相同输入调用两次 |
+| #42 | `33b6ce852fb382be9405d9de13259ce9cc2bfcc1` | `recovery.py`、`overnight_recovery.py` 保存前四点，只接次日事件，同时恢复两账 |
+
+如需另存最小副本，可从有 Git 的固定提交仅导出 HEAD 所含文件。`COMPARE_STAGE` 为尚不存在的仓外绝对路径。完整网页两配置仍按下文分别组装。
 
 ```bash
 bash apps/web/report_hub/stage.sh --comparison-only "${COMPARE_STAGE:?}"
 ```
 
-在导出副本根目录使用已核的 Python 3.12、Node 24.15.0、Bash 与 sha256sum。保持只读根、非特权、MODE=SIMULATOR、ACCOUNT_ID=A、LIVE_ENABLED=false、ALLOW_OPTIONS=false。无需 npm、浏览器或已有页面产物。
+在源码或导出副本根目录，不带参数仍输出原始 JSON 行。
 
 ```bash
 bash apps/web/report_hub/compare.sh
 ```
 
-导出时检查共同祖先和两件共用源码，导出及比较前均核 `replay.sha256` 五件。独立 Python 进程在调用 #46 时暂时包装其 replay 引用，原样调用并返回原结果，记录同次账值，随后在 finally 恢复引用。逐次核 trace 与原结果的投影相同。正常输入九件，缺开盘价时移去第 5 件，仍按九个时点比较。美港各分正常和缺价、策略和持有，共八组。金额用本币整数分，股数用股，时间为 UTC。
+独立 Python 进程在调用 #46 时暂时包装其 replay 引用，原样调用并返回原结果，记录同次账值，随后在 finally 恢复引用。逐次核 trace 与原结果的投影相同。正常输入九件，缺开盘价时移去第 5 件，仍按九个时点比较。美港各分正常和缺价、策略和持有，共八组。原始金额用本币整数分，股数用股，时间为 UTC。
 
 标准输出首行为 #46 计划，含输入摘要。后续每组一行 JSON，列出 first、second、resumed 三组原值及判定。先按点，再按事件、时刻、信号、来源摘要、原因、信号依据、成交、现金、股数、累计费用和权益定位首差。second 和 resumed 分别对照 first。只在八行均为 match 且命令退出 0 时认定本次比较一致。diff 或 missing 退出 1，其他异常、截断及缺回执均不得认定成功。
 
-### 最小导出中的独立回归
+### 独立回归
 
-在上述导出副本根目录直接运行下列命令即可，包含正常对照，无需先跑普通比较或生成 `dist`。
+在源码或最小导出副本根目录直接运行下列命令即可，包含正常对照，无需先跑普通比较或生成 `dist`。
 
 ```bash
 bash apps/web/report_hub/compare.sh --regression
@@ -49,7 +65,7 @@ bash apps/web/report_hub/compare.sh --regression
 | cash-drift | U5 恢复现金增加一美分 | diff · U5 / resumed / cash | 1 |
 | missing-run | 移除整段次跑结果 | missing · U1 / second / row | 1 |
 
-保留双流及外层实际退出码。JSON 行分别记录回放退出码和原件摘要、每案的 `cli_exit` 与预期码、输入和输出摘要、实际目标判定以及核符的一致组。异常或不符即停。须见四案记录、末行 `{"verified_cases":4}` 且外层退出 0 才能判回归通过。原页面回归仍须在完整副本独立执行。
+每案复用同一次 CLI 输出逐组核对中文和英文摘要。金额与回撤的独立预期取自 #40 的 `tests/backtest/test_overnight.py` 手算对照，仅供回归使用。保留双流及外层实际退出码。JSON 行分别记录回放退出码和原件摘要、每案的 `cli_exit` 与预期码、输入和输出摘要、实际目标判定以及核符的一致组。异常或不符即停。须见四案记录、末行 `{"verified_cases":4}` 且外层退出 0 才能判回归通过。原页面回归仍须在完整副本独立执行。
 
 ### 在跨日报告查看
 

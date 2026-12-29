@@ -12,6 +12,14 @@ elif [[ ${1:-} == --comparison-only ]]; then
 fi
 test "$#" = 1
 out=${1:?new staging directory required}
+if [[ $profile == comparison ]]; then
+  mkdir -- "$out"
+  git archive HEAD apps/web/report_hub/{compare.sh,compare_regression.py,compare-cli.mjs,compare.mjs,replay_rows.py,summary.py,replay.sha256,overnight} \
+    | tar -xf - -C "$out"
+  (cd "$out/apps/web/report_hub" && sha256sum -c replay.sha256)
+  exit 0
+fi
+
 ui=ed696ebc24f5375bf3dba7aaae545bbe3ddf6a55
 base_day=9fc9eca367f5b06f982086f5938161e41866933a
 day=8bd804699bb4184d8a61dd20b63a5e146ae22b27
@@ -33,16 +41,6 @@ export_comparison() {
   git archive "$restore" backend/backtest/{overnight_recovery,recovery}.py | tar -xf - -C "$out/overnight"
   (cd "$out" && sha256sum -c apps/web/report_hub/replay.sha256)
 }
-
-if [[ $profile == comparison ]]; then
-  mkdir -- "$out"
-  mkdir "$out/overnight"
-  git archive HEAD apps/web/report_hub/{compare.sh,compare_regression.py,compare-cli.mjs,compare.mjs,replay_rows.py,replay.sha256} \
-    | tar -xf - -C "$out"
-  git archive "$multi" backend/backtest/{micro,overnight}.py | tar -xf - -C "$out/overnight"
-  export_comparison
-  exit 0
-fi
 
 git merge-base --is-ancestor b7de5345afebaf16a79d144ad0892381fb105117 HEAD
 test "$(git rev-parse "$day~2")" = "$base_day"

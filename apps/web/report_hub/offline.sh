@@ -19,6 +19,7 @@ fi
 sha256sum -c apps/web/report_hub/sessions.sha256
 sha256sum -c apps/web/report_hub/day.sha256
 sha256sum -c apps/web/report_hub/replay.sha256
+(cd apps/web/report_hub && sha256sum -c replay.sha256)
 sha256sum -c - <<'SUMS'
 62fe2e919044d2c96739f86a4476eb2b0cad8b793ee84d6786f3ecee7fc7fbd5  /check.sh
 f89fa7e091c96bd33194a612892225cc99b7f12ea6ce4920087527b392050bfd  apps/web/package.json

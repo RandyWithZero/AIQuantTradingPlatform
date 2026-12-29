@@ -41,7 +41,7 @@ def main():
     required = dict(MODE="SIMULATOR", ACCOUNT_ID="A", LIVE_ENABLED="false", ALLOW_OPTIONS="false")
     if any(os.environ.get(k) != v for k, v in required.items()):
         raise SystemExit("requires SIMULATOR/A with both switches off")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "overnight"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "overnight"))
     from backend.backtest import overnight_record as record, overnight_recovery as recovery
 
     inputs = {}
