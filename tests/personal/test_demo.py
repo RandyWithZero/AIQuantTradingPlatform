@@ -182,12 +182,18 @@ def test_lost_ack_duplicate_and_restart(tmp_path, monkeypatch):
             assert demo.state()[key] == before[key]
         demo.control({"action": "start"})
         demo.tick()
-        assert demo.state()["fills"] == before["fills"] and len(demo.state()["quotes"]) == 2
+        second = demo.state()
+        assert second["fills"] == before["fills"] and len(second["quotes"]) == 2
+        metric, = second["metrics"]
+        assert metric["net_minor"] == 100
+        assert metric["return_bps"] == 1
+        assert metric["fees_minor"] == 100
+        assert metric["max_drawdown_bps"] == 1
         with pytest.raises(ValueError, match="CALLBACK_MISMATCH"):
             demo.redeliver(row["order_id"], b"{}")
         assert demo.state()["status"] == "REVIEW" and demo.state()["fills"] == before["fills"]
         assert demo.state()["valuation_invalid"] is False
-        assert demo.state()["metrics"] == before["metrics"]
+        assert demo.state()["metrics"] == second["metrics"]
 
 
 @pytest.mark.parametrize("cut", ["ready", "attempt", "confirmation"])
