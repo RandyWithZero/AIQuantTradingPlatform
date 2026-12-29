@@ -127,7 +127,7 @@ def test_http_stop_and_restart(tmp_path, reason):
         assert (fill["route"], fill["qty"], fill["price_minor"], fill["fee_minor"]) == ("US-S", 10, 1000, 100)
         assert dict(currency="USD", shares=10, cash_minor=989900, reserved_minor=0) in stopped["accounts"]
         count = len(stopped["quotes"])
-        assert (1 <= count <= 3) if reason == "STOP" else (count == 4)
+        assert count in ((1, 2, 3) if reason == "STOP" else (4,))
         assert stopped["quotes"] == [
             dict(route="US-S", at=f"2026-03-09T13:30:0{i}.000Z", price_minor=price)
             for i, price in enumerate((1000, 1020, 990, 950)[:count])
@@ -154,8 +154,10 @@ def test_http_stop_before_opening(tmp_path):
         stopped = exchange({"action": "stop"})
         assert stopped["stop_reason"] == "STOP"
         assert not any(stopped[k] for k in ("orders", "fills", "quotes", "metrics"))
-        assert all(a["reserved_minor"] == a["shares"] == 0 and a["cash_minor"] == 1000000
-                   for a in stopped["accounts"])
+        assert stopped["accounts"] == [
+            dict(currency=code, cash_minor=1000000, reserved_minor=0, shares=0)
+            for code in ("USD", "HKD")
+        ]
         check_fence(stopped)
     durable(path, stopped)
 
