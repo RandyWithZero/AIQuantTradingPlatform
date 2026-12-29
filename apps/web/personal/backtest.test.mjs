@@ -24,12 +24,11 @@ test('format the two replay rows without FX or a second fee deduction',() => {
 })
 
 test('closed loss, no close and missing valuation have distinct cells',() => {
-  const loss = {...us,net_minor:-4,return_bps:0,win_rate_bps:0}
+  const loss = {...us,net_minor:-4,return_bps:0,max_drawdown_bps:3,win_rate_bps:0}
   const empty = {...hk,net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,closed_trades:0,win_rate_bps:null}
   const sent = {'US-S':{qty:1,min_move_bps:0},'HK-S':{qty:100,min_move_bps:102}}
   const rows = resultRows({...result,config:sent,metrics:[loss,empty]},sent)
-  assert.deepEqual(rows[0].slice(6),[1,'0.00%'])
-  assert.equal(rows[0][2],'−0.04')
+  assert.deepEqual(rows[0],['US-S','USD','−0.04','0.00%','2.00','0.03%',1,'0.00%'])
   assert.deepEqual(rows[1].slice(2),['0.00','0.00%','0.00','0.00%',0,''])
   const late = {...empty,net_minor:null,return_bps:null,max_drawdown_bps:null,fees_minor:100}
   assert.deepEqual(resultRows({...result,metrics:[us,late]},config)[1].slice(2),['—','—','1.00','—',0,''])
