@@ -1095,6 +1095,14 @@ test('the first quote locks the market, but a rejected buy does not cap the stop
     return frames.shift()
   },state => {latest=state})
   await desk.update()
+  const oddLot = {...empty.config,route:'HK-S'}
+  assert.equal(oddLot.qty,10)
+  assert.equal(canApplyConfig(latest.data,oddLot),false)
+  await desk.update({action:'configure',config:oddLot})
+  assert.deepEqual(calls,[undefined])
+  assert.equal(latest.data,empty)
+  assert.equal(oddLot.qty,10)
+  assert.ok(canApplyConfig(latest.data,{...oddLot,qty:100}))
   assert.ok(canApplyConfig(latest.data,other))
   const quoteOnly = {...empty,quotes:opening.quotes}
   assert.equal(canApplyConfig(quoteOnly,other),false)

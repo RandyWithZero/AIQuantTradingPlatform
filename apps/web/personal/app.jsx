@@ -32,8 +32,8 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
     }}
   }
   const lot = form.route === 'HK-S' ? 100 : 1
+  const invalidLot = !Number.isInteger(form.qty) || form.qty < lot || form.qty % lot !== 0
   const numbers = [
-    ['qty',t('orderSize')+' · '+t('lot')+' '+lot,MAX_CONFIG_INTEGER],
     ['max_shares',t('positionLimit'),MAX_CONFIG_INTEGER],
     ['max_order_minor',t('orderCap')+' · '+currency[form.route],MAX_CONFIG_INTEGER],
     ['stop_loss_bps',t('stopLoss'),stopCap ?? 10000],
@@ -56,9 +56,15 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
           <option value="US-S">{t('usStocks')} · USD</option>
           <option value="HK-S">{t('hkStocks')} · HKD</option>
         </select></label>
+        <div>
+          <label htmlFor="order-size">{t('orderSize')} · {t('lot')} {lot}</label>
+          {invalidLot && <p id="order-lot-error" className="position-warning" role="status">{t('wholeShares')}</p>}
+          <input id="order-size" type="number" min={lot} step={lot} required max={MAX_CONFIG_INTEGER}
+            aria-describedby={invalidLot ? 'order-lot-error' : undefined}
+            aria-invalid={invalidLot || undefined} {...field('qty')}/>
+        </div>
         {numbers.map(([key,label,max]) => <label key={key}>{label}
-          <input type="number" min={key === 'min_move_bps' ? 0 : key === 'qty' ? lot : 1}
-            step={key === 'qty' ? lot : 1} required max={max}
+          <input type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
             aria-describedby={key === 'stop_loss_bps' && stopCap !== null ? 'stop-limit' : undefined}
             aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
             {...field(key)}/>

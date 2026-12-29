@@ -187,7 +187,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const stop = page.locator('button.stop')
   const menu = page.locator('.section-toggle')
   const links = page.locator('#desk-links a')
-  const draft = page.locator('.desk input[type=number]').first()
+  const draft = page.locator('.desk input[name="qty"]')
   const backtest = page.locator('#backtest input').first()
   const alert = page.locator('.state [role=alert]')
   const sellQuantity = en => page.getByRole('spinbutton',{name:en ? 'Shares to sell' : '卖出股数',exact:true})
@@ -392,14 +392,56 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   } else {
     // Before the first quote, discard must also restore the editable market.
     const market = page.locator('select[name="route"]')
-    const other = data.config.route === 'US-S' ? 'HK-S' : 'US-S'
-    await market.selectOption(other)
-    assert.equal(await market.inputValue(),other)
-    await page.getByRole('button',{name:'Discard changes and restore confirmed settings',exact:true}).click()
-    assert.equal(await market.inputValue(),data.config.route)
-    assert.equal(await draft.inputValue(),String(data.config.qty))
-    assert.equal(await backtest.inputValue(),'7')
-    assert.ok(await page.locator('.actions .primary').isEnabled())
+    const discard = page.getByRole('button',{name:/^(放弃修改，恢复已确认配置|Discard changes and restore confirmed settings)$/})
+    const apply = page.getByRole('button',{name:/^(应用配置|Apply settings)$/})
+    const hint = page.locator('#order-lot-error')
+    const lotText = {
+      'zh-CN':'请输入正整数股，港股须为 100 股的整数倍。',
+      en:'Use whole shares, in lots of 100 for Hong Kong.',
+    }
+    assert.equal(data.config.route,'US-S')
+    async function checkSize(route,qty,invalid,lang = 'en') {
+      assert.equal(await page.locator('html').getAttribute('lang'),lang)
+      assert.equal(await market.inputValue(),route)
+      assert.equal(await draft.inputValue(),qty)
+      assert.equal(await draft.getAttribute('aria-invalid'),invalid ? 'true' : null)
+      assert.equal(await draft.getAttribute('aria-describedby'),invalid ? 'order-lot-error' : null)
+      assert.equal(await hint.count(),invalid ? 1 : 0)
+      if (invalid) {
+        assert.ok(await hint.isVisible())
+        assert.equal(await hint.textContent(),lotText[lang])
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      }
+      const dirty = route !== data.config.route || qty !== String(data.config.qty)
+      assert.equal(await apply.isEnabled(),dirty && !invalid)
+      assert.equal(await discard.isEnabled(),dirty)
+      assert.equal(await page.locator('.actions .primary').isEnabled(),!dirty)
+      assert.equal(await backtest.inputValue(),'7')
+      assert.deepEqual(writes,[])
+      assert.deepEqual(faults,[])
+    }
+    await market.selectOption('HK-S')
+    await checkSize('HK-S','11',true)
+    await discard.click()
+    for (const width of widths) {
+      await page.setViewportSize({width,height:900})
+      await checkSize('US-S','10',false)
+      await market.selectOption('HK-S')
+      await checkSize('HK-S','10',true)
+      await draft.press('Enter')
+      for (const lang of ['zh-CN','en']) {
+        await page.locator('button[lang="'+lang+'"]').click()
+        await checkSize('HK-S','10',true,lang)
+      }
+      await discard.click()
+      await checkSize('US-S','10',false)
+      await market.selectOption('HK-S')
+      await checkSize('HK-S','10',true)
+      await draft.fill('100')
+      await checkSize('HK-S','100',false)
+      await discard.click()
+      await checkSize('US-S','10',false)
+    }
   }
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.intervals,1)
