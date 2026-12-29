@@ -1,0 +1,106 @@
+"""Local synthetic desk. One event loop serializes controls and order steps."""
+import argparse
+import json
+import time
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from .engine import Engine
+
+HOST = "127.0.0.1"
+PORT = 8765
+AUTHORITY = f"{HOST}:{PORT}"
+ORIGIN = f"http://{AUTHORITY}"
+DIST = Path(__file__).resolve().parents[2] / "apps/web/personal/dist"
+ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/app.css": ("app.css", "text/css")}
+
+
+def unique(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("DUPLICATE_KEY")
+    return value
+
+
+class Desk(BaseHTTPRequestHandler):
+    timeout = 2
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, value, mime="application/json"):
+        body = value if isinstance(value, bytes) else json.dumps(value, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _local(self):
+        return (self.headers.get_all("Host") == [AUTHORITY]
+                and self.headers.get_all("Origin", [ORIGIN]) == [ORIGIN]
+                and self.headers.get("Sec-Fetch-Site", "none") in ("same-origin", "none"))
+
+    def do_GET(self):
+        if not self._local():
+            return self._send(403, {})
+        if self.path == "/api/state":
+            return self._send(200, self.server.engine.state())
+        if self.path not in ASSETS:
+            return self._send(404, {})
+        name, mime = ASSETS[self.path]
+        return self._send(200, self.server.assets[name], mime)
+
+    def do_POST(self):
+        if not self._local() or self.headers.get("Origin") != ORIGIN:
+            return self._send(403, {})
+        if self.path != "/api/control":
+            return self._send(404, {})
+        try:
+            length, = self.headers.get_all("Content-Length", [])
+            if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers
+                    or not length.isdecimal() or not 0 < int(length) <= 4096):
+                return self._send(400, {})
+            raw = self.rfile.read(int(length))
+            if len(raw) != int(length):
+                return self._send(400, {})
+            command = json.loads(raw.decode(), object_pairs_hook=unique)
+            result = self.server.engine.control(command)
+        except (ValueError, RecursionError):
+            return self._send(400, {"error": "CONTROL_DENIED"})
+        return self._send(200, result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True, type=Path)
+    args = parser.parse_args()
+    assets = {name: (DIST / name).read_bytes() for name, _ in ASSETS.values()}
+    with HTTPServer((HOST, PORT), Desk) as server, closing(Engine(args.db)) as engine:
+        server.engine, server.assets = engine, assets
+        print(f"SIMULATOR/A  {ORIGIN}/", flush=True)
+        deadline = None
+        while True:
+            # Never catch up missed ticks. A confirmed pause/stop fences the next step.
+            if engine.state()["status"] != "RUNNING":
+                deadline = None
+            elif deadline is None:
+                deadline = time.monotonic() + 2
+            server.timeout = None if deadline is None else max(0, deadline - time.monotonic())
+            server.handle_request()
+            if deadline is not None and time.monotonic() >= deadline:
+                try:
+                    engine.tick()
+                except Exception:
+                    if engine.state()["status"] != "REVIEW":
+                        raise
+                deadline = None
+
+
+if __name__ == "__main__":
+    main()
