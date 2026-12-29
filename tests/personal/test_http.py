@@ -180,9 +180,13 @@ def test_http_offline_backtest_isolated(tmp_path):
         # A losing round trip has a real zero win rate. No round trip has no rate.
         mixed = {"US-S": {"qty": 1, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 102}}
         report = exchange(mixed, path=endpoint)
-        assert report["config"] == mixed
+        assert report["mode"] == "BACKTEST" and report["config"] == mixed
         us, hk = report["metrics"]
-        assert (us["currency"], us["closed_trades"], us["net_minor"], us["win_rate_bps"]) == ("USD", 1, -4, 0)
+        # At U4 the one-share loss is 10102 + 100 - 9900 = 302 cents, or 3.02 bp.
+        assert us == dict(strategy="trend-2-v1", route="US-S", currency="USD", net_minor=-4,
+                          return_bps=0, fees_minor=200, max_drawdown_bps=3, closed_trades=1, win_rate_bps=0)
+        assert all(type(us[key]) is int for key in (
+            "net_minor", "return_bps", "fees_minor", "max_drawdown_bps", "closed_trades", "win_rate_bps"))
         assert (hk["currency"], hk["closed_trades"], hk["win_rate_bps"]) == ("HKD", 0, None)
         assert all(hk[key] == 0 for key in ("fees_minor", "net_minor", "return_bps", "max_drawdown_bps"))
         assert exchange({"action": "start"}, path=endpoint, expected=400) == {"error": "INVALID_BACKTEST"}
