@@ -1,5 +1,5 @@
 import {confirmed,permitted,readState,stopReason,validConfig} from './state.mjs'
-import {exitProblem,exitResult,sharesHeld} from './exit.mjs'
+import {exitBasis,exitProblem,exitResult} from './exit.mjs'
 
 export async function request(command,signal) {
   if (location.origin !== 'http://127.0.0.1:8765') throw new Error('scope')
@@ -36,7 +36,7 @@ export function controller(send,paint) {
         if (exit_id !== data.exit_id || submitted.has(exit_id) || exitProblem(data,qty)) return
         command = {action:'exit',exit_id,qty}
         submitted.add(exit_id)
-        unresolved = {exit_id,qty,route:data.config.route,shares:sharesHeld(data)}
+        unresolved = {exit_id,qty,...exitBasis(data)}
       }
       action = command.action
       outcome = 'pending'

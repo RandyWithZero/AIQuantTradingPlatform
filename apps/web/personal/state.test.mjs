@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {controller} from './control.mjs'
-import {exitProblem,orderLabel,reasonLabel} from './exit.mjs'
+import {exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,confirmed,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = (_,cn) => cn
@@ -192,6 +192,8 @@ test('an exit requires explicit permission, a current decision and whole market 
   data.accounts[1].shares = 200
   assert.equal(exitProblem(data,99),'QUANTITY_INVALID')
   assert.equal(exitProblem(data,300),'INSUFFICIENT_SHARES')
+  assert.equal(exitProblem(data,100),'MISSING_FEES') // USD cannot stand in for HKD.
+  data.metrics.push({...data.metrics[0],currency:'HKD'})
   assert.equal(exitProblem(data,100),null)
   assert.equal(exitProblem(data,200),null)
   data.accounts[1].reserved_shares = 100
@@ -227,8 +229,11 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
   await desk.update(sell)
   assert.deepEqual(posts,[sell])
   assert.equal(latest.outcome,'filled')
+  assert.equal(latest.exitPending,false)
   for (const t of [zh,en]) {
     const {data} = latest
+    assert.equal(exitWarning(latest.exitPending,latest.outcome,t),null)
+    assert.equal(orderLabel(data.orders[1].status,t),t('Filled','已成交'))
     assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9938.72','0.00',6,0,'10.20'])
     assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−0.08','0.00%','2.00','—','0.01%','−0.68',0])
   }
@@ -242,6 +247,66 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
     const {data} = latest
     assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9997.00','0.00',0,0,'9.90'])
     assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−3.00','−0.03%','3.00','0.00%','0.03%','−3.00',1])
+  }
+})
+
+test('a sale needs net cash and cumulative fees on both the response and original-ID reread',async () => {
+  for (const lost of [false,true]) for (const change of [
+    (_,before) => {before.accounts[0].cash_minor++},
+    (_,before) => {before.metrics[0].fees_minor++},
+    d => {d.accounts[0].cash_minor = 989900}, // stale pre-sale cash
+    d => {d.accounts[0].cash_minor = 993972}, // gross proceeds without the fee
+    d => {d.metrics[0].fees_minor = 100},
+    d => {d.metrics[0].fees_minor = 300},
+    d => {d.metrics[0].strategy = 'other'},
+    d => {d.metrics[0].currency = 'HKD'},
+  ]) {
+    const before = pausedExit()
+    const bad = partialExit()
+    change(bad,before)
+    const frames = [before,bad]
+    const calls = []
+    let latest
+    const desk = controller(async command => {
+      calls.push(command ?? 'GET')
+      if (lost && command) throw new Error('unknown') // request maps 503 to unknown
+      return frames.shift()
+    },state => {latest=state})
+    await desk.update()
+    await desk.update(sell)
+    if (lost) {
+      assert.equal(latest.outcome,'unknown')
+      assert.equal(latest.exitPending,true)
+      await desk.update()
+    }
+    assert.equal(latest.outcome,'unknown')
+    assert.equal(latest.exitPending,true)
+    assert.equal(latest.data,null)
+    for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),
+      t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。'))
+    await desk.update(sell)
+    await desk.update({...sell,exit_id:'second'})
+    await desk.update({action:'start'})
+    assert.deepEqual(calls,lost ? ['GET',sell,'GET'] : ['GET',sell])
+    frames.push(partialExit())
+    await desk.update()
+    assert.deepEqual(calls,lost ? ['GET',sell,'GET','GET'] : ['GET',sell,'GET'])
+    // A wrong initial balance cannot be repaired by trusting the same receipt again.
+    if (before.accounts[0].cash_minor !== 989900 || before.metrics[0].fees_minor !== 100) {
+      assert.equal(latest.exitPending,true)
+      assert.equal(latest.data,null)
+      continue
+    }
+    assert.equal(latest.exitPending,false)
+    assert.equal(latest.outcome,'unknown') // A read does not acknowledge the original POST.
+    const {data} = latest
+    assert.deepEqual([data.accounts[0].cash_minor,data.accounts[0].shares,data.metrics[0].fees_minor],
+      [993872,6,200])
+    for (const t of [zh,en]) {
+      assert.equal(exitWarning(latest.exitPending,latest.outcome,t),null)
+      assert.equal(accountView(data.accounts[0],data,t).fields[0][1],'9938.72')
+      assert.equal(metricRow(data.metrics[0],t)[4],'2.00')
+    }
   }
 })
 
