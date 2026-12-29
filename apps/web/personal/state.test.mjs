@@ -454,17 +454,77 @@ test('missing sale receipt cannot resend, resume, or take credit for a different
   assert.deepEqual(sent,[sell])
 })
 
+function stopFrames(manual) {
+  const before = partialExit()
+  before.quotes.push({route:'US-S',at:'2026-03-09T13:30:02.000Z',price_minor:990})
+  Object.assign(before.metrics[0],{net_minor:-188,return_bps:-2,max_drawdown_bps:2})
+  const terminal = {...structuredClone(before),status:'STOPPED',stop_reason:manual ? 'STOP' : 'STOP_LOSS',
+    allowed_actions:[],exit_id:null}
+  if (!manual) {
+    terminal.quotes.push({route:'US-S',at:'2026-03-09T13:30:03.000Z',price_minor:950})
+    Object.assign(terminal.metrics[0],{net_minor:-428,return_bps:-4,max_drawdown_bps:4})
+  }
+  return {before,terminal}
+}
+
+for (const lost of [false,true]) {
+  const path = lost ? 'GET after 503' : 'direct response'
+  for (const [name,change] of Object.entries({
+    revaluationOnly:null,
+    missingCent:d => {d.accounts[0].cash_minor--},
+    wrongStrategy:d => {d.config.strategy = 'other'},
+    wrongMetricStrategy:d => {d.metrics[0].strategy = 'other'},
+    changedExecution:d => {d.fills[1].execution_id = 'replacement'},
+    changedFees:d => {d.metrics[0].fees_minor++},
+    changedPosition:d => {d.accounts[0].shares--},
+  })) {
+    test('STOP_LOSS without a matching exit / '+path+' / '+name,async () => {
+      const {before,terminal} = stopFrames(false)
+      const rest = {action:'exit',qty:6,exit_id:before.exit_id}
+      if (change) change(terminal)
+      assert.equal(terminal.orders.some(o => o.exit_id === rest.exit_id),false)
+      const calls = []
+      const frames = [before,terminal]
+      let latest
+      const desk = controller(async command => {
+        calls.push(command ?? 'GET')
+        if (command && lost) throw new Error('unknown')
+        return frames.shift()
+      },state => {latest=state})
+      await desk.update()
+      await desk.update(rest)
+      if (lost) {
+        assert.equal(latest.exitPending,true)
+        assert.equal(latest.outcome,'unknown')
+        await desk.update()
+      }
+      assert.equal(latest.exitPending,!!change)
+      assert.equal(latest.outcome,change || lost ? 'unknown' : 'halted')
+      for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),change ?
+        t('Sale unverified. Check orders and fills. Do not resubmit.','卖出未核实，请核对订单与成交，勿重发。') : null)
+      if (change) {
+        assert.equal(latest.data,null)
+      } else {
+        const {data} = latest
+        assert.equal(data.stop_reason,'STOP_LOSS')
+        for (const key of ['accounts','orders','fills']) assert.deepEqual(data[key],before[key])
+        const [m] = data.metrics
+        assert.deepEqual([m.strategy,m.currency,m.fees_minor,m.net_minor,m.return_bps,m.max_drawdown_bps],
+          ['demo','USD',200,-428,-4,4])
+        assert.equal(accountView(data.accounts[0],data,en).asOf,'2026-03-09T13:30:03.000Z')
+      }
+      await desk.update(rest)
+      await desk.update({...rest,exit_id:'third'})
+      await desk.update({action:'start'})
+      assert.equal(latest.exitPending,!!change)
+      assert.deepEqual(calls,lost ? ['GET',rest,'GET'] : ['GET',rest])
+    })
+  }
+}
+
 test('manual stop and stop-loss priority leave the unsold balance intact',async () => {
   for (const manual of [true,false]) {
-    const before = partialExit()
-    before.quotes.push({route:'US-S',at:'2026-03-09T13:30:02.000Z',price_minor:990})
-    Object.assign(before.metrics[0],{net_minor:-188,return_bps:-2,max_drawdown_bps:2})
-    const terminal = {...structuredClone(before),status:'STOPPED',stop_reason:manual ? 'STOP' : 'STOP_LOSS',
-      allowed_actions:[],exit_id:null}
-    if (!manual) {
-      terminal.quotes.push({route:'US-S',at:'2026-03-09T13:30:03.000Z',price_minor:950})
-      Object.assign(terminal.metrics[0],{net_minor:-428,return_bps:-4,max_drawdown_bps:4})
-    }
+    const {before,terminal} = stopFrames(manual)
     const sent = []
     let latest
     const desk = controller(async command => {
