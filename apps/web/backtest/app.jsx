@@ -95,7 +95,8 @@ function Market({report, route, name, currency, scenario, t}) {
   const current = market?.currency === currency &&
     JSON.stringify(market) === JSON.stringify(initial?.markets[route])
   const selected = current && market.scenarios?.[scenario]
-  const data = isDelisting(scenario) && !validSettlement(selected,route,scenario) ? null : selected
+  const data = isDelisting(scenario) && !validSettlement(selected,route,scenario,market?.scenarios?.original)
+    ? null : selected
   const missing = report && !Object.keys(initial.markets).length && !Object.keys(report.markets).length
     ? t('Not run') : t('Market data missing')
   return <section id={route} aria-labelledby={route+'-title'}>

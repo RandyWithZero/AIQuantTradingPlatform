@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 
 const file = name => new URL('../dist/backtest/' + name, import.meta.url)
 const names = ['index', 'empty', 'US-S', 'HK-S']
-const allowed = new Set([...names.map(n => n+'.html'), 'app.css', 'app.js'].map(n => file(n).href))
 const scenarios = {
   original: ['原始行情', 'Original'],
   corrected: ['提前修订', 'Before cutoff'],
@@ -186,9 +185,57 @@ async function check(page, name, report, scenario, en) {
   for (const summary of await page.locator('details[open] summary').all()) await summary.click()
 }
 
-async function suite(browser, width, name) {
-  const url = file(name+'.html')
-  const raw = readFileSync(url, 'utf8').split('<script id="report" type="application/json">')[1].split('</script>')[0]
+const embedded = html => html.split('<script id="report" type="application/json">')[1].split('</script>')[0]
+
+// Corrupt one cell before navigation, so the first read and every later read agree.
+function firstLoadCases() {
+  const dir = new URL('../dist/backtest-cases/', import.meta.url)
+  mkdirSync(dir)
+  for (const asset of ['app.js','app.css'])
+    writeFileSync(new URL(asset,dir), readFileSync(file(asset)), {flag:'wx'})
+  const html = readFileSync(file('index.html'), 'utf8')
+  const raw = embedded(html)
+  const cases = []
+  for (const [route,peer] of [['US-S','HK-S'],['HK-S','US-S']]) {
+    for (const book of ['strategy','hold']) {
+      for (const scenario of ['settled','unknown']) {
+        const data = JSON.parse(raw)
+        const leg = data.markets[route].scenarios[scenario][book]
+        const [cell,key] = scenario === 'settled' ? [leg,'net'] : [leg.points[2],'equity']
+        assert.match(cell[key], scenario === 'settled' ? /^-\d+\.\d\d$/ : /^[1-9]\d*\.\d\d$/)
+        cell[key] = '0.00'
+        const url = new URL([route,book,scenario].join('-')+'.html',dir)
+        const damaged = html.replace(raw, () => JSON.stringify(data).replaceAll('<','\\u003c'))
+        writeFileSync(url, damaged, {flag:'wx'})
+        assert.deepEqual(JSON.parse(embedded(readFileSync(url,'utf8'))), data)
+        cases.push({url,peer,scenario})
+      }
+    }
+  }
+  return cases
+}
+
+async function checkFirstLoad(page, report, {peer,scenario}) {
+  const click = name => page.getByRole('button', {name, exact:true}).click()
+  const other = scenario === 'settled' ? 'unknown' : 'settled'
+  await click(terminal[scenario][0])
+  await check(page, peer, report, scenario, false)
+  await click('English')
+  await check(page, peer, report, scenario, true)
+  await click(terminal[other][1])
+  await check(page, 'index', report, other, true)
+  await click(terminal[scenario][1])
+  await check(page, peer, report, scenario, true)
+  await click('简体中文')
+  await check(page, peer, report, scenario, false)
+  await click(scenarios.original[0])
+  await check(page, 'index', report, 'original', false)
+}
+
+async function suite(browser, width, name, fixture) {
+  const url = fixture?.url ?? file(name+'.html')
+  const allowed = new Set([url.href,new URL('app.css',url).href,new URL('app.js',url).href])
+  const raw = embedded(readFileSync(file(name+'.html'), 'utf8'))
   const report = JSON.parse(raw)
   assert.deepEqual(Object.keys(report.markets).sort(),
     name === 'index' ? ['HK-S','US-S'] : name === 'empty' ? [] : [name])
@@ -208,6 +255,13 @@ async function suite(browser, width, name) {
   await page.locator('h1').waitFor()
   const before = requests
   await check(page, name, report, 'original', false)
+  if (fixture) {
+    await checkFirstLoad(page, report, fixture)
+    assert.equal(requests, before)
+    await context.close()
+    assert.deepEqual(errors, [])
+    return
+  }
   await button('English').click()
   await check(page, name, report, 'original', true)
   assert.equal(requests, before)
@@ -257,6 +311,7 @@ async function suite(browser, width, name) {
 }
 
 assert.ok(process.env.CHROME_PATH)
+const cases = firstLoadCases()
 const browser = await chromium.launch({
   executablePath:process.env.CHROME_PATH,
   env:{HOME:process.env.HOME, PATH:process.env.PATH, LD_LIBRARY_PATH:process.env.CHROME_LIBS || ''},
@@ -264,9 +319,15 @@ const browser = await chromium.launch({
 let failed = false
 try {
   assert.equal(browser.version(), '149.0.7827.55')
-  for (const width of [1280, 360, 320]) for (const name of names) {
-    await suite(browser, width, name)
-    console.log('checked', width, name)
+  for (const width of [1280, 360, 320]) {
+    for (const name of names) {
+      await suite(browser, width, name)
+      console.log('checked', width, name)
+    }
+    for (const fixture of cases) {
+      await suite(browser, width, 'index', fixture)
+      console.log('checked', width, fixture.url.pathname.split('/').pop())
+    }
   }
 } catch (error) {
   failed = true

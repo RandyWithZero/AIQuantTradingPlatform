@@ -75,15 +75,24 @@ def market(route):
         events = tape + extra
         # Redeliver the buy quote twice, as in the upstream resume example.
         recovered = resume(route, saved, (tape[2], *events[2:]))
-        if recovered != replay(route, events):
+        continuous = replay(route, events)
+        if recovered != continuous:
             raise ValueError(f"{route}/{key}: continuation differs from continuous replay")
+        held = replay(route, events, benchmark=True)
         decision = recovered.points[3]
         scenarios[key] = {
             "available": utc(extra[0].available) if extra else None,
             "basis": [bar.id for bar in decision.basis],
             "strategy": project(recovered),
-            "hold": project(replay(route, events, benchmark=True)),
+            "hold": project(held),
         }
+        if key == "original":
+            # Independent of the delisting records, including their two recovery paths.
+            scenarios[key]["prefix"] = {
+                book: [dict(id=p.event, at=utc(p.at), equity=money(p.equity), cash=money(p.cash),
+                            shares=p.shares, fees=money(p.fees)) for p in run.points[:3]]
+                for book, run in (("strategy", continuous), ("hold", held))
+            }
     terminal = delisting.market(route)
     if terminal["currency"] != MARKETS[route].currency:
         raise ValueError(f"{route}: inconsistent settlement currency")

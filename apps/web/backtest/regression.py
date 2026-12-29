@@ -89,6 +89,10 @@ class ReportTests(unittest.TestCase):
                         self.assertEqual(run, resumed)
                         original = replay(route, sample(route), benchmark=benchmark)
                         self.assertEqual(run.points[:3], original.points[:3])
+                        self.assertEqual(market["scenarios"]["original"]["prefix"][book], [
+                            dict(id=p.event, at=utc(p.at), equity=money(p.equity), cash=money(p.cash),
+                                 shares=p.shares, fees=money(p.fees)) for p in original.points[:3]
+                        ])
                         self.assertEqual(run.trades, [run.points[2].trade])
                         self.assertEqual((leg["book"], leg["quantity"], leg["buyPrice"], leg["fees"]),
                                          (book, size, money(run.trades[0].price), "1.00"))
