@@ -1,7 +1,8 @@
 // One authorized run against an already running, isolated personal demo.
-// Never start a service, substitute a response or retry a control here.
+// Only BROKER_REPORTS_SYNTHETIC replaces reports. Never start a service or retry a control.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
+import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {exerciseBacktest} from './backtest.browser.mjs'
@@ -9,18 +10,23 @@ import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
 
-const [route,reason,reopen] = process.argv.slice(2)
+const [route,reason,argument] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
-const reports = route === 'BROKER_REPORTS'
+const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
+const reports = route === 'BROKER_REPORTS' || synthetic
+const shots = route === 'BROKER_REPORTS' && reason === '--screenshots' ? argument : null
+const reopen = reports ? undefined : argument
 const exiting = reason === 'EXIT'
 const buyLimit = reason === 'BUY_LIMIT'
-if (offline || reports) assert.equal(process.argv.length,3)
+if (shots) assert.equal(process.argv.length,5)
+else if (offline || reports) assert.equal(process.argv.length,3)
 else {
   assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
   if (exiting || buyLimit) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
+if (shots) mkdirSync(shots,{mode:0o700})
 const origin = 'http://127.0.0.1:8765'
 const manual = reason === 'STOP'
 const us = route === 'US-S'
@@ -108,16 +114,25 @@ async function exercise(page) {
   }
   const poll = action => read('/api/state',action)
   const press = name => read('/api/control',() => page.getByRole('button',{name,exact:true}).click())
+  let exerciseSynthetic
+  if (synthetic) {
+    const {installReportCases} = await import('./broker-reports.synthetic.mjs')
+    exerciseSynthetic = await installReportCases(page,origin)
+  }
   let data = await poll(() => page.goto(origin))
   if (reports) {
+    function checkTraffic(reads) {
+      assert.equal(reportReads,reads)
+      assert.deepEqual(writes,[])
+      assert.deepEqual(faults,[])
+    }
     assert.equal(data.status,'PAUSED')
     for (const key of ['orders','quotes','fills','metrics']) assert.deepEqual(data[key],[])
-    assert.equal(reportReads,0)
-    await exerciseReports(page,origin)
+    checkTraffic(0)
+    if (synthetic) await exerciseSynthetic(checkTraffic)
+    else await exerciseReports(page,origin,shots)
     assert.deepEqual(await poll(),data)
-    assert.equal(reportReads,1)
-    assert.deepEqual(writes,[])
-    assert.deepEqual(faults,[])
+    checkTraffic(synthetic ? 6 : 1)
     return
   }
   if (offline) {
@@ -205,7 +220,8 @@ try {
 } finally {
   await browser.close()
 }
-if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
+if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
+else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (exiting) console.log(route,'EXIT · 2 sales')
