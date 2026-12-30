@@ -42,12 +42,12 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_strategy_repla
 
 ## 两来源合成回报
 
-在工作台选择「合成回报」→「读取样本」。同源无参 `GET /api/broker-reports` 一次返回 [IBKR 和 TIGER 两套本地固定样本](broker_reports.md#工作台只读字段)。页面切源、换语只使用本次结果。请求不接受来源选择或上传。读取或转换失败返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`，页面清除两份旧值。期权仅列合约条款和张数，交易保持禁用。回报独立于模拟账户、费用和策略盈亏。
+在工作台选择「合成回报」→「读取样本」。同源无参 `GET /api/broker-reports` 一次返回 [IBKR 和 TIGER 两套本地固定样本](broker_reports.md#工作台只读字段)。四份股票回报须全部核符原委托，逐行返回核对状态、每股原限价和成交价。页面切源、换语只使用本次结果。请求不接受来源选择或上传。读取、转换或核对失败返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`，页面清除两份旧值。期权只读，交易保持禁用。回报独立于模拟账户、费用和策略盈亏。
 
-获准后从仓库根串行运行以下专项。首项在已有持仓的临时回环服务上核读口失败、当前引擎连接的 SQL 与交易入口调用。第二项独占 8765，启动 API 子进程，在暂停新库核实两来源各六行，独立只读连接复核订单、账头、流水和提交变化。自动步进与常规状态轮询另计。双语宽窄屏步骤见[页面说明](../../apps/web/personal/README.md#合成券商回报)。
+获准后从仓库根串行运行以下专项。第一项核独立计划的取得顺序和四次收件。第二项在已有持仓的临时回环服务上核错绑、越限、恢复、当前引擎连接的 SQL 与交易入口调用。第三项独占 8765，启动 API 子进程，在暂停新库核实两来源各六行，独立只读连接复核订单、账头、流水和提交变化。自动步进与常规状态轮询另计。双语宽窄屏步骤见[页面说明](../../apps/web/personal/README.md#合成券商回报)。
 
 ```sh
-python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_broker_reports_fail_closed tests/personal/test_http.py::test_http_broker_reports_isolated
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_broker_reports_plan_before_packets tests/personal/test_demo.py::test_broker_reports_fail_closed tests/personal/test_http.py::test_http_broker_reports_isolated
 ```
 
 ## 美港期权只读回放

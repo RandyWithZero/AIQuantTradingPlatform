@@ -309,9 +309,11 @@ def test_http_broker_reports_isolated(tmp_path):
     endpoint = "/api/broker-reports"
     stocks = [
         dict(contract_id="US-S", instrument_id="SYNTH", currency="USD",
-             filled_shares=10, position_shares=17, fee_minor=125),
+             filled_shares=10, position_shares=17, fee_minor=125,
+             match_status="MATCHED", limit_minor=1001, fill_price_minor=1000),
         dict(contract_id="HK-S", instrument_id="HK_SYNTH", currency="HKD",
-             filled_shares=200, position_shares=300, fee_minor=230),
+             filled_shares=200, position_shares=300, fee_minor=230,
+             match_status="MATCHED", limit_minor=2005, fill_price_minor=2000),
     ]
     options = [
         dict(contract_id=route, instrument_id=instrument, currency=currency, contracts=qty,

@@ -707,13 +707,84 @@ def test_bilingual_desk_contract(tmp_path):
         assert exchange("POST", "/api/control", dict(action="start"))[0] == 400
 
 
+def test_broker_reports_plan_before_packets(monkeypatch):
+    from backend.personal import broker_view
+
+    expected = [(s, r) for s in ("IBKR", "TIGER") for r in ("US-S", "HK-S")]
+    build_plan = broker_view._stock_plan
+    sample = broker_view.example
+    receive = broker_view.StockReports.receive
+    originals = {}
+    accepted = []
+
+    def plan():
+        assert not originals
+        originals.update(build_plan())
+        assert set(originals) == set(expected)
+        return originals.copy()
+
+    def changed_sample(route):
+        assert set(originals) == set(expected)
+        row = sample(route)
+        if route in ("US-S", "HK-S"):
+            row["price_minor"] -= row["binding"]["tick_minor"]
+        return row
+
+    def observe(reports, source, raw, *, original):
+        route = json.loads(raw)["contract_id"]
+        assert original is originals[source, route]
+        result = receive(reports, source, raw, original=original)
+        assert result is not None
+        accepted.append((reports, source, route))
+        return result
+
+    monkeypatch.setattr(broker_view, "_stock_plan", plan)
+    monkeypatch.setattr(broker_view, "example", changed_sample)
+    monkeypatch.setattr(broker_view.StockReports, "receive", observe)
+    groups = broker_view.broker_reports()["sources"]
+    assert [(s, r) for _, s, r in accepted] == expected
+    assert all(receiver is accepted[0][0] for receiver, _, _ in accepted)
+    assert [group["source"] for group in groups] == ["IBKR", "TIGER"]
+    for group in groups:
+        assert [(row["contract_id"], row["match_status"], row["limit_minor"], row["fill_price_minor"])
+                for row in group["stocks"]] == [
+                    ("US-S", "MATCHED", 1001, 999), ("HK-S", "MATCHED", 2005, 1995)]
+
+
 def test_broker_reports_fail_closed(tmp_path, monkeypatch):
     from backend.personal import broker_view
 
     endpoint = "/api/broker-reports"
     unavailable = (503, {"error": "BROKER_REPORTS_UNAVAILABLE"})
     convert = broker_view.convert_option
+    stock_packet = broker_view._stock_packet
+    load = broker_view.broker_reports
+    failures = []
     seen = []
+
+    def observe_read():
+        try:
+            return load()
+        except ValueError as exc:
+            failures.append(str(exc.__cause__))
+            raise
+
+    def wrong_order(source, route, position, fee):
+        raw = stock_packet(source, route, position, fee)
+        if (source, route) != ("IBKR", "US-S"):
+            return raw
+        packet = json.loads(raw)
+        # Internally consistent. Only the independent original can reject this ID.
+        packet["orderId"] = packet["execution"]["orderId"] = "OTHER"
+        return engine.encode(packet)
+
+    def over_limit(source, route, position, fee):
+        raw = stock_packet(source, route, position, fee)
+        if (source, route) != ("TIGER", "HK-S"):
+            return raw
+        packet = json.loads(raw)
+        packet["trade"]["price_minor"] = 2010  # Valid tick, one above the original limit.
+        return engine.encode(packet)
 
     def wrong_currency(source, raw, *, route, context):
         seen.append((source, route))
@@ -735,13 +806,19 @@ def test_broker_reports_fail_closed(tmp_path, monkeypatch):
             calls = [stack.enter_context(patch.object(obj, name, autospec=True, side_effect=getattr(obj, name)))
                      for obj, name in ((broker.Source, "submit"), (broker.Source, "match"),
                                        (engine.exits, "execute"), (engine.book, "post"))]
-            read = stack.enter_context(patch.object(broker_view, "broker_reports", wraps=broker_view.broker_reports))
+            read = stack.enter_context(patch.object(broker_view, "broker_reports", wraps=observe_read))
             assert exchange("GET", endpoint, origin="null") == (403, {})
             assert exchange("GET", endpoint, {"source": "IBKR"}) == (400, {})
             read.assert_not_called()
             status, reports = exchange("GET", endpoint)
             assert status == 200 and [s["source"] for s in reports["sources"]] == ["IBKR", "TIGER"]
             read.assert_called_once_with()
+            for fault in (wrong_order, over_limit):
+                with monkeypatch.context() as broken:
+                    broken.setattr(broker_view, "_stock_packet", fault)
+                    assert exchange("GET", endpoint) == unavailable
+                assert exchange("GET", endpoint) == (200, reports)
+            assert failures == ["ORIGINAL_MISMATCH", "LIMIT_VIOLATION"]
             with monkeypatch.context() as broken:
                 broken.setattr(broker_view, "convert_option", wrong_currency)
                 assert exchange("GET", endpoint) == unavailable
@@ -749,7 +826,7 @@ def test_broker_reports_fail_closed(tmp_path, monkeypatch):
             with monkeypatch.context() as missing:
                 missing.setattr(broker_view, "_OPTION_PLAN", tmp_path / "absent.json")
                 assert exchange("GET", endpoint) == unavailable
-            assert read.call_count == 3
+            assert read.call_count == 7
             for call in calls:
                 call.assert_not_called()
         assert statements == []
