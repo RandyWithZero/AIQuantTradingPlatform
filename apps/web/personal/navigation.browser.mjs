@@ -128,7 +128,7 @@ async function checkPerformance(page,en,invalid = false) {
 export function observePolling() {
   const schedule = window.setInterval.bind(window)
   const send = window.fetch.bind(window)
-  const stats = window.navReads = {armed:false,intervals:0,reads:0,extra:0}
+  const stats = window.navReads = {armed:false,intervals:0,reads:0,extra:0,fetches:0}
   let inTick = false
   window.setInterval = (fn,delay,...args) => {
     if (delay !== 2000) return schedule(fn,delay,...args)
@@ -139,6 +139,7 @@ export function observePolling() {
     },delay,...args)
   }
   window.fetch = (url,options) => {
+    stats.fetches++
     if (url === '/api/state') {
       stats.reads++
       if (stats.armed && !inTick) stats.extra++
@@ -153,6 +154,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const writes = []
   const assets = new Set(['/','/app.css','/app.js'].map(path => origin+path))
   const sample = synthetic && pausedPurchase()
+  const running = synthetic && {...sample,status:'RUNNING',allowed_actions:['pause','stop']}
   let reads = 0
   let stateReply = sample
   let allowSetup = false
@@ -166,6 +168,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       if (url === origin+'/api/state') {
         reads++
         if (!synthetic) return route.continue()
+        if (!stateReply) return route.fulfill({status:503})
         return route.fulfill({json:stateReply})
       }
     }
@@ -194,6 +197,17 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const draft = page.locator('.desk input[name="qty"]')
   const backtest = page.locator('#backtest input').first()
   const alert = page.locator('.state [role=alert]')
+  const leave = page.locator('.state #leave-running')
+  const verify = page.locator('.state #verify-run')
+  async function checkVerification(en,connected) {
+    assert.ok(await verify.isVisible())
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert.equal(await verify.textContent(),connected ?
+      (en ? 'Action unverified. The simulation may still be running. Check the latest status.' :
+        '操作回执未核实，模拟可能仍在运行。请核对最新状态。') :
+      (en ? 'The simulation may still be running. Check its status when updates resume.' :
+        '模拟可能仍在运行。恢复更新后，请核实当前状态。'))
+  }
   const sellQuantity = en => page.getByRole('spinbutton',{name:en ? 'Shares to sell' : '卖出股数',exact:true})
   async function checkLocked(en) {
     const input = sellQuantity(en)
@@ -210,6 +224,41 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   assert.equal(assets.size,0)
   await page.evaluate(() => { window.navReads.armed = true })
   if (synthetic) {
+    // Only natural polls change the state. No control has been submitted yet.
+    await page.setViewportSize({width:320,height:900})
+    stateReply = running
+    await leave.waitFor()
+    for (const en of [false,true]) {
+      if (en) await page.locator('button[lang="en"]').click()
+      assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+(en ? 'Running' : '自动运行中'))
+      assert.equal(await leave.textContent(),en ?
+        'Leaving or closing this page will not pause the simulation. To pause, select Pause and wait for confirmation.' :
+        '离开或关闭页面不会暂停模拟。如需暂停，请先点“暂停”并确认回执。')
+      assert.equal(await verify.count(),0)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      assert.ok(await page.getByRole('button',{name:en ? 'Pause' : '暂停',exact:true}).isEnabled())
+      assert.ok(await stop.isEnabled())
+      await checkStop()
+    }
+    stateReply = null
+    await verify.waitFor()
+    assert.equal(await leave.count(),0)
+    assert.ok(await stop.isDisabled())
+    await checkVerification(true,false)
+    await page.locator('button[lang="zh-CN"]').click()
+    await checkVerification(false,false)
+    stateReply = sample
+    await page.locator('.state strong').filter({hasText:'已暂停'}).waitFor()
+    for (const lang of ['en','zh-CN']) {
+      await page.locator('button[lang="'+lang+'"]').click()
+      assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+(lang === 'en' ? 'Paused' : '已暂停'))
+      assert.equal(await verify.count(),0)
+      assert.equal(await leave.count(),0)
+      assert.ok(await stop.isEnabled())
+      await checkStop()
+    }
+    assert.deepEqual(writes,[])
+    assert.deepEqual(faults,[])
     assert.ok(data.allowed_actions.includes('exit'))
     const input = sellQuantity(false)
     assert.ok(await input.isEnabled())
@@ -276,6 +325,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await page.locator('button[lang="'+lang+'"]').click()
       assert.equal(await page.locator('html').getAttribute('lang'),lang)
       assert.equal(await page.evaluate(() => localStorage.getItem('quantlab.language')),lang)
+      if (synthetic) await checkVerification(en,true)
       await preserved(en)
       if (!en) await press('Tab')
       await press('Tab')
@@ -355,6 +405,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   if (synthetic) {
     async function cleared(en) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
+      await checkVerification(en,false)
+      assert.equal(await leave.count(),0)
       assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,input,.metric-change,#opening-rule,#opening-decision').count(),0)
       assert.doesNotMatch(await page.locator('main').textContent(),/FUTURE_FILLED|UNRESOLVED_ATTEMPT|15:00:00\.123/)
       assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
@@ -372,6 +424,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     stateReply = {...sample,exit_id:'nav-next'}
     await poll()
     await page.getByText('nav-fill',{exact:true}).waitFor()
+    await checkVerification(false,true)
     assert.ok(await draft.isDisabled())
     await checkLocked(false)
     assert.ok(await stop.isEnabled())
@@ -415,11 +468,21 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await cleared(true)
     await page.locator('button[lang="zh-CN"]').click()
     await cleared(false)
-    stateReply = sample
+    stateReply = running
     await poll()
     await checkFirstFrame(page,sample,'US-S',false,'FILLED',101)
-    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    await leave.waitFor()
+    await checkVerification(false,true)
+    assert.ok(await stop.isEnabled())
+    await checkStop()
+    // Record starts in the same turn as pagehide, independent of network event delivery.
+    const beforeHide = await page.evaluate(() => {
+      const before = window.navReads.fetches
+      window.dispatchEvent(new Event('pagehide'))
+      return before
+    })
     await cleared(false)
+    assert.equal(await page.evaluate(() => window.navReads.fetches),beforeHide)
   } else {
     // Before the first quote, discard must also restore the editable market.
     const market = page.locator('select[name="route"]')
@@ -485,6 +548,13 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.intervals,1)
   assert.equal(stats.extra,0)
+  if (synthetic) {
+    assert.equal(stats.fetches,stats.reads+1) // Only the intercepted sale besides polling.
+    const onClose = []
+    page.on('request',request => onClose.push(request.method()))
+    await page.close()
+    assert.deepEqual(onClose,[])
+  }
   assert.equal(reads,stats.reads)
   assert.equal(writes.length,synthetic ? 1 : 0)
   assert.deepEqual(faults,[])

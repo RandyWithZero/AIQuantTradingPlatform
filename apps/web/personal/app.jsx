@@ -166,6 +166,9 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
         <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{t('start')}</button>
         <button disabled={!can('pause')} onClick={() => run('pause')}>{t('pause')}</button>
       </div>
+      {data?.status === 'RUNNING' && <p id="leave-running" role="status">{t('leaveRunning')}</p>}
+      {(!data || outcome === 'unknown') &&
+        <p id="verify-run" role="status">{data ? t('verifyAfterAction') : t('verifyOnReturn')}</p>}
       {readFailure && <p role="status">{readFailure}</p>}
       {receipt && <p role="status">{receipt}</p>}
       {notice && <p role="status">{notice}</p>}
