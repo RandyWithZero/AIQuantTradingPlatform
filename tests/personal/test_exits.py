@@ -82,6 +82,10 @@ def test_split_exit(tmp_path, route, qty, part, ccy, first_price, last_price, ca
         original_file = path.stat()
         history = demo._load()["orders"]
         assert len(history) == 4 and done["logs"][-1]["code"] == "EXIT_FILLED"
+        assert (history[-1]["side"], history[-1]["status"]) == ("SELL", "FILLED")
+        assert refused["exit_id"] and refused["exit_id"] == history[-1]["exit_id"]
+        assert isinstance(done["exit_id"], str) and done["exit_id"]
+        assert all(done["exit_id"] != row.get("exit_id") for row in history)
 
     with ExitStack() as session:
         # Recovery runs inside __init__. Count even a caught attempt, leaving history verification intact.
