@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import {reportPanel} from './broker-reports.browser.mjs'
 
 function reports() {
-  function stock(contract_id,instrument_id,currency,filled_shares,position_shares,fee_minor) {
-    return {contract_id,instrument_id,currency,filled_shares,position_shares,fee_minor}
+  function stock(contract_id,instrument_id,currency,limit_minor,fill_price_minor,filled_shares,position_shares,fee_minor) {
+    return {contract_id,instrument_id,currency,match_status:'MATCHED',limit_minor,fill_price_minor,
+      filled_shares,position_shares,fee_minor}
   }
   function option(contract_id,instrument_id,currency,contracts,multiplier,shares_per_contract,deliverable_shares) {
     return {contract_id,instrument_id,currency,contracts,multiplier,shares_per_contract,deliverable_shares,
@@ -12,8 +13,8 @@ function reports() {
   }
   return {synthetic:true,connected:false,live_enabled:false,allow_options:false,sources:[
     {source:'IBKR',stocks:[
-      stock('US-S','SYNTH','USD',10,17,125),
-      stock('HK-S','HK_SYNTH','HKD',200,300,230),
+      stock('US-S','SYNTH','USD',1001,1000,10,17,125),
+      stock('HK-S','HK_SYNTH','HKD',2005,2000,200,300,230),
     ],options:[
       option('US-C','SYNTH-C10','USD',1,100,100,100),
       option('US-P','SYNTH-P12A','USD',3,37,75,225),
@@ -21,8 +22,8 @@ function reports() {
       option('HK-P','HK_SYNTH-P18A','HKD',3,40,60,180),
     ]},
     {source:'TIGER',stocks:[
-      stock('US-S','SYNTH','USD',12,19,137),
-      stock('HK-S','HK_SYNTH','HKD',300,400,345),
+      stock('US-S','SYNTH','USD',1012,1009,12,19,137),
+      stock('HK-S','HK_SYNTH','HKD',2030,2015,300,400,345),
     ],options:[
       option('US-C','SYNTH-C10','USD',2,100,100,200),
       option('US-P','SYNTH-P12A','USD',4,37,75,300),
@@ -77,16 +78,7 @@ export async function installReportCases(page,origin) {
       checkTraffic(reads)
     }
 
-    const missing = reports()
-    delete missing.sources[1].options[3].shares_per_contract
-    const wrongCurrency = reports()
-    wrongCurrency.sources[0].stocks[0].currency = 'HKD'
-    for (const [selected,bad,status] of [
-      ['IBKR',missing,200],
-      ['TIGER',wrongCurrency,200],
-      ['IBKR',{error:'BROKER_REPORTS_UNAVAILABLE'},503],
-    ]) {
-      // Re-establish both valid tables before each single fault.
+    async function restore(selected) {
       const other = selected === 'IBKR' ? 'TIGER' : 'IBKR'
       await reply(reports())
       await visible(selected,false)
@@ -98,7 +90,32 @@ export async function installReportCases(page,origin) {
       await visible(selected,true)
       await language('zh-CN')
       await visible(selected,false)
+    }
 
+    const missing = reports()
+    delete missing.sources[1].options[3].shares_per_contract
+    const wrongCurrency = reports()
+    wrongCurrency.sources[0].stocks[0].currency = 'HKD'
+    const misbound = reports()
+    misbound.sources[1].stocks[0].instrument_id = 'HK_SYNTH'
+    const usOver = reports()
+    usOver.sources[0].stocks[0].fill_price_minor = 1002
+    const hkOver = reports()
+    hkOver.sources[1].stocks[1].fill_price_minor = 2035
+    const unmatched = reports()
+    unmatched.sources[0].stocks[1].match_status = 'UNMATCHED'
+    await restore('IBKR')
+    for (const [selected,bad,status] of [
+      ['IBKR',missing,200],
+      ['TIGER',wrongCurrency,200],
+      ['IBKR',misbound,200],
+      ['TIGER',usOver,200],
+      ['IBKR',hkOver,200],
+      ['TIGER',unmatched,200],
+      ['IBKR',{error:'BROKER_REPORTS_UNAVAILABLE'},503],
+    ]) {
+      const other = selected === 'IBKR' ? 'TIGER' : 'IBKR'
+      await visible(selected,false)
       await reply(bad,status)
       await cleared(selected,false)
       await click(other)
@@ -111,6 +128,7 @@ export async function installReportCases(page,origin) {
       await cleared(other,true)
       await language('zh-CN')
       await cleared(other,false)
+      await restore(other)
     }
   }
 }
