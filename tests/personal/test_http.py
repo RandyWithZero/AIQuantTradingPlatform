@@ -246,7 +246,8 @@ def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash,
 @pytest.mark.parametrize("reason", ["STOP", "STOP_LOSS"])
 def test_http_stop_and_restart(tmp_path, reason):
     path = tmp_path / "desk.sqlite3"
-    with service(path):
+    with service(path, "new"):
+        original_file = path.stat()
         assert exchange(path="/", expected=404) == {}
         initial = exchange()
         assert initial["status"] == "PAUSED" and not initial["orders"]
@@ -272,19 +273,25 @@ def test_http_stop_and_restart(tmp_path, reason):
         assert metric["net_minor"] == 10 * stopped["quotes"][-1]["price_minor"] - 10100
         evidence = durable(path, stopped)
         check_fence(stopped)
+
+    # The first writer has exited. Check its file and postings before recovery.
+    assert samestat(original_file, path.stat())
     assert durable(path, stopped) == evidence
-    with service(path):
+    with service(path, "existing"):
+        assert samestat(original_file, path.stat())
         reopened = exchange()
         assert reopened["logs"][-1]["code"] == "RECONCILED"
         assert dict(reopened, logs=reopened["logs"][:-1]) == stopped
+        assert durable(path, reopened) == evidence
         check_fence(reopened)
+    assert samestat(original_file, path.stat())
     assert durable(path, reopened) == evidence
 
 
 def test_http_stop_before_opening(tmp_path):
     # The one-order cap cannot explain zero orders when the first BUY is still due.
     path = tmp_path / "before.sqlite3"
-    with service(path):
+    with service(path, "new"):
         assert exchange({"action": "start"})["status"] == "RUNNING"
         stopped = exchange({"action": "stop"})
         assert stopped["stop_reason"] == "STOP"
@@ -340,7 +347,7 @@ def test_http_offline_backtest_isolated(tmp_path):
     path = tmp_path / "separate.sqlite3"
     endpoint = "/api/backtest"
     config = {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
-    with service(path), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+    with service(path, "new"), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
         before = exchange()
         assert before["status"] == "PAUSED"
         version = observer.execute("PRAGMA data_version").fetchone()
