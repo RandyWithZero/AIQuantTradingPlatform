@@ -1,11 +1,14 @@
 """Synthetic explicit reductions only. One original account per scenario."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
+from os.path import samestat
+from unittest.mock import patch
 
 import pytest
 
-from backend.personal import exits
+from backend.personal import broker, exits
 from backend.personal.engine import DEFAULT, Engine, ExitUnconfirmed
+from backend.simulator.markets.gateway import Gateway
 
 
 def pause(demo, *, frames=1, **settings):
@@ -76,6 +79,33 @@ def test_split_exit(tmp_path, route, qty, part, ccy, first_price, last_price, ca
         assert metric["net_minor"] == metric["realized_minor"] == -300
         assert (metric["fees_minor"], metric["closed_trades"], metric["win_rate_bps"]) == (300, 1, 0)
         before = journal(demo)
+        original_file = path.stat()
+        history = demo._load()["orders"]
+        assert len(history) == 4 and done["logs"][-1]["code"] == "EXIT_FILLED"
+
+    with ExitStack() as session:
+        # Recovery runs inside __init__. Count even a caught attempt, leaving history verification intact.
+        with ExitStack() as monitor:
+            calls = [monitor.enter_context(patch.object(target, name, side_effect=AssertionError(name)))
+                     for target, name in ((broker.Simulator, "execute"), (broker.Source, "submit"),
+                                          (broker.Source, "match"), (Gateway, "submit"), (Gateway, "match"),
+                                          (exits, "execute"), (exits, "estimate"))]
+            demo = session.enter_context(closing(Engine(path, db_mode="existing")))
+            for call in calls:
+                call.assert_not_called()
+
+        assert samestat(original_file, path.stat())
+        reopened = demo.state()
+        assert reopened["status"] == "PAUSED" and reopened["logs"][-1]["code"] == "RECONCILED"
+        assert dict(reopened, logs=reopened["logs"][:-1], exit_id=done["exit_id"]) == done
+        assert demo._load()["orders"] == history and journal(demo) == before
+        assert reopened["exit_id"] and reopened["exit_id"] != done["exit_id"]
+        assert all(reopened["exit_id"] != row.get("exit_id") for row in history)
+        for stale in (request(refused, qty - part), request(done, part)):
+            with pytest.raises(ValueError, match="CONTROL_DENIED"):
+                demo.control(stale)
+            assert demo.state() == reopened and journal(demo) == before
+
         for row in demo._load()["orders"]:
             if row["status"] == "FILLED":
                 demo.redeliver(row["order_id"], row["callback"].encode())
