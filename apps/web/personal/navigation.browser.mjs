@@ -70,8 +70,8 @@ async function checkEventLog(page,en,logs) {
     values:Array.from(row.cells,cell => cell.textContent),
     at:row.querySelector('time')?.dateTime,
   })))
-  assert.deepEqual(rows,logCases.map(([code,zhText,enText],i) => {
-    const {at} = logs[i]
+  assert.deepEqual(rows,logs.map(({code,at}) => {
+    const [,zhText,enText] = logCases.find(([id]) => id === code)
     return {labels:headers,values:[code,en ? enText : zhText,at.replace('T',' ').replace('Z',' UTC')],at}
   }))
   assert.ok(await table.locator('td > span').evaluateAll(cells => cells.length > 0 && cells.every(cell => {
@@ -444,8 +444,13 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await cleared(true)
     await page.locator('button[lang="zh-CN"]').click()
     await cleared(false)
+    // An earlier restart succeeded. This one appends only the unresolved attempt.
+    const history = [
+      {code:'RECONCILED',at:'2026-03-09T15:00:00.123Z'},
+      {code:'UNRESOLVED_ATTEMPT',at:'2026-03-09T15:01:00.456Z'},
+    ]
     // An unspent ID rules out a lock caused only by reuse of nav-exit.
-    stateReply = {...sample,exit_id:'nav-next'}
+    stateReply = {...sample,exit_id:'nav-next',logs:history.slice(0,1)}
     await poll()
     await page.getByText('nav-fill',{exact:true}).waitFor()
     await checkVerification(false,true)
@@ -453,21 +458,55 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await checkLocked(false)
     assert.ok(await stop.isEnabled())
     await checkPerformance(page,false)
-    stateReply = {...sample,status:'REVIEW',valuation_invalid:true,allowed_actions:[],
+    await checkEventLog(page,false,history.slice(0,1))
+    stateReply = {...sample,status:'REVIEW',valuation_invalid:true,allowed_actions:[],logs:history,
       metrics:sample.metrics.map(row => ({...row,net_minor:null,return_bps:null,max_drawdown_bps:null}))}
     await poll()
     await page.locator('.metric-change[data-tone=unknown]').first().waitFor()
-    for (const width of widths) {
-      await page.setViewportSize({width,height:900})
-      for (const lang of ['en','zh-CN']) {
-        await page.locator('button[lang="'+lang+'"]').click()
-        const unknown = await checkPerformance(page,lang === 'en',true)
-        assert.ok(![...palette.values()].includes(unknown.get('unknown')))
+    async function checkRestart(review) {
+      const warnings = {
+        en:'Reconciliation required. Past entries cannot confirm recovery for this restart. Do not resubmit.',
+        'zh-CN':'当前等待对账。历史记录不能证明本次恢复成功，请勿重发。',
+      }
+      // Check the poll's own render before a language change could clear a stale warning.
+      const log = page.getByRole('region',{name:'事件日志',exact:true})
+      assert.deepEqual(await log.locator('[role=alert]').allTextContents(),review ? [warnings['zh-CN']] : [])
+      await checkEventLog(page,false,history)
+      for (const width of widths) {
+        await page.setViewportSize({width,height:900})
+        for (const lang of ['en','zh-CN']) {
+          const en = lang === 'en'
+          await page.locator('button[lang="'+lang+'"]').click()
+          if (review) {
+            const unknown = await checkPerformance(page,en,true)
+            assert.ok(![...palette.values()].includes(unknown.get('unknown')))
+          }
+          if (width === 320) await menu.click()
+          await page.locator('a[aria-controls="events-title"]').click()
+          await checkEventLog(page,en,history)
+          const panel = page.getByRole('region',{name:en ? 'Event log' : '事件日志',exact:true})
+          assert.deepEqual(await panel.locator('[role=alert]').allTextContents(),review ? [warnings[lang]] : [])
+          if (!review) assert.doesNotMatch(await panel.textContent(),/历史记录不能证明|Past entries cannot confirm/)
+          // The local warning and both code/UTC pairs must fit in the same viewport.
+          assert.ok(await panel.evaluate((section,count) => {
+            const items = section.querySelectorAll('[role=alert],td:first-child > span,td:last-child > span')
+            return items.length === count && Array.from(items).every(node => {
+              const box = node.getBoundingClientRect()
+              return box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight &&
+                box.left >= 0 && box.right <= innerWidth &&
+                node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2))
+            })
+          },review ? 5 : 4))
+          assert.deepEqual(writes,[{action:'exit',exit_id:'nav-exit',qty:4}])
+          assert.deepEqual(faults,[])
+        }
       }
     }
-    stateReply = sample
+    await checkRestart(true)
+    stateReply = {...sample,logs:history}
     await poll()
     await page.locator('.metric-change[data-tone=loss]').first().waitFor()
+    await checkRestart(false)
     await checkPerformance(page,false)
     await checkLocked(false)
     // The legacy sample still has an order, a fill and HOLD log entries.

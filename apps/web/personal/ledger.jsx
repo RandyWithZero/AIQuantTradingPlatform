@@ -56,6 +56,8 @@ export function Ledger({data,t}) {
       </div>
     </Panel>
     {tables.map(([id,title,icon,headers,rows]) => <Panel key={id} id={id} title={title} icon={icon}>
+      {id === 'events' && data.status === 'REVIEW' &&
+        <p className="position-warning" role="alert">{t('logReview')}</p>}
       <Grid label={title} headers={headers} rows={rows} empty={t('empty')}/>
       {icon === 'market' && <p className="quiet">{t('resultsHint')}</p>}
     </Panel>)}

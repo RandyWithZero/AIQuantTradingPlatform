@@ -11,7 +11,7 @@
 3. **比较两种估算。** 在「当前策略回放」点「回放已确认策略」，用已保存的 `demo` 配置从首帧空仓开始。要做趋势回测，在「离线回测」分别填写两市股数和阈值，点「运行回测」，用另一组分钟线测试 `trend-2-v1`。两者都不向模拟账户下单。
 4. **查看成交。** 点「自动运行」，在「订单成交」核对买入信号是否成交，在「策略表现」按币种看含费净盈亏。若首帧成交且不干预，第四帧止损的手算预期为美股 −6.00 USD、港股 −201.00 HKD。止损停机保留持仓。
 5. **暂停。** 关页不会暂停模拟。要中途暂停，按钮可用时点「暂停」，核实回执和「已暂停」状态。按钮禁用或结果未知时先核实状态，勿重发。
-6. **同库重开。** 确认暂停或停机后，按获准流程结束服务。等原进程退出并验明原库 `/work/demo.sqlite3`，再用 `sh ops/personal/offline.sh start-existing` 重开。查事件日志中的 `RECONCILED`，逐项比对重启前后的订单号、成交号、持仓、现金和费用。遇 `REVIEW` 保留原库，停止操作并对账。
+6. **同库重开。** 确认暂停或停机后，按获准流程结束服务。等原进程退出并验明原库 `/work/demo.sqlite3`，再用 `sh ops/personal/offline.sh start-existing` 重开。先看当前状态。若显示「等待对账」(`REVIEW`)，停止操作，保留原库，勿重发。正常重开时，核实事件日志中**本次重开新增**的 `RECONCILED`，逐项比对重启前后的订单号、成交号、持仓、现金和费用。旧记录或日志条数不能证明本次恢复成功。
 
 ## Personal simulation desk
 
@@ -22,4 +22,4 @@
 3. **Compare estimates.** **Replay saved strategy** uses the saved `demo` settings and starts with no position at the first quote. For a trend backtest, enter both markets’ sizes and thresholds in **Offline backtest** and select **Run backtest**. This tests `trend-2-v1` on a different set of minute bars. Neither places simulated orders.
 4. **Check fills.** Select **Start**. Check **Orders & fills** for execution and **Strategy results** for net P&L by currency. With a first-quote fill and no intervention, the expected fourth-quote stop leaves the position open at −6.00 USD or −201.00 HKD after fees.
 5. **Pause.** Closing the page will not pause the simulation. Select **Pause** when available and verify both the receipt and **Paused** status. If the button is disabled or the outcome is unknown, check the current state. Do not resend.
-6. **Reopen the same database.** After confirming a pause or stop, follow the approved shutdown procedure. Wait for the process to exit, verify the original `/work/demo.sqlite3`, then run `sh ops/personal/offline.sh start-existing`. Look for `RECONCILED` in the event log and compare order and fill IDs, positions, cash and fees with the pre-restart values. On `REVIEW`, preserve the database and reconcile before proceeding.
+6. **Reopen the same database.** After confirming a pause or stop, follow the approved shutdown procedure. Wait for the process to exit, verify the original `/work/demo.sqlite3`, then run `sh ops/personal/offline.sh start-existing`. Check the current status first. If it shows **Reconciliation required** (`REVIEW`), stop all actions, preserve the original database and do not resubmit. On a normal restart, verify the `RECONCILED` entry **added by this restart** and compare order and fill IDs, positions, cash and fees with the pre-restart values. Older entries or the log count alone cannot confirm recovery.

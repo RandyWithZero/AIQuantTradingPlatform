@@ -111,6 +111,8 @@ export const messages = {
   fills:['Booked fills','已入账成交'],
   executionId:['Execution ID','成交号'],
   log:['Event log','事件日志'],
+  logReview:['Reconciliation required. Past entries cannot confirm recovery for this restart. Do not resubmit.',
+    '当前等待对账。历史记录不能证明本次恢复成功，请勿重发。'],
   code:['Code','事件代码'],
   meaning:['Meaning','事件说明'],
   configured:['Settings applied','已应用配置'],
