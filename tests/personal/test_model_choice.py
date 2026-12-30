@@ -9,7 +9,7 @@ import pytest
 from backend.backtest import personal as feed
 from backend.personal import broker, engine
 from backend.simulator.markets.gateway import Gateway
-from test_demo import OPENING_CASES, committed_opening
+from test_demo import OPENING_CASES, committed_opening, start
 
 
 @contextmanager
@@ -88,6 +88,42 @@ def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, orig
                 assert (stopped["status"], stopped["stop_reason"]) == ("STOPPED", "STOP_LOSS")
                 assert stopped["accounts"] == paused["accounts"] and stopped["orders"] == paused["orders"]
                 assert stopped["first_frame"] == first and stopped["fills"] == paused["fills"]
+
+
+@pytest.mark.parametrize("target,field,value,error", [
+    ("config", "route", "US-S", "QUOTE_ROUTE_MISMATCH"),
+    ("legacy", "route", "US-S", "QUOTE_ROUTE_MISMATCH"),
+    ("first_frame", "route", "US-S", "OPENING_ROUTE_MISMATCH"),
+    ("first_frame", "currency", "USD", "OPENING_ROUTE_MISMATCH"),
+])
+def test_reopen_rejects_misbound_hold(tmp_path, target, field, value, error):
+    path = tmp_path / "hold.db"
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        start(demo, route="HK-S", qty=200, model="hold_only", min_move_bps=101)
+        demo.tick()
+        paused = demo.control(dict(action="pause"))
+        demo.control(dict(action="configure", config=dict(paused["config"], model="offline")))
+        with demo._write():
+            state = demo._load()
+            assert state["first_frame"]["action"] == "HOLD"
+            if target == "legacy":
+                del state["first_frame"]
+                target = "config"
+            state[target][field] = value
+            demo._save(state)
+
+    before = committed_opening(path)
+    history, ledger, rows = before
+    assert history["status"] == "PAUSED" and history["config"]["model"] == "offline"
+    assert history["orders"] == ledger["fills"] == []
+    quote, = history["quotes"]
+    assert quote["route"] == "HK-S" and rows == [("MARK", quote, 0, 0, 0)]
+    with no_execution(), patch.object(engine.Engine, "_save", side_effect=AssertionError("save")) as save:
+        with pytest.raises(ValueError, match=error):
+            with closing(engine.Engine(path, db_mode="existing")):
+                pytest.fail("misbound opening was accepted")
+        save.assert_not_called()
+    assert committed_opening(path) == before
 
 
 def test_legacy_model_only_defaults_on_read(tmp_path):

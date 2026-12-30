@@ -140,14 +140,21 @@ class Engine:
 
     def _recover(self):
         s = self._load(recovering=True)
-        snapshot = book.snapshot(self.db)
+        # A foreign tape would reset the per-market cursor to zero on resume.
+        route = s["config"]["route"]
+        require(all(type(q) is dict and q.get("route") == route for q in s["quotes"]),
+                "QUOTE_ROUTE_MISMATCH")
         opening = s.get("first_frame")
         if opening is not None:
+            require(type(opening) is dict and opening.get("route") == route
+                    and opening.get("currency") == CURRENCY[route], "OPENING_ROUTE_MISMATCH")
             # A historical HOLD may have later rejected exits but no opening order.
             has_buy_order = bool(s["orders"]) and s["orders"][0].get("side", "BUY") == "BUY"
-            require(type(opening) is dict and opening.get("model") in MODEL_IDS
+            require(opening.get("model") in MODEL_IDS
                     and opening.get("action") == ("BUY" if has_buy_order else "HOLD"),
                     "OPENING_MODEL_MISMATCH")
+            require(has_buy_order or s["quotes"], "CURSOR_MISMATCH")
+        snapshot = book.snapshot(self.db)
         pending, fills = [], []
         exit_ids = set()
         last_sale = 0
@@ -155,10 +162,11 @@ class Engine:
         for index, row in enumerate(s["orders"]):
             require(not pending, "AMBIGUOUS_ATTEMPT")
             original = settings(row["config"], stored=True)
+            # A pending BUY can precede the first MARK, including in legacy stores.
+            require(row["route"] == original["route"] == route, "INTENT_CONFLICT")
             if row.get("side") == "SELL":
                 token = row["exit_id"]
-                require(token not in exit_ids and row["route"] == s["config"]["route"],
-                        "INTENT_CONFLICT")
+                require(token not in exit_ids, "INTENT_CONFLICT")
                 exit_ids.add(token)
                 if row["status"] == "REJECTED":
                     require("attempt" not in row and "callback" not in row and "reserved_shares" not in row,
