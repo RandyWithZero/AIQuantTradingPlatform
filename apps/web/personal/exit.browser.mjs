@@ -1,6 +1,67 @@
 import assert from 'node:assert/strict'
 import {checkFirstFrame} from './buy-limit.browser.mjs'
 
+async function checkExitDecision(page,data,route,en) {
+  assert.equal(data.config.min_move_bps,102)
+  await checkFirstFrame(page,data,route,en,'FILLED',0)
+  const settings = page.getByRole('region',{name:en ? 'Strategy settings' : '策略配置',exact:true})
+  // Check both thresholds and the original decision in one view, without editing the draft.
+  assert.deepEqual(await settings.evaluate(section => {
+    const opening = section.querySelector('#opening-decision')
+    opening.scrollIntoView({block:'start'})
+    const current = section.querySelector('input[name="min_move_bps"]')
+    const fields = [...opening.querySelectorAll('dd')].slice(0,3)
+    const visible = [current,...fields].every(node => {
+      const r = node.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight &&
+        r.left >= 0 && r.right <= innerWidth && getComputedStyle(node).visibility === 'visible'
+    })
+    return [visible,current.labels[0].textContent,current.value,...fields.map(n => n.textContent)]
+  }),[true,en ? 'Signal threshold (bps)' : '信号阈值（基点）','102',
+    en ? 'Buy signal · BUY' : '买入信号 · BUY',en ? 'Filled' : '已成交','0'])
+}
+
+export async function checkReopenedExit(page,data,lang) {
+  const en = lang === 'en'
+  const route = data.config.route
+  const us = route === 'US-S'
+  assert.equal(await page.locator('html').getAttribute('lang'),lang)
+  assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+(en ? 'Paused' : '已暂停'))
+  await checkExitDecision(page,data,route,en)
+  const table = name => page.getByRole('table',{name,exact:true}).locator('tbody tr')
+  const stamp = at => at.replace('T',' ').replace('Z',' UTC')
+  const amount = minor => (minor/100).toFixed(2)
+  const side = row => row.side === 'SELL' ? (en ? 'Sell' : '卖出') : (en ? 'Buy' : '买入')
+  const orders = table(en ? 'Orders and risk checks' : '订单与风控')
+  const fills = table(en ? 'Booked fills' : '已入账成交')
+  assert.equal(await orders.count(),4)
+  assert.equal(await fills.count(),3)
+  for (const [i,o] of data.orders.entries()) {
+    const result = i === 1 ? [en ? 'Rejected' : '已拒绝',
+      en ? 'Risk limit exceeded · LIMIT_EXCEEDED' : '超过风控限额 · LIMIT_EXCEEDED'] :
+      [en ? 'Filled' : '已成交','—']
+    assert.deepEqual(await orders.nth(i).locator('td').allTextContents(),[
+      o.order_id,o.strategy,o.route,o.currency,side(o),String(o.qty),amount(o.price_minor),...result,stamp(o.at)])
+  }
+  for (const [i,f] of data.fills.entries())
+    assert.deepEqual(await fills.nth(i).locator('td').allTextContents(),[
+      f.execution_id,f.order_id,f.strategy,f.route,f.currency,side(f),String(f.qty),
+      amount(f.price_minor),amount(f.fee_minor),stamp(f.at)])
+  const loss = en ? 'Loss' : '亏损'
+  assert.deepEqual(await table(en ? 'Strategy results' : '策略表现').locator('td').allTextContents(),
+    ['demo',us ? 'USD' : 'HKD','−3.00 '+loss,'−0.03% '+loss,'3.00','0.00%',us ? '0.03%' : '0.71%','−3.00','1'])
+  for (const a of data.accounts) {
+    const id = a.currency === 'USD' ? 'US-S' : 'HK-S'
+    const book = page.locator('.book').filter({hasText:id+' · '+a.currency})
+    assert.deepEqual(await book.locator('dd').allTextContents(),[amount(a.cash_minor),'0.00','0','0',
+      id === route ? amount(data.quotes.at(-1).price_minor) : '—'])
+  }
+  const events = table(en ? 'Event log' : '事件日志')
+  assert.deepEqual(await events.locator('td:first-child').allTextContents(),data.logs.map(l => l.code))
+  assert.deepEqual(await events.last().locator('td').allTextContents(),[
+    'RECONCILED',en ? 'Restart reconciliation complete' : '重启对账完成',stamp(data.logs.at(-1).at)])
+}
+
 // The first pause must precede the second frame. Never retry a missed window.
 export async function exerciseExit(page,paused,press,writes) {
   assert.equal(paused.status,'PAUSED')
@@ -187,7 +248,7 @@ export async function exerciseExit(page,paused,press,writes) {
       if (await page.locator('html').getAttribute('lang') !== lang)
         await page.locator('button[lang="'+lang+'"]').click()
       const en = lang === 'en'
-      await checkFirstFrame(page,after,route,en,'FILLED')
+      await checkExitDecision(page,after,route,en)
       const [strategy,unit,net,rate,...metricTail] = stats
       const outcome = i === 0 && !us ? (en ? 'Gain' : '盈利') : (en ? 'Loss' : '亏损')
       const rateOutcome = i === 0 && us ? (en ? 'Flat' : '持平') : outcome
@@ -214,4 +275,5 @@ export async function exerciseExit(page,paused,press,writes) {
   assert.ok(await apply.isDisabled())
   await stopLoss.fill(String(accepted))
   assert.ok(await start.isEnabled())
+  return before
 }

@@ -8,7 +8,7 @@ import {readState} from './state.mjs'
 import {exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
-import {exerciseExit} from './exit.browser.mjs'
+import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
 import {exerciseNavigation,observePolling} from './navigation.browser.mjs'
 import {exerciseOptionReplay} from './option-replay.browser.mjs'
 
@@ -21,13 +21,18 @@ const replay = route === 'US_OPTIONS' || route === 'HK_OPTIONS'
 const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
 const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
+const exitReopen = reason === 'EXIT_REOPEN'
 const hkExit = exiting && route === 'HK-S'
 const buyLimit = reason === 'BUY_LIMIT'
 const hold = reason === 'HOLD'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
-else {
+else if (exitReopen) {
+  assert.ok(['US-S','HK-S'].includes(route))
+  assert.equal(process.argv.length,5)
+  assert.match(reopen,/^[a-f0-9]{64}\.[a-f0-9]{64}$/)
+} else {
   assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','HOLD','DELAYED_REOPEN'].includes(reason))
   if (exiting || buyLimit || hold || delayed) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
@@ -70,6 +75,45 @@ function checkTerminal(data) {
   const logs = reopen ? data.logs.slice(0,-1) : data.logs
   assert.equal(logs.at(-1)?.code,reason)
   return createHash('sha256').update(JSON.stringify({...data,logs})).digest('hex')
+}
+
+function checkFlat(data) {
+  assert.equal(data.status,'PAUSED')
+  assert.equal(data.valuation_invalid,false)
+  assert.deepEqual(data.allowed_actions,['configure','start','stop','exit'])
+  assert.deepEqual([data.config.route,data.config.qty,data.config.min_move_bps],[route,qty,102])
+  assert.deepEqual(data.quotes,tape.slice(0,3))
+  assert.deepEqual(data.orders.map(o => [o.side,o.status,o.reason]),[
+    ['BUY','FILLED',null],['SELL','REJECTED','LIMIT_EXCEEDED'],
+    ['SELL','FILLED',null],['SELL','FILLED',null],
+  ])
+  assert.deepEqual(data.fills.map(f => [f.order_id,f.fee_minor]),
+    [0,2,3].map(i => [data.orders[i].order_id,100]))
+  assert.deepEqual(data.accounts,['USD','HKD'].map(code => ({
+    currency:code,cash_minor:code === currency ? 999700 : 1000000,
+    reserved_minor:0,shares:0,reserved_shares:0,
+  })))
+  assert.deepEqual(data.metrics,[{strategy:'demo',currency,net_minor:-300,fees_minor:300,
+    return_bps:-3,max_drawdown_bps:us ? 3 : 71,realized_minor:-300,closed_trades:1,win_rate_bps:0}])
+
+  // Engine._save rotates only the next decision ID on PAUSED recovery.
+  // Keep every historical exit ID, including the rejection, in the book digest.
+  const {exit_id,logs,...book} = data
+  assert.match(exit_id,/^[a-f0-9]{32}$/)
+  assert.ok(data.orders.every(o => o.exit_id !== exit_id))
+  assert.equal(logs.filter(l => l.code === 'RECONCILED').length,exitReopen ? 1 : 0)
+  if (exitReopen) assert.deepEqual(logs.at(-1),{code:'RECONCILED',at:logs.at(-1).at})
+  const history = exitReopen ? logs.slice(0,-1) : logs
+  assert.equal(history.at(-1)?.code,'EXIT_FILLED')
+  const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const saved = digest({...book,logs:history})
+  const token = digest(exit_id)
+  if (exitReopen) {
+    const [prior,unused] = reopen.split('.')
+    assert.equal(saved,prior)
+    assert.notEqual(token,unused)
+  }
+  return saved+'.'+token
 }
 
 async function checkPage(page,data,en) {
@@ -373,8 +417,8 @@ async function exercise(page) {
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
     if (delayed && isStateRead(r)) delayedReads.push(r)
-    if ((offline || hkExit) && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
-    if ((reports || delayed) && r.method() !== 'GET') writes.push(r.method())
+    if ((offline || hkExit || exitReopen) && isStateRead(r)) stateReads++
+    if ((reports || delayed || exitReopen) && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
     else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
     else if (hkExit && r.method() === 'POST' && r.url() === origin+'/api/backtest') hkRuns++
@@ -402,7 +446,12 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
-  if (offline || hkExit || delayed) await page.addInitScript(observePolling)
+  if (exitReopen) await page.route('**/*',intercepted => {
+    if (intercepted.request().method() === 'GET') return intercepted.continue()
+    faults.push('unexpected write on EXIT_REOPEN')
+    return intercepted.abort()
+  })
+  if (offline || hkExit || exitReopen || delayed) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (delayed) {
     await checkDelayedReopen(page,data,delayedReads)
@@ -425,15 +474,36 @@ async function exercise(page) {
     checkTraffic(synthetic ? 6 : 1)
     return
   }
-  async function checkPausedPoll(baseline) {
-    const last = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+  async function checkNextSnapshot(baseline) {
+    const last = await page.waitForRequest(isStateRead)
     const response = await last.response()
     assert.equal(response?.status(),200)
     assert.deepEqual(readState(await response.json()),baseline)
+  }
+  async function checkPausedPoll(baseline) {
+    await checkNextSnapshot(baseline)
     const stats = await page.evaluate(() => window.navReads)
     assert.equal(stats.intervals,1)
     assert.equal(stats.reads,stateReads)
     assert.equal(stats.extra,0)
+  }
+  if (exitReopen) {
+    checkFlat(data)
+    await page.locator('#opening-decision time').waitFor()
+    await page.evaluate(() => { window.navReads.armed = true })
+    for (const [i,lang] of ['zh-CN','en','zh-CN'].entries()) {
+      if (i) await page.locator('button[lang="'+lang+'"]').click()
+      await checkReopenedExit(page,data,lang)
+      await checkPausedPoll(data)
+      await page.locator('.actions button:first-child:enabled').waitFor()
+      await checkReopenedExit(page,data,lang)
+      assert.deepEqual(writes,[])
+      assert.deepEqual(faults,[])
+    }
+    await page.close()
+    assert.deepEqual(writes,[])
+    assert.deepEqual(faults,[])
+    return
   }
   if (offline) {
     assert.equal(data.status,'PAUSED')
@@ -519,11 +589,14 @@ async function exercise(page) {
     if (exiting) {
       const paused = await press('暂停',until(pauseBy))
       assert.deepEqual(paused.fills,bought.fills)
-      await exerciseExit(page,paused,press,writes)
+      const flat = await exerciseExit(page,paused,press,writes)
+      const digest = checkFlat(flat)
+      await checkNextSnapshot(flat)
+      await page.close()
       if (hkExit) assert.equal(hkRuns,1)
       assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
       assert.deepEqual(faults,[])
-      return
+      return digest
     }
     if (manual) {
       data = await press('紧急停止')
@@ -570,5 +643,6 @@ else if (offline) console.log('BACKTEST · 3 responses')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (hold) console.log(route,'HOLD · no orders or fills')
-else if (exiting) console.log(route,'EXIT · 2 sales')
+else if (exiting) console.log(route,'EXIT · 2 sales',digest)
+else if (exitReopen) console.log(route,'EXIT_REOPEN · PAUSED, 1 reconciliation, no writes')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
