@@ -23,11 +23,12 @@ const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
 const hkExit = exiting && route === 'HK-S'
 const buyLimit = reason === 'BUY_LIMIT'
+const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
 else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT'].includes(reason))
-  if (exiting || buyLimit) assert.equal(process.argv.length,4)
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','DELAYED_REOPEN'].includes(reason))
+  if (exiting || buyLimit || delayed) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
@@ -97,6 +98,88 @@ async function checkPage(page,data,en) {
     [data.fills[0].execution_id,data.orders[0].order_id])
 }
 
+// test_opening_quote_age's 4999 ms case, reopened by the full service.
+// Observe only the page's own GETs. Never resume the one-second tape.
+async function checkDelayedReopen(page,data,poll) {
+  const first = tape[0]
+  const decision = us ? '2026-03-09T13:30:04.999Z' : '2026-03-09T05:00:04.999Z'
+  const intent = JSON.stringify(['SIMULATOR','A','demo',route,first.at])
+  const key = createHash('sha256').update(intent).digest('hex')
+  const buy = {...first,order_id:'I'+key,strategy:'demo',currency,qty}
+  assert.equal(data.status,'PAUSED')
+  assert.equal(data.valuation_invalid,false)
+  assert.deepEqual(data.allowed_actions,['configure','start','stop','exit'])
+  assert.deepEqual([data.config.route,data.config.qty,data.config.strategy],[route,qty,'demo'])
+  const last = data.logs.at(-1)
+  assert.equal(last?.code,'RECONCILED')
+  assert.equal(data.logs.filter(l => l.code === 'RECONCILED').length,1)
+  assert.deepEqual(data.quotes,[first])
+  assert.deepEqual(data.orders,[{...buy,side:'BUY',exit_id:null,status:'FILLED',reason:null,decision_at:decision}])
+  assert.deepEqual(data.fills,[{...buy,execution_id:'X'+key,at:decision,fee_minor:100}])
+  assert.deepEqual(data.accounts,['USD','HKD'].map(code => ({
+    currency:code,cash_minor:code === currency ? cash : 1000000,reserved_minor:0,
+    shares:code === currency ? qty : 0,reserved_shares:0,
+  })))
+  assert.deepEqual(data.metrics,[{strategy:'demo',currency,net_minor:-100,fees_minor:100,
+    return_bps:-1,max_drawdown_bps:1,realized_minor:0,closed_trades:0,win_rate_bps:null}])
+
+  const [order] = data.orders
+  const [fill] = data.fills
+  const stamp = iso => iso.replace('T',' ').replace('Z',' UTC')
+  const money = cents => (cents/100).toFixed(2)
+  async function checkRow(name,values,at) {
+    const row = page.getByRole('table',{name,exact:true}).locator('tbody tr')
+    assert.equal(await row.count(),1)
+    assert.ok(await row.isVisible())
+    assert.deepEqual(await row.locator('td').allTextContents(),values)
+    if (at) assert.equal(await row.locator('time').getAttribute('datetime'),at)
+  }
+  async function checkDesk(lang) {
+    const en = lang === 'en'
+    const side = en ? 'Buy' : '买入'
+    const loss = en ? 'Loss' : '亏损'
+    assert.equal(await page.locator('html').getAttribute('lang'),lang)
+    assert.deepEqual(await page.locator('.state strong').allTextContents(),
+      ['SIMULATOR / A · '+(en ? 'Paused' : '已暂停')])
+    await checkRow(en ? 'Orders and risk checks' : '订单与风控',
+      [order.order_id,order.strategy,order.route,order.currency,side,String(order.qty),money(order.price_minor),
+        en ? 'Filled' : '已成交','—',stamp(order.at)],order.at)
+    await checkRow(en ? 'Booked fills' : '已入账成交',
+      [fill.execution_id,fill.order_id,fill.strategy,fill.route,fill.currency,side,String(fill.qty),
+        money(fill.price_minor),money(fill.fee_minor),stamp(fill.at)],order.decision_at)
+    await checkRow(en ? 'Strategy results' : '策略表现',
+      ['demo',currency,'−1.00 '+loss,'−0.01% '+loss,'1.00','—','0.01%','0.00','0'])
+    const events = page.getByRole('table',{name:en ? 'Event log' : '事件日志',exact:true})
+    assert.deepEqual(await events.locator('tbody tr:last-child td').allTextContents(),
+      [last.code,en ? 'Restart reconciliation complete' : '重启对账完成',stamp(last.at)])
+    assert.equal(await page.locator('.book').count(),2)
+    for (const a of data.accounts) {
+      const id = a.currency === 'USD' ? 'US-S' : 'HK-S'
+      const book = page.locator('.book').filter({hasText:id+' · '+a.currency})
+      assert.ok(await book.isVisible())
+      const quote = data.quotes.find(q => q.route === id)
+      assert.deepEqual(await book.locator('dt').allTextContents(),en ?
+        ['Total cash','Of which reserved','Remaining shares','Of which reserved for sale','Historical quote'] :
+        ['总现金','其中预留','剩余持仓（股）','其中卖出冻结（股）','历史报价'])
+      assert.deepEqual(await book.locator('dd').allTextContents(),[money(a.cash_minor),money(a.reserved_minor),
+        String(a.shares),String(a.reserved_shares),quote ? money(quote.price_minor) : '—'])
+      assert.deepEqual(await book.locator('time').evaluateAll(nodes => nodes.map(n => n.dateTime)),
+        quote ? [quote.at] : [])
+      assert.equal(await book.locator('small').textContent(),
+        (en ? 'Quote as of ' : '报价截至 ')+(quote ? stamp(quote.at) : en ? 'Unknown' : '未知'))
+    }
+  }
+
+  await page.locator('.state strong').filter({hasText:'已暂停'}).waitFor()
+  await checkDesk('zh-CN')
+  for (const lang of ['en','zh-CN']) {
+    await page.locator('button[lang="'+lang+'"]').click()
+    await checkDesk(lang)
+    assert.deepEqual(await poll(),data)
+    await checkDesk(lang)
+  }
+}
+
 async function exercise(page) {
   const writes = []
   const faults = []
@@ -109,7 +192,7 @@ async function exercise(page) {
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
     if ((offline || hkExit) && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
-    if (reports && r.method() !== 'GET') writes.push(r.method())
+    if ((reports || delayed) && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
     else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
     else if (hkExit && r.method() === 'POST' && r.url() === origin+'/api/backtest') hkRuns++
@@ -139,6 +222,12 @@ async function exercise(page) {
   }
   if (offline || hkExit) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
+  if (delayed) {
+    await checkDelayedReopen(page,data,poll)
+    assert.deepEqual(writes,[])
+    assert.deepEqual(faults,[])
+    return
+  }
   if (reports) {
     function checkTraffic(reads) {
       assert.equal(reportReads,reads)
@@ -296,6 +385,7 @@ else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')
+else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (exiting) console.log(route,'EXIT · 2 sales')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
