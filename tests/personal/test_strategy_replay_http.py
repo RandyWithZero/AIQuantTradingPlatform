@@ -82,13 +82,20 @@ def test_saved_strategy_replay(tmp_path, route, currency, qty, price, at):
                 net_minor=(-600 if route == "US-S" else -20100) if filled else 0)
 
 
-def test_replay_request_and_failure_isolation(tmp_path):
+@pytest.mark.parametrize("missing", ["min_move_bps", "model"])
+def test_replay_request_and_failure_isolation(tmp_path, missing):
     path = tmp_path / "demo.db"
     with desk(tmp_path) as (demo, exchange), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         with demo._write():
             legacy = demo._load()
-            del legacy["config"]["min_move_bps"]
+            del legacy["config"][missing]
             demo._save(legacy)
+        code, state = exchange("GET", "/api/state")
+        assert code == 200 and state["config"]["model"] == "offline" and state["first_frame"] is None
+        for invalid in (None, "", "unknown", ["offline"]):
+            command = dict(action="configure", config=dict(engine.DEFAULT, model=invalid))
+            assert exchange("POST", "/api/control", command) == (400, {"error": "CONTROL_DENIED"})
+        assert exchange("GET", "/api/state") == (200, state)
         with isolated(demo, db) as statements, patch.object(
                 strategy_replay, "run", wraps=strategy_replay.run) as run:
             assert exchange("GET", ENDPOINT, origin="null") == (403, {})
@@ -99,6 +106,7 @@ def test_replay_request_and_failure_isolation(tmp_path):
             assert statements == []
             status, report = exchange("GET", ENDPOINT)
             assert status == 200 and report["config"] == engine.DEFAULT
+            assert report["config"]["model"] == report["first_frame"]["model"] == "offline"
             run.assert_called_once_with(engine.DEFAULT)
             run.side_effect = ValueError("MODEL_ERROR")
             assert exchange("GET", ENDPOINT) == UNAVAILABLE
