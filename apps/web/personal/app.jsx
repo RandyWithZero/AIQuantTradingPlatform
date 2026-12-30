@@ -153,6 +153,7 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
   const run = key => desk.update({action:key})
   const can = key => permitted(data,key) && (!exitPending || key === 'stop') &&
     (!pending || (key === 'stop' && action !== 'stop'))
+  const canPause = can('pause')
   return <>
     <aside className="desk-rail">
       <button type="button" className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{t('stop')}</button>
@@ -164,9 +165,11 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
       <div className="actions">
         <button disabled={busy} onClick={() => desk.update()}>{t('refresh')}</button>
         <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{t('start')}</button>
-        <button disabled={!can('pause')} onClick={() => run('pause')}>{t('pause')}</button>
+        <button disabled={!canPause} onClick={() => run('pause')}>{t('pause')}</button>
       </div>
-      {data?.status === 'RUNNING' && <p id="leave-running" role="status">{t('leaveRunning')}</p>}
+      {data?.status === 'RUNNING' && <p id="leave-running" role="status">
+        {canPause ? t('leaveRunning') : t('leavePauseUnavailable')}
+      </p>}
       {(!data || outcome === 'unknown') &&
         <p id="verify-run" role="status">{data ? t('verifyAfterAction') : t('verifyOnReturn')}</p>}
       {readFailure && <p role="status">{readFailure}</p>}

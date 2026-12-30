@@ -48,6 +48,8 @@ export const messages = {
   running:['Running','自动运行中'],
   leaveRunning:['Leaving or closing this page will not pause the simulation. To pause, select Pause and wait for confirmation.',
     '离开或关闭页面不会暂停模拟。如需暂停，请先点“暂停”并确认回执。'],
+  leavePauseUnavailable:['Leaving or closing this page will not pause the simulation. Pause is unavailable. Check the current status.',
+    '离开或关闭页面不会暂停模拟。当前无法暂停，请核实状态。'],
   verifyOnReturn:['The simulation may still be running. Check its status when updates resume.',
     '模拟可能仍在运行。恢复更新后，请核实当前状态。'],
   verifyAfterAction:['Action unverified. The simulation may still be running. Check the latest status.',

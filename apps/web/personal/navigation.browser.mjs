@@ -208,6 +208,38 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       (en ? 'The simulation may still be running. Check its status when updates resume.' :
         '模拟可能仍在运行。恢复更新后，请核实当前状态。'))
   }
+  async function checkRunning(en,salePending) {
+    const pause = page.getByRole('button',{name:en ? 'Pause' : '暂停',exact:true})
+    // Sample the actual button and its guidance together, before another poll can repaint.
+    const view = await pause.evaluate(button => {
+      const panel = button.closest('.state')
+      const hint = panel.querySelector('#leave-running')
+      const visible = node => {
+        const box = node.getBoundingClientRect()
+        return box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight &&
+          box.left >= 0 && box.right <= innerWidth &&
+          document.elementFromPoint(box.x+box.width/2,box.y+box.height/2) === node
+      }
+      return {status:panel.querySelector('strong').textContent,disabled:button.matches(':disabled'),
+        hint:hint.textContent,text:panel.textContent,together:visible(button) && visible(hint),
+        narrow:innerWidth === 320 && document.documentElement.scrollWidth <= innerWidth}
+    })
+    assert.ok(view.narrow && view.together)
+    assert.equal(view.status,'SIMULATOR / A · '+(en ? 'Running' : '自动运行中'))
+    assert.equal(view.disabled,salePending)
+    const warning = en ? 'Leaving or closing this page will not pause the simulation. ' : '离开或关闭页面不会暂停模拟。'
+    const available = en ? 'To pause, select Pause and wait for confirmation.' : '如需暂停，请先点“暂停”并确认回执。'
+    const unavailable = en ? 'Pause is unavailable. Check the current status.' : '当前无法暂停，请核实状态。'
+    assert.equal(view.hint,warning+(salePending ? unavailable : available))
+    assert.doesNotMatch(view.text,salePending ? /select Pause|点“暂停”/ : /Pause is unavailable|当前无法暂停/)
+    if (salePending) {
+      await checkVerification(en,true)
+      assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
+        '卖出未核实，请核对订单与成交，勿重发。')
+    } else assert.equal(await verify.count(),0)
+    assert.ok(await stop.isEnabled())
+    await checkStop()
+  }
   const sellQuantity = en => page.getByRole('spinbutton',{name:en ? 'Shares to sell' : '卖出股数',exact:true})
   async function checkLocked(en) {
     const input = sellQuantity(en)
@@ -230,15 +262,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await leave.waitFor()
     for (const en of [false,true]) {
       if (en) await page.locator('button[lang="en"]').click()
-      assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+(en ? 'Running' : '自动运行中'))
-      assert.equal(await leave.textContent(),en ?
-        'Leaving or closing this page will not pause the simulation. To pause, select Pause and wait for confirmation.' :
-        '离开或关闭页面不会暂停模拟。如需暂停，请先点“暂停”并确认回执。')
-      assert.equal(await verify.count(),0)
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-      assert.ok(await page.getByRole('button',{name:en ? 'Pause' : '暂停',exact:true}).isEnabled())
-      assert.ok(await stop.isEnabled())
-      await checkStop()
+      await checkRunning(en,false)
     }
     stateReply = null
     await verify.waitFor()
@@ -472,9 +496,11 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await poll()
     await checkFirstFrame(page,sample,'US-S',false,'FILLED',101)
     await leave.waitFor()
-    await checkVerification(false,true)
-    assert.ok(await stop.isEnabled())
-    await checkStop()
+    await checkRunning(false,true)
+    await page.locator('button[lang="en"]').click()
+    await checkRunning(true,true)
+    await page.locator('button[lang="zh-CN"]').click()
+    await checkRunning(false,true)
     // Record starts in the same turn as pagehide, independent of network event delivery.
     const beforeHide = await page.evaluate(() => {
       const before = window.navReads.fetches
