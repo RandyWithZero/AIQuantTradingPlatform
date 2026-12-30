@@ -52,6 +52,67 @@ def test_configurable_threshold_and_size_never_clamp_to_risk_limits(config):
         assert hold["signal"] == {"action": "HOLD", "qty": 0}
 
 
+def test_only_selected_builtin_runs(config, monkeypatch):
+    route = config["route"]
+    original = dict(config, min_move_bps=101)
+    watch = dict(original, model="hold_only")
+    buy = personal.frame(route, 0, original)
+    assert buy["signal"] == dict(action="BUY", qty=config["qty"])
+
+    def unexpected(*args):
+        pytest.fail("unselected threshold model ran")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(personal, "_offline", unexpected)
+        assert personal.frame(route, 0, watch) == dict(buy, signal=dict(action="HOLD", qty=0))
+        for index in range(5):
+            point = personal.frame(route, index, watch)
+            assert point["signal"] == dict(action="HOLD", qty=0)
+            assert personal.predict(route, index, dict(model="hold_only", min_move_bps=101)) == dict(
+                route=route, at=point["at"], action="HOLD")
+        assert personal.frame(route, 5, watch) is None
+        with pytest.raises(ValueError, match="^INVALID_CONFIG$"):
+            personal.frame(route, 0, dict(watch, min_move_bps=False))
+        tape = personal._TAPES[route]
+        patch.setitem(personal._TAPES, route, replace(tape, prices=(None,)))
+        with pytest.raises(ValueError, match="^INVALID_QUOTE$"):
+            personal.frame(route, 0, watch)
+    assert personal.frame(route, 0, original) == buy
+
+
+def test_hold_only_cannot_return_buy_or_fall_back(config, monkeypatch):
+    route = config["route"]
+    watch = dict(config, model="hold_only", min_move_bps=101)
+
+    def failed(*args):
+        raise RuntimeError("offline adapter failure")
+
+    monkeypatch.setattr(personal, "_hold_only", failed)
+    with pytest.raises(ValueError, match="^MODEL_ERROR$"):
+        personal.frame(route, 0, watch)
+    # Even a correctly timed BUY is invalid for the observation-only model.
+    monkeypatch.setattr(personal, "_hold_only", personal._offline)
+    with pytest.raises(ValueError, match="^INVALID_SIGNAL$"):
+        personal.predict(route, 0, dict(model="hold_only", min_move_bps=101))
+    buy = personal.predict(route, 0, dict(model="offline", min_move_bps=101))
+    monkeypatch.setattr(personal, "predict", lambda *args: buy)
+    with pytest.raises(ValueError, match="^INVALID_SIGNAL$"):
+        personal.frame(route, 0, watch)
+
+
+def test_invalid_selection_never_invokes_either_model(config, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("invalid selection reached an adapter")
+
+    monkeypatch.setattr(personal, "_offline", unexpected)
+    monkeypatch.setattr(personal, "_hold_only", unexpected)
+    for value in (None, "", False, 0, "offline ", "HOLD_ONLY", "remote", ["offline", "hold_only"], {}):
+        with pytest.raises(ValueError, match="^INVALID_CONFIG$"):
+            personal.frame(config["route"], 0, dict(config, model=value))
+        with pytest.raises(ValueError, match="^INVALID_CONFIG$"):
+            personal.predict(config["route"], 0, dict(model=value))
+
+
 @pytest.mark.parametrize("change", [
     {"model": "remote"}, {"strategy": "other"}, {"live_enabled": True},
     {"qty": True}, {"qty": 100.0}, {"qty": 0}, {"qty": -1},

@@ -3,7 +3,7 @@
 沿用集成约定 `4052827d`。仅在获准的断网隔离环境、锁定依赖和独立监护齐备后，从仓库根目录调用。
 
 ```sh
-python -B -c 'from backend.backtest.personal import predict; print([predict(r, 0, dict(model="offline", min_move_bps=b)) for r in ("US-S", "HK-S") for b in (101, 102)])'
+python -B -c 'from backend.backtest.personal import predict; print([(r, m, predict(r, 0, dict(model=m, min_move_bps=101))) for r in ("US-S", "HK-S") for m in ("offline", "hold_only")])'
 python -B -c 'from backend.backtest.personal import frame; c=dict(strategy="demo", model="offline", route="US-S", qty=10, max_shares=200, max_order_minor=500000, stop_loss_bps=500); print([frame(c["route"], i, c) for i in range(6)])'
 python -B -m pytest -x -q -p no:cacheprovider tests/backtest/test_personal.py
 ```
@@ -14,7 +14,9 @@ python -B -m pytest -x -q -p no:cacheprovider tests/backtest/test_personal.py
 
 `backend.backtest.personal.predict(route, index, config)` 只读下表本地合成行情。配置仅接受 `model` 和可选的整数 `min_move_bps`，不接收股数、账户、外部行情或执行字段。信号仅含 `route`、`at`、`action`。两市首帧在 101 bp 下 `offline` 为 BUY、`hold_only` 为 HOLD，在 102 bp 下均为 HOLD。第二帧涨幅均为 200 bp，阈值模型在这两档均为 BUY，策略仍为 HOLD、0 股。只观望模型也校验阈值和行情，每帧只返回 HOLD。下标 5 起返回 `None`。
 
-模型调用失败报 `MODEL_ERROR`。错市场、错时点、非法方向或夹带股数报 `INVALID_SIGNAL`。两者均抛 `ValueError`，不缓存信号、不回退、不重试。接口为本地函数，不新增 HTTP 路由。
+显式配置可用 `backend.backtest.personal.model_id(value)` 核验，非法选择报 `INVALID_CONFIG`。模型调用失败报 `MODEL_ERROR`。错市场、错时点、非法方向、只观望模型返回 BUY 或夹带股数报 `INVALID_SIGNAL`。均抛 `ValueError`，不缓存信号、不回退、不重试。接口为本地函数，不新增 HTTP 路由。
+
+合入个人版模型保存与恢复接线后，在同版专项另获准时运行 `python -B -m pytest -x -q -p no:cacheprovider tests/backtest/test_strategy_replay.py`。两市分别对照 `test_same_input_as_simulator` 的 `exact` 和 `hold_only`。仅模型不同，阈值均为 101 bp、单笔限额等于首价乘股数。前者经独立风控后预期成交，后者预期无订单、无成交、费用和净额均为零。只观望只约束模型输出，既有持仓的风控检查继续生效。
 
 ### 策略调用
 

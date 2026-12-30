@@ -19,6 +19,7 @@ def market(request):
 
 @pytest.mark.parametrize("case,outcome,last,end", [
     ("exact", "FILLED", 3, "STOP_LOSS"),
+    ("hold_only", "HOLD", 4, "COMPLETE"),
     ("threshold", "HOLD", 4, "COMPLETE"),
     ("one_below", "REJECTED", 4, "COMPLETE"),
     ("shares", "REJECTED", 4, "COMPLETE"),
@@ -32,7 +33,8 @@ def test_same_input_as_simulator(tmp_path, market, case, outcome, last, end):
     if case == "fee_room":
         qty = 1_000_000 // prices[0]
     threshold = 102 if case == "threshold" else 101
-    config = dict(engine.DEFAULT, route=route, qty=qty, min_move_bps=threshold,
+    model = "hold_only" if case == "hold_only" else "offline"
+    config = dict(engine.DEFAULT, model=model, route=route, qty=qty, min_move_bps=threshold,
                   max_order_minor=qty * prices[0] - int(case == "one_below"),
                   max_shares=qty - int(case == "shares"),
                   stop_loss_bps={"early": 100, "last_stop": 600, "no_stop": 601}.get(case, 500))
@@ -40,7 +42,7 @@ def test_same_input_as_simulator(tmp_path, market, case, outcome, last, end):
     shares = qty if outcome == "FILLED" else 0
     fees = 100 if shares else 0
     reason = "LIMIT_EXCEEDED" if outcome == "REJECTED" else None
-    first = dict(route=route, currency=currency, model="offline", at=minute + ":00.000Z",
+    first = dict(route=route, currency=currency, model=model, at=minute + ":00.000Z",
                  price_minor=prices[0], reference_minor=reference, min_move_bps=threshold,
                  action="HOLD" if outcome == "HOLD" else "BUY")
     assert replay == dict(mode="STRATEGY_REPLAY", config=config, first_frame=first,
@@ -84,6 +86,25 @@ def test_same_input_as_simulator(tmp_path, market, case, outcome, last, end):
         assert metric["closed_trades"] == 0 and metric["win_rate_bps"] is None
     else:
         assert state["fills"] == state["metrics"] == []
+
+
+def test_invalid_model_never_opens_a_position(tmp_path, market, monkeypatch):
+    route, _, qty, *_ = market
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid model reached risk or execution")
+
+    monkeypatch.setattr(MarketGate, "preview", forbidden)
+    monkeypatch.setattr(broker.Simulator, "__init__", forbidden)
+    with closing(engine.Engine(tmp_path / "invalid.db", db_mode="new")) as demo:
+        before = demo.state()
+        for value in (None, "", "unknown", ["offline", "hold_only"]):
+            config = dict(engine.DEFAULT, route=route, qty=qty, model=value, min_move_bps=101)
+            with pytest.raises(ValueError, match="INVALID_CONFIG"):
+                strategy_replay.run(config)
+            with pytest.raises(ValueError, match="INVALID_CONFIG"):
+                demo.control(dict(action="configure", config=config))
+            assert demo.state() == before
 
 
 def test_read_checked_model_action_instead_of_recomputing(market, monkeypatch):
