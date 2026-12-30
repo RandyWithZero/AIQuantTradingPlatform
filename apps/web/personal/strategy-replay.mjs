@@ -1,5 +1,7 @@
 import {currency,validConfig} from './state.mjs'
 
+const openingMinor = 1_000_000n // Fixed per-currency replay capital, backend/core/personal.py
+
 // Fixed synthetic observations in backend/backtest/personal.py. Check the
 // reported valuation against the tape without predicting the model action.
 const tapes = {
@@ -36,6 +38,8 @@ export function readReplay(data,saved) {
   const gross = entry * BigInt(shares)
   if (filled && (shares > expected.max_shares || gross > BigInt(expected.max_order_minor)))
     throw new Error('replay limits')
+  if (filled && gross + BigInt(fees_minor) > openingMinor)
+    throw new Error('replay cash')
 
   // Shares cancel from the loss ratio. A first breach on the last tick
   // still takes precedence over normal completion.

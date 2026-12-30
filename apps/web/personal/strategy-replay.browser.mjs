@@ -62,6 +62,7 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
   const state = origin+'/api/state'
   const replay = origin+'/api/strategy-replay'
   let reads = 0
+  let intercepted = 0
   let snapshot,reply
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
@@ -78,7 +79,10 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
       return r.abort()
     }
     if (url === state && snapshot) return r.fulfill({json:snapshot})
-    if (url === replay && reply) return r.fulfill(reply)
+    if (url === replay && reply) {
+      intercepted++
+      return r.fulfill(reply)
+    }
     return r.continue()
   })
   async function read(url,action) {
@@ -121,8 +125,8 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     await checkResult(panel,expected,true)
     async function change(next) {
       snapshot = {...snapshot,config:next.config}
-      for (const [i,key] of ['max_shares','max_order_minor','stop_loss_bps'].entries())
-        await panel.locator('.settings dd').nth(4+i).filter({hasText:new RegExp('^'+next.config[key]+'$')}).waitFor()
+      for (const [i,key] of ['qty','min_move_bps','max_shares','max_order_minor','stop_loss_bps'].entries())
+        await panel.locator('.settings dd').nth(2+i).filter({hasText:new RegExp('^'+next.config[key]+'$')}).waitFor()
       assert.equal(await panel.locator('.valuation,[role=alert]').count(),0)
       await checkFirstFrame(page,snapshot,route,true,'HOLD',102)
     }
@@ -185,8 +189,12 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
 
     // Start each case with a visible valid fill. For tighter limits the
     // poll and replay echo agree, so a config-only comparison would pass.
+    const qty = route === 'US-S' ? 1000 : 500
+    const feeRoom = {config:{...expected.config,qty,max_shares:qty,max_order_minor:1_000_000},
+      shares:qty,net_minor:-50100}
     for (const patch of [
       {config:rejected.config},{config:{...expected.config,max_shares:expected.shares-1}},
+      feeRoom,
       {net_minor:0},{fees_minor:101},{end_reason:'COMPLETE'},
       {end_at:hold.end_at},{end_price_minor:hold.end_price_minor},
     ]) {
@@ -195,6 +203,8 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
       reply = {json:{...expected,...patch}}
       assert.deepEqual(await read(replay,() => run.click()),reply.json)
       await checkUnavailable()
+      // Same saved settings must still allow the genuine LIMIT_EXCEEDED result.
+      if (patch === feeRoom) await recover({...rejected,config:feeRoom.config})
       if (patch.config) await change(expected)
       await recover(expected)
     }
@@ -212,7 +222,8 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
   }
   assert.equal(await page.evaluate(() => window.navReads.extra),0)
   await page.close()
-  // FILLED adds seven invalid/recovery pairs and two last-tick controls to the original six.
-  assert.equal(reads,outcome === 'FILLED' ? 6 + 7*2 + 2 : 1)
+  // Five earlier interceptions, eight fault/recovery pairs, fee_room rejection and two last ticks.
+  assert.equal(intercepted,outcome === 'FILLED' ? 5 + 8*2 + 1 + 2 : 0)
+  assert.equal(reads,1 + intercepted)
   assert.deepEqual(faults,[])
 }

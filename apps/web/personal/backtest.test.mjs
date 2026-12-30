@@ -38,6 +38,13 @@ for (const route of ['US-S','HK-S']) {
     }
     const exact = {...fill,config:{...saved,max_shares:saved.qty}}
     assert.equal(readReplay(exact,exact.config),exact)
+    // fee_room: gross fits both caps but leaves nothing for the 100 minor-unit fee.
+    const qty = usd ? 1000 : 500
+    const fullCash = {...saved,qty,max_shares:qty,max_order_minor:1_000_000}
+    const unfunded = {...fill,config:fullCash,shares:qty,net_minor:-50100}
+    assert.throws(() => readReplay(unfunded,fullCash),/replay cash/)
+    const denied = {...rejected,config:fullCash}
+    assert.equal(readReplay(denied,fullCash),denied)
     assert.throws(() => readReplay({...fill,net_minor:0},saved),/replay net/)
     assert.throws(() => readReplay({...fill,fees_minor:101},saved),/replay outcome/)
     for (const patch of [{end_reason:'COMPLETE'},{end_at:hold.end_at},{end_price_minor:hold.end_price_minor}])
