@@ -2,13 +2,21 @@ import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
 import {markets,runBacktest,validInputs} from './backtest.mjs'
 
-export function Backtest({t}) {
+export function Backtest({t,source,busy}) {
   const [config,setConfig] = useState({
     'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0},
   })
   const [result,setResult] = useState(null)
   const active = useRef(null)
   useEffect(() => () => active.current?.abort(),[])
+
+  // Keep the last confirmed label stable during a poll, but lock the action.
+  const canCopy = source && !busy && !result?.pending
+  function copyConfirmed() {
+    if (!canCopy || active.current) return
+    setResult(null)
+    setConfig(current => ({...current,[source.route]:source.inputs}))
+  }
 
   function field(id,key) {
     return {value:config[id][key],onChange:event => {
@@ -39,6 +47,17 @@ export function Backtest({t}) {
   return <div id="backtest" tabIndex={-1}>
     <Panel id="backtest" title={title} icon="market">
       <p className="quiet">{t('backtestHint')}</p>
+      <p className="quiet">{t('sampleDifference')}</p>
+      <div className="sample-controls">
+        <button type="button" disabled={!canCopy} aria-describedby="confirmed-inputs"
+          onClick={copyConfirmed}>{t('useConfirmed')}</button>
+        <span id="confirmed-inputs" className="quiet">
+          {source ? <>
+            {source.route} · {t('shares')} {source.inputs.qty} · {t('threshold')} {source.inputs.min_move_bps}
+            {source.legacy && <strong> · {t('legacyThreshold')}</strong>}
+          </> : t('copyUnavailable')}
+        </span>
+      </div>
       <form onSubmit={submit}>
         <fieldset disabled={!!result?.pending}>
           {markets.map(id => {

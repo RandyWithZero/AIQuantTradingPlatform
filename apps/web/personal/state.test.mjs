@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
 import {controller,controlNotice,readNotice} from './control.mjs'
+import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
@@ -590,6 +591,28 @@ function controlSequence(...frames) {
   return {update:desk.update,calls,get latest() {return latest}}
 }
 
+test('only accepted stock settings supply backtest inputs, including explicit zero and legacy zero',async () => {
+  const initial = snapshot()
+  const base = {...initial,orders:[],fills:[],metrics:[],quotes:[],allowed_actions:['configure','start','stop'],
+    accounts:initial.accounts.map(a => ({...a,shares:0,cash_minor:1000000}))}
+  const hk = {...base.config,route:'HK-S',qty:200,max_shares:300,min_move_bps:83}
+  const desk = controlSequence(base,{...base,config:{...base.config,min_move_bps:0}},
+    {...base,config:hk},{...base,config:{...hk,qty:99}},{...base,config:{...hk,min_move_bps:null}},
+    {...base,allow_options:true},{...base,allowed_actions:null})
+  await desk.update()
+  assert.deepEqual(confirmedInputs(desk.latest),{route:'US-S',legacy:true,inputs:{qty:1,min_move_bps:0}})
+  await desk.update()
+  assert.deepEqual(confirmedInputs(desk.latest),{route:'US-S',legacy:false,inputs:{qty:1,min_move_bps:0}})
+  await desk.update()
+  assert.deepEqual(confirmedInputs(desk.latest),{route:'HK-S',legacy:false,inputs:{qty:200,min_move_bps:83}})
+  for (let i=0;i<4;i++) {
+    await desk.update()
+    assert.equal(desk.latest.data,null)
+    assert.equal(confirmedInputs(desk.latest),null)
+  }
+  assert.deepEqual(desk.calls,Array(7).fill('GET'))
+})
+
 test('a recovered sale stays on its original ID and cannot settle a later sale',async () => {
   const desk = controlSequence(pausedExit(),new Error('unknown'),partialExit(),partialExit(),
     new Error('unknown'),partialExit())
@@ -948,6 +971,7 @@ test('no duplicate start or stale success after an emergency stop',async () => {
   await desk.update()
   const previous = desk.update({action:'start'})
   assert.equal(latest.outcome,'pending')
+  assert.equal(confirmedInputs(latest),null)
   await desk.update({action:'start'})
   await desk.update({action:'stop'})
   finish(snapshot('RUNNING'))
@@ -996,6 +1020,7 @@ for (const [action,cn,english] of [
       assert.equal(latest.busy,false)
       assert.equal(latest.action,action)
       assert.equal(latest.outcome,'unknown')
+      assert.equal(confirmedInputs(latest),null)
       assert.equal(controlNotice(latest,zh),cn+' · 结果未知，请先核对状态。')
       assert.equal(controlNotice(latest,en),english+' · Outcome unknown. Check the state before continuing.')
       checkReadNotice(latest,error)

@@ -5,6 +5,21 @@ const exact = (value,keys) => value && typeof value === 'object' && !Array.isArr
   Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value,k))
 const bounded = (n,max) => Number.isSafeInteger(n) && n >= 0 && n <= max
 
+// The controller publishes readState-validated snapshots. Never read the
+// editable strategy form or forward the account, model or risk settings.
+// A lost exit receipt can remain unknown after exitPending has been cleared
+// by reconciliation. Other unknown actions have no such evidence.
+export function confirmedInputs({data,readError,action,outcome,exitPending}) {
+  if (!data || readError || exitPending || outcome === 'pending' || outcome === 'scope' ||
+      (outcome === 'unknown' && action !== 'exit') || data.status === 'REVIEW' ||
+      (data.status === 'STOPPED' && data.allowed_actions.length) ||
+      data.orders.some(order => !['FILLED','REJECTED'].includes(order.status)) ||
+      data.accounts.some(a => a.reserved_minor || a.reserved_shares)) return null
+  const {route,qty} = data.config
+  const legacy = !Object.hasOwn(data.config,'min_move_bps')
+  return {route,legacy,inputs:{qty,min_move_bps:legacy ? 0 : data.config.min_move_bps}}
+}
+
 export function validInputs(config) {
   return !!exact(config,markets) && markets.every(id => {
     const row = config[id]

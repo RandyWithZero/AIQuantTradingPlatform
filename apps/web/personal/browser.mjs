@@ -9,7 +9,7 @@ import {exerciseBacktest} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
-import {exerciseNavigation} from './navigation.browser.mjs'
+import {exerciseNavigation,observePolling} from './navigation.browser.mjs'
 import {exerciseOptionReplay} from './option-replay.browser.mjs'
 
 const [route,reason,argument] = process.argv.slice(2)
@@ -100,11 +100,13 @@ async function exercise(page) {
   const writes = []
   const faults = []
   let reportReads = 0
+  let stateReads = 0
   page.setDefaultTimeout(18000)
   if (replay) return exerciseOptionReplay(page,origin,route.slice(0,2))
   if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
+    if (offline && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
     if (reports && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
     else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
@@ -132,6 +134,7 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
+  if (offline) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (reports) {
     function checkTraffic(reads) {
@@ -151,8 +154,15 @@ async function exercise(page) {
   if (offline) {
     assert.equal(data.status,'PAUSED')
     assert.deepEqual(data.allowed_actions,['configure','start','stop'])
-    await exerciseBacktest(page,origin)
-    assert.deepEqual(await poll(),data)
+    await exerciseBacktest(page,origin,data)
+    const last = await page.waitForRequest(r => r.url() === origin+'/api/state')
+    const response = await last.response()
+    assert.equal(response?.status(),200)
+    assert.deepEqual(readState(await response.json()),data)
+    const stats = await page.evaluate(() => window.navReads)
+    assert.equal(stats.intervals,1)
+    assert.equal(stats.reads,stateReads)
+    assert.equal(stats.extra,0)
     assert.deepEqual(writes,['backtest','backtest','backtest'])
     assert.deepEqual(faults,[])
     return

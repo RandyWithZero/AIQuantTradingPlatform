@@ -4,6 +4,7 @@ import {flushSync} from 'react-dom'
 import {Desk,Panel,Sections} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
+import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
@@ -162,7 +163,7 @@ const desk = controller(request,snapshot => {
   const key = JSON.stringify(snapshot.data?.config)
   flushSync(() => root.render(<Desk>{t => <>
     <Workspace key={key} {...snapshot} t={t}/>
-    {snapshot.data && <Backtest t={t}/>}
+    {snapshot.data && <Backtest t={t} source={confirmedInputs(snapshot)} busy={snapshot.busy}/>}
     {snapshot.data && <BrokerReports t={t}/>}
     {snapshot.data && <OptionReplay t={t}/>}
   </>}</Desk>))

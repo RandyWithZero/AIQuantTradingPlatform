@@ -195,6 +195,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   async function checkLocked(en) {
     const input = sellQuantity(en)
     assert.ok(await input.isDisabled())
+    assert.ok(await page.locator('#backtest button[type=button]').isDisabled())
     // Include the enclosing fieldset's native lock. An ARIA flag alone cannot prevent editing.
     assert.ok(await input.evaluate(node => node.matches('input:disabled')))
   }

@@ -80,6 +80,7 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 #option-replay dd { font:600 14px var(--mono) }
 #option-replay dt { font-size:13px; margin:4px 0 }
 #backtest form { margin:16px 0 }
+#backtest .sample-controls { align-items:center }
 #backtest form > fieldset { grid-template-columns:repeat(2,minmax(0,1fr)) auto; align-items:end }
 #backtest fieldset fieldset { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end }
 #backtest legend { padding:0 0 6px; font-weight:600 }
