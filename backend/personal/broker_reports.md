@@ -13,7 +13,7 @@
 
 ## 原委托核对
 
-同次串行回放共用一个 `StockReports` 实例。收件必须传入独立的只读原委托，原两参调用会报 `TypeError`。调用方在读取回报前从受信本地计划选定原件，不能按回报补齐。样本核对不证明真实券商身份或委托来源。工作台展示继续单独使用 `convert_stock`，不登记收件。
+同次串行回放共用一个 `StockReports` 实例。收件必须传入独立的只读原委托，原两参调用会报 `TypeError`。调用方在读取回报前从受信本地计划选定原件，不能按回报补齐。样本核对不证明真实券商身份或委托来源。
 
 ```python
 from backend.personal.broker_reports import OriginalStockOrder, StockReports
@@ -45,12 +45,12 @@ first = reports.receive("TIGER", raw, original=original)
 
 顶层固定为 `synthetic=true`、`connected=false`、`live_enabled=false`、`allow_options=false` 和 `sources`。后者为数组，依次两项，各含 `source`（`IBKR`、`TIGER`）、`stocks` 和 `options`。两来源数值相同，切换时仅选择对应项。以下为每项的数组预期，非运行输出。
 
-`stocks` 的持仓已含美股原有 7 股、港股原有 100 股。费用为本币分。
+每次读取先独立取齐四份固定 BUY 原委托，然后用本次专属的同一个 `StockReports` 接收四份股票回报。仅收件成功才标记 `match_status="MATCHED"`。原限价 `limit_minor` 取自委托，成交价 `fill_price_minor` 取自实际转换的成交，均为每股本币分。展示样本限价比成交价高一档，与上方等价专项分开。持仓已含美股原有 7 股、港股原有 100 股。费用为整笔本币分。
 
 ```json
 [
-  {"contract_id":"US-S","instrument_id":"SYNTH","currency":"USD","filled_shares":10,"position_shares":17,"fee_minor":125},
-  {"contract_id":"HK-S","instrument_id":"HK_SYNTH","currency":"HKD","filled_shares":200,"position_shares":300,"fee_minor":230}
+  {"contract_id":"US-S","instrument_id":"SYNTH","currency":"USD","filled_shares":10,"position_shares":17,"fee_minor":125,"match_status":"MATCHED","limit_minor":1001,"fill_price_minor":1000},
+  {"contract_id":"HK-S","instrument_id":"HK_SYNTH","currency":"HKD","filled_shares":200,"position_shares":300,"fee_minor":230,"match_status":"MATCHED","limit_minor":2005,"fill_price_minor":2000}
 ]
 ```
 
@@ -65,7 +65,7 @@ first = reports.receive("TIGER", raw, original=original)
 ]
 ```
 
-任一路样本读取或转换失败，函数抛出 `ValueError("BROKER_REPORTS_UNAVAILABLE")`，不返回半份结果。接线时整份拒显，清空旧值，不向模拟账户或盈亏汇总传递回报。
+任一路缺件、错绑、越限或转换失败，整批返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`。清空两来源旧值，下一次显式读取重新核对全批。回报独立于模拟账户和盈亏汇总。
 
 ## 专项
 
