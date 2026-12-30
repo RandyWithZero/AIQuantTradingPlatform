@@ -600,8 +600,8 @@ function controlSequence(...frames) {
   return {update:desk.update,calls,get latest() {return latest}}
 }
 
-async function checkOpeningConflict(valid,invalid) {
-  assert.throws(() => readState(invalid),/first frame/)
+async function checkOpeningConflict(valid,invalid,error = /first frame/) {
+  assert.throws(() => readState(invalid),error)
   const restored = structuredClone(valid)
   const desk = controlSequence(valid,invalid,restored)
   await desk.update()
@@ -725,6 +725,22 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     const denied = structuredClone(data)
     denied.orders.push({...buy,order_id:'two',side:'SELL',qty,exit_id:'first',reason:'NO_POSITION'})
     assert.equal(readState(denied),denied)
+
+    const single = structuredClone(denied)
+    single.orders[1].qty = 1
+    if (route === 'HK-S') {
+      assert.equal(denied.orders[1].qty,100)
+      await checkOpeningConflict(denied,single,/invalid rejected sale quantity/)
+    } else {
+      assert.equal(readState(single),single)
+    }
+
+    const largest = structuredClone(denied)
+    largest.orders[1].qty = route === 'HK-S' ? 999_999_900 : 999_999_999
+    assert.equal(readState(largest),largest)
+    const oversized = structuredClone(denied)
+    oversized.orders[1].qty = 1_000_000_000
+    await checkOpeningConflict(denied,oversized,/invalid rejected sale quantity/)
   })
 
   test(route+' checks the model input tick without inferring a new signal',async () => {
@@ -742,6 +758,14 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     if (route === 'HK-S') {
       await checkOpeningConflict(data,previous)
       await checkOpeningConflict(hold,current)
+      // Each input can land on a five-cent tick that is not a ten-cent tick.
+      const priorTick = structuredClone(hold)
+      priorTick.first_frame.reference_minor = 1985
+      assert.equal(readState(priorTick),priorTick)
+      const openingTick = structuredClone(hold)
+      openingTick.first_frame.price_minor = 2005
+      openingTick.quotes[0].price_minor = 2005
+      assert.equal(readState(openingTick),openingTick)
     } else {
       assert.equal(readState(previous),previous)
       assert.equal(readState(current),current)

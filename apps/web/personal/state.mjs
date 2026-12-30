@@ -226,6 +226,10 @@ export function readState(data) {
       !rows(logs) || !logs.every(l => name(l.code) && utc(l.at))) throw new Error('snapshot')
   const sales = orders.filter(o => o.side === 'SELL')
   if (new Set(sales.map(o => o.exit_id)).size !== sales.length) throw new Error('duplicate exit')
+  // Even NO_POSITION is recorded only after the request passes the size and lot checks.
+  if (sales.some(o => o.status === 'REJECTED' &&
+      (o.qty > MAX_CONFIG_INTEGER || (o.route === 'HK-S' && o.qty % 100 !== 0))))
+    throw new Error('invalid rejected sale quantity')
   if (sales.some(o => o.status === 'FILLED' && o.reason !== null)) throw new Error('unmatched sale')
   // Each FILLED order in the personal simulator has exactly one full execution.
   const unmatched = new Map(orders.filter(o => o.status === 'FILLED').map(o => [o.order_id,o]))
