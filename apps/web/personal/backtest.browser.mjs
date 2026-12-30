@@ -1,16 +1,99 @@
 import assert from 'node:assert/strict'
 
-export async function exerciseBacktest(page,origin,initial) {
+function backtestPanel(page) {
   const panel = page.locator('#backtest')
   const table = panel.locator('table')
   const fields = panel.getByRole('spinbutton')
   const submit = panel.locator('button[type=submit]')
   const copy = panel.locator('button[type=button]')
   const source = panel.locator('#confirmed-inputs')
-  const draft = page.locator('#order-size')
-  const signal = page.locator('input[name=min_move_bps]')
   const language = lang => page.locator('button[lang="'+lang+'"]').click()
   const inputs = () => fields.evaluateAll(nodes => nodes.map(node => node.value))
+  async function checkRows(locale,us,hk) {
+    const headers = locale === 'en' ?
+      ['Market','Currency','Net P&L','Return','Fees','Max drawdown','Closed trades','Win rate'] :
+      ['市场','币种','净收益','收益率','费用','最大回撤','已平仓笔数','胜率']
+    assert.equal(await page.locator('html').getAttribute('lang'),locale)
+    assert.deepEqual(await table.locator('th').allTextContents(),headers)
+    const rows = table.locator('tbody tr')
+    assert.equal(await rows.count(),2)
+    for (const [index,expected] of [us,hk].entries()) {
+      const cells = rows.nth(index).locator('td')
+      assert.deepEqual(await cells.evaluateAll(nodes => nodes.map(node => node.dataset.label)),headers)
+      assert.deepEqual(await cells.allTextContents(),expected)
+    }
+  }
+  return {panel,table,fields,submit,copy,source,language,inputs,checkRows}
+}
+
+// HK-S EXIT only. Forward real polls and a single deliberate backtest, never a control.
+export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
+  const {panel,table,fields,submit,copy,source,language,inputs,checkRows} = backtestPanel(page)
+  const {route,qty,min_move_bps} = paused.config
+  assert.deepEqual([paused.status,route,qty,min_move_bps],['PAUSED','HK-S',200,0])
+  const config = {'US-S':{qty:1,min_move_bps:102},'HK-S':{qty,min_move_bps}}
+  const expected = ['1','102',String(qty),String(min_move_bps)]
+  const endpoint = origin+'/api/backtest'
+  let submitting = false
+  const unexpected = []
+  const guard = intercepted => {
+    const request = intercepted.request()
+    if (request.method() === 'GET' && request.url() === origin+'/api/state') return intercepted.continue()
+    if (submitting && request.method() === 'POST' && request.url() === endpoint) {
+      submitting = false
+      return intercepted.continue()
+    }
+    unexpected.push(request.method())
+    return intercepted.abort()
+  }
+  await page.route('**/*',guard)
+  await page.evaluate(() => { window.navReads.armed = true })
+  await source.filter({hasText:'HK-S'}).waitFor()
+  assert.equal(await source.textContent(),'HK-S · 股数 200 · 涨幅阈值（基点） 0')
+  await fields.nth(0).fill('1')
+  await fields.nth(1).fill('102')
+  await fields.nth(3).fill('83')
+  assert.deepEqual(await inputs(),['1','102','100','83'])
+  await copy.click()
+  assert.deepEqual(await inputs(),expected)
+  await checkPaused(0)
+  assert.deepEqual(unexpected,[])
+  assert.equal(await table.count(),0)
+  assert.equal(await panel.locator('[role=alert]').count(),0)
+  assert.deepEqual(await inputs(),expected)
+
+  submitting = true
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST'),
+    submit.click(),
+  ])
+  assert.equal(submitting,false)
+  assert.equal(response.status(),200)
+  assert.deepEqual(response.request().postDataJSON(),config)
+  const body = await response.json()
+  assert.equal(body.mode,'BACKTEST')
+  assert.deepEqual(body.config,config)
+  assert.deepEqual(body.metrics[1],{
+    strategy:'trend-2-v1',route:'HK-S',currency:'HKD',net_minor:15800,return_bps:158,
+    fees_minor:200,max_drawdown_bps:31,closed_trades:1,win_rate_bps:10000,
+  })
+  await table.waitFor()
+  for (const locale of ['zh-CN','en','zh-CN']) {
+    if (await page.locator('html').getAttribute('lang') !== locale) await language(locale)
+    assert.deepEqual(await inputs(),expected)
+    await checkRows(locale,['US-S','USD','0.00','0.00%','0.00','0.00%','0',''],
+      ['HK-S','HKD','158.00','1.58%','2.00','0.31%','1','100.00%'])
+  }
+  await checkPaused(1)
+  assert.deepEqual(await inputs(),expected)
+  assert.deepEqual(unexpected,[])
+  await page.unroute('**/*',guard)
+}
+
+export async function exerciseBacktest(page,origin,initial) {
+  const {panel,table,fields,submit,copy,source,language,inputs,checkRows} = backtestPanel(page)
+  const draft = page.locator('#order-size')
+  const signal = page.locator('input[name=min_move_bps]')
   let sample = null
   let submitting = false
   const unexpected = []
@@ -41,20 +124,6 @@ export async function exerciseBacktest(page,origin,initial) {
     assert.equal(await table.count(),0)
     assert.equal(await panel.locator('[role=alert]').count(),0)
     await checkLocal()
-  }
-  async function checkRows(locale,us,hk) {
-    const headers = locale === 'en' ?
-      ['Market','Currency','Net P&L','Return','Fees','Max drawdown','Closed trades','Win rate'] :
-      ['市场','币种','净收益','收益率','费用','最大回撤','已平仓笔数','胜率']
-    assert.equal(await page.locator('html').getAttribute('lang'),locale)
-    assert.deepEqual(await table.locator('th').allTextContents(),headers)
-    const rows = table.locator('tbody tr')
-    assert.equal(await rows.count(),2)
-    for (const [index,expected] of [us,hk].entries()) {
-      const cells = rows.nth(index).locator('td')
-      assert.deepEqual(await cells.evaluateAll(nodes => nodes.map(node => node.dataset.label)),headers)
-      assert.deepEqual(await cells.allTextContents(),expected)
-    }
   }
   await page.evaluate(() => { window.navReads.armed = true })
   await page.getByRole('button',{name:'页面导航'}).click()

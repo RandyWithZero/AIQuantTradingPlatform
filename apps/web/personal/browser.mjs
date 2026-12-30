@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
-import {exerciseBacktest} from './backtest.browser.mjs'
+import {exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {exerciseBuyLimit} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
@@ -21,6 +21,7 @@ const replay = route === 'US_OPTIONS' || route === 'HK_OPTIONS'
 const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
 const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
+const hkExit = exiting && route === 'HK-S'
 const buyLimit = reason === 'BUY_LIMIT'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
@@ -101,15 +102,17 @@ async function exercise(page) {
   const faults = []
   let reportReads = 0
   let stateReads = 0
+  let hkRuns = 0
   page.setDefaultTimeout(18000)
   if (replay) return exerciseOptionReplay(page,origin,route.slice(0,2))
   if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
-    if (offline && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
+    if ((offline || hkExit) && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
     if (reports && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
     else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
+    else if (hkExit && r.method() === 'POST' && r.url() === origin+'/api/backtest') hkRuns++
     else if (!offline && r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
       faults.push('unexpected request')
@@ -134,7 +137,7 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
-  if (offline) await page.addInitScript(observePolling)
+  if (offline || hkExit) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (reports) {
     function checkTraffic(reads) {
@@ -151,18 +154,21 @@ async function exercise(page) {
     checkTraffic(synthetic ? 6 : 1)
     return
   }
-  if (offline) {
-    assert.equal(data.status,'PAUSED')
-    assert.deepEqual(data.allowed_actions,['configure','start','stop'])
-    await exerciseBacktest(page,origin,data)
-    const last = await page.waitForRequest(r => r.url() === origin+'/api/state')
+  async function checkPausedPoll(baseline) {
+    const last = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
     const response = await last.response()
     assert.equal(response?.status(),200)
-    assert.deepEqual(readState(await response.json()),data)
+    assert.deepEqual(readState(await response.json()),baseline)
     const stats = await page.evaluate(() => window.navReads)
     assert.equal(stats.intervals,1)
     assert.equal(stats.reads,stateReads)
     assert.equal(stats.extra,0)
+  }
+  if (offline) {
+    assert.equal(data.status,'PAUSED')
+    assert.deepEqual(data.allowed_actions,['configure','start','stop'])
+    await exerciseBacktest(page,origin,data)
+    await checkPausedPoll(data)
     assert.deepEqual(writes,['backtest','backtest','backtest'])
     assert.deepEqual(faults,[])
     return
@@ -197,6 +203,15 @@ async function exercise(page) {
       data = await press('应用配置')
     }
     assert.deepEqual([data.config.route,data.config.qty,data.config.stop_loss_bps],[route,qty,500])
+    if (hkExit) {
+      // Sample a fresh scheduled GET after each step, outside the EXIT timing window.
+      await exerciseConfirmedHK(page,origin,data,async expectedRuns => {
+        await checkPausedPoll(data)
+        assert.equal(hkRuns,expectedRuns)
+        assert.deepEqual(writes,['configure'])
+        assert.deepEqual(faults,[])
+      })
+    }
     let startBy
     if (exiting) {
       // Arm after initial load and any configuration. Time the next page GET
@@ -234,6 +249,7 @@ async function exercise(page) {
       const paused = await press('暂停',until(pauseBy))
       assert.deepEqual(paused.fills,bought.fills)
       await exerciseExit(page,paused,press,writes)
+      if (hkExit) assert.equal(hkRuns,1)
       assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
       assert.deepEqual(faults,[])
       return
