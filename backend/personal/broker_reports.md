@@ -11,7 +11,29 @@
 | US-S | 10 | 10 | USD | 1000 | 125 |
 | HK-S | 200 | 2 | HKD | 2000 | 230 |
 
-同次回放共用一个 `StockReports` 实例，调用 `receive(source, raw)`。按来源、账户、订单号留存首件，规范化结果相同的重投返回 `None`。同键改值或同来源同账户下成交号跨单复用抛出 `ValueError`，保留原件。未知状态在写入去重表前拒绝。每单只支持一次全成或无成交的撤单、拒单。没有部分成交累加或跨进程去重。
+## 原委托核对
+
+同次串行回放共用一个 `StockReports` 实例。收件必须传入独立的只读原委托，原两参调用会报 `TypeError`。调用方在读取回报前从受信本地计划选定原件，不能按回报补齐。样本核对不证明真实券商身份或委托来源。工作台展示继续单独使用 `convert_stock`，不登记收件。
+
+```python
+from backend.personal.broker_reports import OriginalStockOrder, StockReports
+from backend.simulator.markets.evidence import Config
+
+original = OriginalStockOrder(
+    source="TIGER", config=Config("SIMULATOR", "A", False, False, "HK-S"),
+    order_id="O-HK", venue="SIM-HK-EQ", instrument_id="HK_SYNTH",
+    currency="HKD", side="BUY", shares=200, lots=2, limit_minor=2000,
+)
+reports = StockReports()
+# raw 为上方老虎样本中 HK-S 对象的 UTF-8 JSON 字节
+first = reports.receive("TIGER", raw, original=original)
+```
+
+每次先转换并核来源、环境、账户、双开关、单号、市场合约、交易所、标的、币种及方向，再核股数、手数和限价。IBKR 按股，TIGER 另核报文中的手数。持仓快照不参与成交量计算。限价须为正整数本币分且对齐最小价位。买价不高于限价，卖价不低于限价，等价均可。撤单、拒单仍须核原件且不得带成交。
+
+错件抛出 `ValueError`，不占订单号或成交号。通过后才按来源、账户、订单号留存原委托和规范化回报。二者均相同的重投返回 `None`。同键换件（含改成仍可成交的另一限价）或同来源同账户下成交号跨单复用均拒绝，保留首件。每单只支持一次全成或无成交撤拒，不跨进程去重。
+
+定向对照见 `tests/personal/test_broker_reports.py`。两来源分别按美股 1000 美分、港股 2000 港分核买卖。每档为 1 美分或 5 港分。先送越限一档的错件，再用相同订单号和成交号送等价或优价一档的正件，重投只收一次。另核订单与成交股数同步翻倍、手数仍自洽的错件。
 
 ## 期权
 

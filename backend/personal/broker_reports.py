@@ -103,6 +103,46 @@ def convert_stock(source: str, raw: bytes) -> StockReport:
                        packet["at"], order, side, status, qty, held, fill)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OriginalStockOrder:
+    """Independent local limit-order evidence. All quantities are whole shares or lots."""
+
+    source: str
+    config: Config
+    order_id: str
+    venue: str
+    instrument_id: str
+    currency: str
+    side: str
+    shares: int
+    lots: int
+    limit_minor: int
+
+
+def _match(original: OriginalStockOrder, report: StockReport) -> None:
+    require(type(original) is OriginalStockOrder and type(original.config) is Config,
+            "INVALID_ORIGINAL")
+    original.config.check()
+
+    # convert_stock already checks the packet's venue and share unit against its route.
+    rule = example(report.route)["binding"]
+    expected = (original.source, original.config.account_id, original.order_id,
+                original.config.route, original.venue, original.instrument_id,
+                original.currency, original.side)
+    actual = (report.source, report.account_id, report.order_id, report.route,
+              rule["venue"], report.instrument_id, report.currency, report.side)
+    require(all(type(field) is str for field in expected) and expected == actual, "ORIGINAL_MISMATCH")
+    require(positive(original.shares) and positive(original.lots)
+            and original.lots * rule["lot_size"] == original.shares, "INVALID_ORIGINAL_QUANTITY")
+    require(original.shares == report.qty, "ORIGINAL_MISMATCH")
+    require(positive(original.limit_minor) and original.limit_minor % rule["tick_minor"] == 0,
+            "INVALID_ORIGINAL_LIMIT")
+    if report.execution is not None:
+        price = report.execution.price_minor
+        require(price <= original.limit_minor if original.side == "BUY"
+                else price >= original.limit_minor, "LIMIT_VIOLATION")
+
+
 class StockReports:
     """One local run, one terminal packet per order. Never sum position snapshots."""
 
@@ -110,17 +150,18 @@ class StockReports:
         self._orders = {}
         self._executions = set()
 
-    def receive(self, source: str, raw: bytes) -> StockReport | None:
+    def receive(self, source: str, raw: bytes, *, original: OriginalStockOrder) -> StockReport | None:
         report = convert_stock(source, raw)
+        _match(original, report)
         scope = (source, report.account_id)
         key = (*scope, report.order_id)
         prior = self._orders.get(key)
         if prior is not None:
-            require(prior == report, "ORDER_CONFLICT")
+            require(prior == (original, report), "ORDER_CONFLICT")
             return None
         if report.execution is not None:
             execution_key = (*scope, report.execution.execution_id)
             require(execution_key not in self._executions, "EXECUTION_CONFLICT")
             self._executions.add(execution_key)
-        self._orders[key] = report
+        self._orders[key] = (original, report)
         return report

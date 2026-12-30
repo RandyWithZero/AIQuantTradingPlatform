@@ -1,10 +1,27 @@
 """Local synthetic packets only. No demo runtime or account connection."""
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from backend.core.markets.samples import decode, encode
-from backend.personal.broker_reports import Execution, StockReport, StockReports, convert_stock
+from backend.personal.broker_reports import (
+    Execution, OriginalStockOrder, StockReport, StockReports, convert_stock,
+)
+from backend.simulator.markets.evidence import Config
+
+
+def original_order(source, route, side="BUY"):
+    # Local plan chosen before reading the wire. No values come from the report.
+    order, venue, instrument, currency, shares, lots, limit = {
+        "US-S": ("O-US", "SIM-US-EQ", "SYNTH", "USD", 10, 10, 1000),
+        "HK-S": ("O-HK", "SIM-HK-EQ", "HK_SYNTH", "HKD", 200, 2, 2000),
+    }[route]
+    return OriginalStockOrder(
+        source=source, config=Config("SIMULATOR", "A", False, False, route),
+        order_id=order, venue=venue, instrument_id=instrument, currency=currency,
+        side=side, shares=shares, lots=lots, limit_minor=limit,
+    )
 
 
 def packet(source, route):
@@ -19,22 +36,24 @@ def packet(source, route):
 def test_same_numbers_independent_sources(route, instrument, currency, qty, price, fee):
     reports = StockReports()
     for source in ("IBKR", "TIGER"):
+        original = original_order(source, route)
         value = packet(source, route)
         raw = encode(value)
         expected = StockReport(
             source, "A", route, instrument, currency, value["at"], f"O-{route[:2]}",
             "BUY", "FILLED", qty, qty, Execution(f"E-{route[:2]}", qty, price, fee), "SHARE",
         )
-        assert reports.receive(source, raw) == expected
-        assert reports.receive(source, raw) is None
+        assert reports.receive(source, raw, original=original) == expected
+        assert reports.receive(source, raw, original=original) is None
 
 
 @pytest.mark.parametrize("source,position_field", [("IBKR", "position"), ("TIGER", "held_shares")])
 @pytest.mark.parametrize("route,filled,held", [("US-S", 10, 17), ("HK-S", 200, 300)])
 def test_position_includes_prior_shares(source, position_field, route, filled, held):
+    original = original_order(source, route)
     value = packet(source, route)
     value[position_field] = held
-    report = convert_stock(source, encode(value))
+    report = StockReports().receive(source, encode(value), original=original)
 
     assert report.qty_unit == "SHARE"
     assert report.qty == filled
@@ -45,18 +64,129 @@ def test_position_includes_prior_shares(source, position_field, route, filled, h
         assert value["lots"] * 100 == report.execution.qty
 
 
+@pytest.mark.parametrize("source", ["IBKR", "TIGER"])
+@pytest.mark.parametrize("route,tick", [("US-S", 1), ("HK-S", 5)])
+@pytest.mark.parametrize("side,improvement", [("BUY", -1), ("SELL", 1)])
+@pytest.mark.parametrize("better", [False, True], ids=["at-limit", "better"])
+def test_limit_before_dedup(source, route, tick, side, improvement, better):
+    original = original_order(source, route, side)
+    value = packet(source, route)
+    value["action" if source == "IBKR" else "side"] = side
+
+    def priced(price):
+        if source == "IBKR":
+            value["execution"]["price"] = f"{price // 100}.{price % 100:02d}"
+        else:
+            value["trade"]["price_minor"] = price
+        return encode(value)
+
+    reports = StockReports()
+    bad = priced(original.limit_minor - improvement * tick)
+    with pytest.raises(ValueError, match="^LIMIT_VIOLATION$"):
+        reports.receive(source, bad, original=original)
+    price = original.limit_minor + improvement * tick if better else original.limit_minor
+    good = priced(price)
+    accepted = reports.receive(source, good, original=original)
+    assert accepted.side == side and accepted.execution.price_minor == price
+    assert accepted.execution.qty == original.shares
+    with pytest.raises(ValueError, match="^LIMIT_VIOLATION$"):
+        reports.receive(source, bad, original=original)
+    assert reports.receive(source, good, original=original) is None
+
+
+@pytest.mark.parametrize("source", ["IBKR", "TIGER"])
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+def test_consistent_wrong_fill_does_not_claim_either_key(source, route):
+    original = original_order(source, route)
+    value = packet(source, route)
+    good = encode(value)
+    # The packet is internally consistent, including both IDs and the lot conversion.
+    if source == "IBKR":
+        value["totalQuantity"] = value["execution"]["shares"] = value["position"] = original.shares * 2
+    else:
+        value["lots"] *= 2
+        value["quantity"] = value["trade"]["quantity"] = value["held_shares"] = original.shares * 2
+    wrong = encode(value)
+    assert convert_stock(source, wrong).execution.qty == original.shares * 2
+    reports = StockReports()
+    with pytest.raises(ValueError, match="^ORIGINAL_MISMATCH$"):
+        reports.receive(source, wrong, original=original)
+    assert reports.receive(source, good, original=original).execution.qty == original.shares
+    assert reports.receive(source, good, original=original) is None
+
+
+@pytest.mark.parametrize("source", ["IBKR", "TIGER"])
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+@pytest.mark.parametrize("field", [
+    "source", "order_id", "route", "venue", "instrument_id", "currency", "side",
+])
+def test_original_mismatch_never_consumes_ids(source, route, field):
+    original = original_order(source, route)
+    changes = {
+        "source": dict(source="TIGER" if source == "IBKR" else "IBKR"),
+        "order_id": dict(order_id="OTHER"),
+        "route": dict(config=replace(original.config, route="HK-S" if route == "US-S" else "US-S")),
+        "venue": dict(venue="OTHER"),
+        "instrument_id": dict(instrument_id="OTHER"),
+        "currency": dict(currency="HKD" if route == "US-S" else "USD"),
+        "side": dict(side="SELL"),
+    }
+    wrong = replace(original, **changes[field])
+    raw = encode(packet(source, route))
+    reports = StockReports()
+    with pytest.raises(ValueError, match="^ORIGINAL_MISMATCH$"):
+        reports.receive(source, raw, original=wrong)
+    assert reports.receive(source, raw, original=original).order_id == original.order_id
+    with pytest.raises(ValueError, match="^ORIGINAL_MISMATCH$"):
+        reports.receive(source, raw, original=wrong)
+    assert reports.receive(source, raw, original=original) is None
+
+
+@pytest.mark.parametrize("source", ["IBKR", "TIGER"])
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+def test_original_scope_units_and_rebinding(source, route):
+    original = original_order(source, route)
+    scope = original.config
+    raw = encode(packet(source, route))
+    reports = StockReports()
+    with pytest.raises(TypeError):
+        reports.receive(source, raw)
+    for invalid, reason in [
+        (None, "INVALID_ORIGINAL"),
+        (replace(original, config=replace(scope, account_id="B")), "CONFIG_UNSAFE"),
+        (replace(original, config=replace(scope, live_enabled=True)), "CONFIG_UNSAFE"),
+        (replace(original, config=replace(scope, allow_options=True)), "CONFIG_UNSAFE"),
+        (replace(original, config=replace(scope, route=route[:2] + "-C")), "OPTIONS_DISABLED"),
+        (replace(original, lots=original.lots + 1), "INVALID_ORIGINAL_QUANTITY"),
+        (replace(original, shares=float(original.shares)), "INVALID_ORIGINAL_QUANTITY"),
+        (replace(original, limit_minor=True), "INVALID_ORIGINAL_LIMIT"),
+        (replace(original, limit_minor=0), "INVALID_ORIGINAL_LIMIT"),
+    ]:
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            reports.receive(source, raw, original=invalid)
+    if route == "HK-S":
+        with pytest.raises(ValueError, match="^INVALID_ORIGINAL_LIMIT$"):
+            reports.receive(source, raw, original=replace(original, limit_minor=2001))
+    assert reports.receive(source, raw, original=original).qty == original.shares
+    # A different, still marketable limit cannot replace the original on replay.
+    with pytest.raises(ValueError, match="^ORDER_CONFLICT$"):
+        reports.receive(source, raw, original=replace(original, limit_minor=original.limit_minor + 5))
+    assert reports.receive(source, raw, original=original) is None
+
+
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
 @pytest.mark.parametrize("source,status", [("IBKR", "status"), ("TIGER", "state")])
 def test_unknown_status_never_consumes_ids(route, source, status):
     reports = StockReports()
+    original = original_order(source, route)
     value = packet(source, route)
     unknown = encode({**value, status: "UNMAPPED"})
     with pytest.raises(ValueError, match="^UNKNOWN_STATUS$"):
-        reports.receive(source, unknown)
-    assert reports.receive(source, encode(value)).execution is not None
+        reports.receive(source, unknown, original=original)
+    assert reports.receive(source, encode(value), original=original).execution is not None
     with pytest.raises(ValueError, match="^UNKNOWN_STATUS$"):
-        reports.receive(source, unknown)
-    assert reports.receive(source, encode(value)) is None
+        reports.receive(source, unknown, original=original)
+    assert reports.receive(source, encode(value), original=original) is None
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
@@ -66,15 +196,17 @@ def test_unknown_status_never_consumes_ids(route, source, status):
 ])
 def test_conflicts_do_not_replace_original(route, source, order, fill, fee, changed):
     reports = StockReports()
+    original = original_order(source, route)
     value = packet(source, route)
     raw = encode(value)
-    reports.receive(source, raw)
+    reports.receive(source, raw, original=original)
     with pytest.raises(ValueError, match="^ORDER_CONFLICT$"):
-        reports.receive(source, encode({**value, fill: {**value[fill], fee: changed}}))
+        altered = {**value, fill: {**value[fill], fee: changed}}
+        reports.receive(source, encode(altered), original=original)
     value[order] = value[fill][order] = "OTHER"
     with pytest.raises(ValueError, match="^EXECUTION_CONFLICT$"):
-        reports.receive(source, encode(value))
-    assert reports.receive(source, raw) is None
+        reports.receive(source, encode(value), original=replace(original, order_id="OTHER"))
+    assert reports.receive(source, raw, original=original) is None
 
 
 @pytest.mark.parametrize("source,status,fill,wire,expected", [
@@ -84,12 +216,16 @@ def test_conflicts_do_not_replace_original(route, source, order, fill, fee, chan
     ("TIGER", "state", "trade", "REJECTED", "REJECTED"),
 ])
 def test_unfilled_terminal_has_no_execution(source, status, fill, wire, expected):
+    original = original_order(source, "US-S")
     value = packet(source, "US-S")
     value[status] = wire
     with pytest.raises(ValueError, match="^STATUS_MISMATCH$"):
         convert_stock(source, encode(value))
     value[fill] = None
-    result = convert_stock(source, encode(value))
+    reports = StockReports()
+    with pytest.raises(ValueError, match="^ORIGINAL_MISMATCH$"):
+        reports.receive(source, encode(value), original=replace(original, side="SELL"))
+    result = reports.receive(source, encode(value), original=original)
     assert result.status == expected and result.execution is None
 
 
