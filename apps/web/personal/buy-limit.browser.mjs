@@ -3,25 +3,27 @@ import {createHash} from 'node:crypto'
 
 // Independent expectations for the two fixed tapes, including after a new
 // configuration, a later quote, a sale or a restart.
-export async function checkFirstFrame(page,data,route,en,outcome,threshold = 0) {
+export async function checkFirstFrame(page,data,route,en,outcome,threshold = 0,model = 'offline') {
   const us = route === 'US-S'
   const hold = outcome === 'HOLD'
   const at = '2026-03-09T'+(us ? '13:30' : '05:00')+':00.000Z'
   assert.deepEqual(data.first_frame,{
-    route,at,currency:us ? 'USD' : 'HKD',model:'offline',action:hold ? 'HOLD' : 'BUY',
+    route,at,currency:us ? 'USD' : 'HKD',model,action:hold ? 'HOLD' : 'BUY',
     min_move_bps:threshold,price_minor:us ? 1000 : 2000,reference_minor:us ? 990 : 1980,
   })
   const panel = page.locator('#opening-decision')
   await panel.locator('time').waitFor()
   assert.equal(await panel.locator('h3').textContent(),en ? 'First quote decision' : '首帧开仓判断')
   const labels = en ? ['Offline model signal','Opening order outcome','Original threshold (bps)',
-    'First quote','Reference (synthetic prior close)','Market','Quote time (UTC)'] :
-    ['离线模型判断','开仓执行结果','当时涨幅阈值（基点）','首帧报价','参考价（合成前收）','市场','报价时间（UTC）']
+    'Original model','First quote','Reference (synthetic prior close)','Market','Quote time (UTC)'] :
+    ['离线模型判断','开仓执行结果','当时涨幅阈值（基点）','当时模型','首帧报价','参考价（合成前收）','市场','报价时间（UTC）']
   const values = [
     hold ? (en ? 'Hold · HOLD' : '观望 · HOLD') : (en ? 'Buy signal · BUY' : '买入信号 · BUY'),
     hold ? (en ? 'No opening order' : '未提交开仓订单') :
       outcome === 'FILLED' ? (en ? 'Filled' : '已成交') : (en ? 'Rejected' : '已拒绝'),
-    String(threshold),us ? '10.00 USD' : '20.00 HKD',us ? '9.90 USD' : '19.80 HKD',
+    String(threshold),model === 'hold_only' ? (en ? 'Hold only · hold_only' : '只观望 · hold_only') :
+      (en ? 'Price threshold · offline' : '涨幅阈值 · offline'),
+    us ? '10.00 USD' : '20.00 HKD',us ? '9.90 USD' : '19.80 HKD',
     route,at.replace('T',' ').replace('Z',''),
   ]
   if (outcome === 'REJECTED') {
@@ -40,10 +42,13 @@ export async function checkFirstFrame(page,data,route,en,outcome,threshold = 0) 
 
 // Use only the desk's controls and polls. The order reference binds the first
 // synthetic instant to SIMULATOR/A, the strategy and the selected market.
-export async function exerciseOpening(page,initial,press,poll,first,qty,currency,hold) {
+export async function exerciseOpening(page,initial,press,poll,first,qty,currency,reason) {
   const {route,at,price_minor} = first
-  const config = {strategy:'demo',model:'offline',route,qty,max_shares:200,
-    max_order_minor:hold ? 500000 : qty*price_minor-1,stop_loss_bps:500,min_move_bps:hold ? 102 : 0}
+  const hold = reason !== 'BUY_LIMIT'
+  const passive = reason === 'HOLD_ONLY'
+  const config = {strategy:'demo',model:passive ? 'hold_only' : 'offline',route,qty,max_shares:200,
+    max_order_minor:passive ? qty*price_minor : hold ? 500000 : qty*price_minor-1,
+    stop_loss_bps:500,min_move_bps:passive ? 101 : hold ? 102 : 0}
   const intent = JSON.stringify(['SIMULATOR','A',config.strategy,route,at])
   const order_id = 'I'+createHash('sha256').update(intent).digest('hex')
   const order = {order_id,strategy:config.strategy,route,currency,at,qty,price_minor,
@@ -70,8 +75,9 @@ export async function exerciseOpening(page,initial,press,poll,first,qty,currency
 
   await page.locator('fieldset select:has(option[value="HK-S"])').selectOption(route)
   await page.getByRole('spinbutton',{name:/每单股数/}).fill(String(qty))
-  if (hold) await page.locator('input[name="min_move_bps"]').fill('102')
-  else await page.getByRole('spinbutton',{name:/单笔限额/}).fill(String(config.max_order_minor))
+  if (passive) await page.locator('select[name="model"]').selectOption('hold_only')
+  if (hold) await page.locator('input[name="min_move_bps"]').fill(String(config.min_move_bps))
+  if (!hold || passive) await page.getByRole('spinbutton',{name:/单笔限额/}).fill(String(config.max_order_minor))
   const configured = await press('应用配置')
   checkBook(configured)
   assert.equal(configured.status,'PAUSED')
@@ -93,7 +99,7 @@ export async function exerciseOpening(page,initial,press,poll,first,qty,currency
   async function checkPage(lang) {
     const en = lang === 'en'
     assert.equal(await page.locator('html').getAttribute('lang'),lang)
-    await checkFirstFrame(page,data,route,en,hold ? 'HOLD' : 'REJECTED',config.min_move_bps)
+    await checkFirstFrame(page,data,route,en,hold ? 'HOLD' : 'REJECTED',config.min_move_bps,config.model)
     const orders = en ? 'Orders and risk checks' : '订单与风控'
     const empty = en ? ['Booked fills','Strategy results'] : ['已入账成交','策略表现']
     if (hold) empty.push(orders)

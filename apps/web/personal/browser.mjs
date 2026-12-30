@@ -26,19 +26,19 @@ const exiting = reason === 'EXIT'
 const exitReopen = reason === 'EXIT_REOPEN'
 const hkExit = exiting && route === 'HK-S'
 const buyLimit = reason === 'BUY_LIMIT'
-const hold = reason === 'HOLD'
+const hold = reason === 'HOLD' || reason === 'HOLD_ONLY'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
 else if (strategy) {
   assert.equal(process.argv.length,5)
-  assert.ok(['US-S','HK-S'].includes(route) && ['FILLED','HOLD','REJECTED'].includes(argument))
+  assert.ok(['US-S','HK-S'].includes(route) && ['FILLED','HOLD','HOLD_ONLY','REJECTED'].includes(argument))
 } else if (exitReopen) {
   assert.ok(['US-S','HK-S'].includes(route))
   assert.equal(process.argv.length,5)
   assert.match(reopen,/^[a-f0-9]{64}\.[a-f0-9]{64}$/)
 } else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','HOLD','DELAYED_REOPEN'].includes(reason))
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','HOLD','HOLD_ONLY','DELAYED_REOPEN'].includes(reason))
   if (exiting || buyLimit || hold || delayed) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
@@ -536,7 +536,7 @@ async function exercise(page) {
     for (const key of ['orders','quotes','fills','metrics','logs']) assert.deepEqual(data[key],[])
     assert.ok(data.accounts.every(a => a.cash_minor === 1000000 && !a.shares && !a.reserved_minor))
     if (buyLimit || hold) {
-      await exerciseOpening(page,data,press,poll,tape[0],qty,currency,hold)
+      await exerciseOpening(page,data,press,poll,tape[0],qty,currency,reason)
       assert.deepEqual(writes,['configure','start'])
       assert.deepEqual(faults,[])
       return
@@ -658,7 +658,7 @@ else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control r
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
-else if (hold) console.log(route,'HOLD · no orders or fills')
+else if (hold) console.log(route,reason,'· no orders or fills')
 else if (exiting) console.log(route,'EXIT · 2 sales',digest)
 else if (exitReopen) console.log(route,'EXIT_REOPEN · PAUSED, 1 reconciliation, no writes')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)

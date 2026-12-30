@@ -8,7 +8,7 @@ import {StrategyReplay} from './strategy-replay.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
-import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,hundredths,stoppedLabel} from './state.mjs'
+import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,hundredths,modelLabel,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
 
@@ -21,6 +21,7 @@ function OpeningDecision({data,t}) {
     [t('modelDecision'),(buy ? t('buySignal') : t('holdSignal'))+' · '+frame.action],
     [t('executionResult'),order ? orderLabel(order.status,t) : t('noOpeningOrder')],
     [t('openingThreshold'),frame.min_move_bps],
+    [t('openingModel'),modelLabel(frame.model,t)+' · '+frame.model],
     [t('openingPrice'),hundredths(frame.price_minor)+' '+frame.currency],
     [t('referencePrice'),hundredths(frame.reference_minor)+' '+frame.currency],
     [t('market'),frame.route],
@@ -76,7 +77,8 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
       <fieldset disabled={disabled}>
         <label>{t('strategy')}<input name="strategy" value={form.strategy} readOnly/></label>
         <label>{t('model')}<select {...field('model')}>
-          <option value="offline">{t('offlineModel')}</option>
+          <option value="offline">{modelLabel('offline',t)}</option>
+          <option value="hold_only">{modelLabel('hold_only',t)}</option>
         </select></label>
         <label>{t('market')}<select {...field('route')} disabled={!!lockedRoute}
           aria-describedby={lockedRoute ? 'market-lock' : undefined}>

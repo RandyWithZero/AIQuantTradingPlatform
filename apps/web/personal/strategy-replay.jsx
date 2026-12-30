@@ -1,6 +1,6 @@
 import {useLayoutEffect,useRef,useState} from 'react'
 import {Panel} from './shell.jsx'
-import {currency,hundredths} from './state.mjs'
+import {currency,hundredths,modelLabel} from './state.mjs'
 import {orderLabel,reasonLabel} from './exit.mjs'
 import {loadReplay} from './strategy-replay.mjs'
 
@@ -63,7 +63,7 @@ export function StrategyReplay({config,busy,t}) {
     <Panel title={t('strategyReplay')} icon="market">
       <p className="quiet">{t('strategyHint')}</p>
       <Fields name="settings" rows={[
-        [t('replaySettings'),config.strategy+' · '+config.model],
+        [t('replaySettings'),config.strategy+' · '+modelLabel(config.model,t)+' · '+config.model],
         [t('market'),config.route+' · '+currency[config.route]],
         [t('orderSize'),config.qty],
         [t('threshold'),legacy ? 0 : config.min_move_bps],

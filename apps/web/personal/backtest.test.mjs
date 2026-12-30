@@ -25,7 +25,16 @@ for (const route of ['US-S','HK-S']) {
       end_reason:'COMPLETE',end_at:minute+':04.000Z',end_price_minor:usd ? 940 : 1880}
     const hold = {...rejected,config:{...saved,min_move_bps:102},outcome:'HOLD',reason:null,
       first_frame:{...first,min_move_bps:102,action:'HOLD'}}
-    for (const data of [fill,rejected,hold]) {
+    const selected = {...saved,model:'hold_only'}
+    const passive = {...hold,config:selected,first_frame:{...first,model:'hold_only',action:'HOLD'}}
+    assert.throws(() => readReplay(fill,selected),/replay settings/)
+    assert.throws(() => readReplay(passive,saved),/replay settings/)
+    assert.throws(() => readReplay({...fill,config:selected},selected),/replay quotes/)
+    for (const data of [fill,rejected]) {
+      const config = {...data.config,model:'hold_only'}
+      assert.throws(() => readReplay({...data,config,first_frame:{...first,model:'hold_only'}},config),/replay outcome/)
+    }
+    for (const data of [fill,rejected,hold,passive]) {
       assert.equal(readReplay(data,data.config),data)
       for (const key of ['fees_minor','net_minor','shares','end_at','end_price_minor','first_frame'])
         assert.throws(() => readReplay({...data,[key]:null},data.config))
