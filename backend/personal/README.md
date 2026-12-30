@@ -4,21 +4,18 @@
 
 ## 获准后启动
 
-需本版批准、独立监护、指定断网隔离容器与已核离线依赖。使用 Python 3.11+、时区数据、SQLite、[既有 Python 依赖](../../tests/data/requirements.txt)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。仅含页面的启动方式另需 [Web 依赖](../../apps/web/package-lock.json)。准备干净的离线构建副本，构建产物随代码只读挂入运行环境，专用数据目录 /work 可写。禁止用空文件代替新库或重建缺表。
+各项须有本版批准、独立监护就绪回执、指定断网隔离容器与已核离线依赖。服务使用 Python 3.11+、时区数据、SQLite 和[既有 Python 依赖](../../tests/data/requirements.txt)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。单测按下文获准的节点独立执行，无需先构建或启动页面。纯 API 专项见[同服务急停与重启约定](#同服务急停与重启约定)。
 
-```sh
-set -eu
-cd apps/web
-mkdir personal/dist
-node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
-cp personal/index.html personal/dist/
-cd ../..
-python -B -m backend.personal --db /work/demo.sqlite3 --db-mode new
-```
+完整页面按 [Ops 离线说明](../../ops/personal/README.md) 使用 [offline.sh](../../ops/personal/offline.sh)。以下命令从只读的 `/src` 执行。
 
-首次用 `--db-mode new` 独占创建，已有文件即停。原进程退出、核实原库后用 `python -B -m backend.personal --db /work/demo.sqlite3 --db-mode existing`，缺库、空库或对账失败即停。两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径，不补建或切换模式。旧调用省略 `--db-mode` 时仍按路径是否存在选择，不能据此保证只重开。外层须核对原库身份、持续独占目录并投送同版产物。
+1. 构建副本预置只读 [Web 依赖](../../apps/web/package-lock.json)，单独挂载可写 `/out`，不挂数据目录。执行 `sh ops/personal/offline.sh build` 新建 `/out/dist`，目录已存在即停。
+2. 构建成功后，外层核对同版 `index.html`、`app.js`、`app.css` 三件齐全，将整个 `/out/dist` 只读挂载到运行副本预留的 `/src/apps/web/personal/dist`。缺件或混版不得启动。
+3. 每市每案独占持久可写的 `/work`。新案须确认 `/work` 为空，再执行 `sh ops/personal/offline.sh start-new`（`--db-mode new`）。
+4. 仅在同案重开时，由外层确认原进程退出、验明 `/work/demo.sqlite3` 是本案原库后，才可执行 `sh ops/personal/offline.sh start-existing`（`--db-mode existing`）。外层须持续独占数据目录。
 
-同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径。旧调用省略 `--db-mode` 会按路径是否存在推断模式，缺库时可能新建。新建遇已有文件、重开遇缺库或空库、对账失败均须停步。禁止预建空文件、补表、换库或省略模式重试。
+
+等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -69,7 +66,14 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.
 
 ## 同服务急停与重启约定
 
-页面与验收端串行使用 `http://127.0.0.1:8765`，每案独立新库，重启只复用本案原库。页面继续使用上面的启动方式。后端专项用 `python -B -m backend.personal --api-only --db /work/http.sqlite3`，同一 Desk、引擎与两秒自动步进，静态资源返回 404，无需构建页面。两种方式均等服务打印就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。
+完整页面与纯 API 专项串行使用 `http://127.0.0.1:8765`。页面沿用上文离线入口。单独验收后端时，`--api-only` 使用同一 Desk、引擎与两秒自动步进，静态资源返回 404，无需构建或投送页面。
+
+仅在获准手动启动纯 API 专项时，从 `/src` 按本案阶段择一执行，外层负责持续独占目录和核实原库身份。
+
+- 新案使用独立空 `/work`，执行 `python -B -m backend.personal --api-only --db /work/http.sqlite3 --db-mode new`。
+- 同案重开须确认原进程已退出且 `/work/http.sqlite3` 为本案原库，再执行 `python -B -m backend.personal --api-only --db /work/http.sqlite3 --db-mode existing`。
+
+两种服务均等就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。下方 pytest 回环专项自行管理服务，勿预先启动。
 
 1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。`POST /api/control` 发 `{"action":"start"}` 一次。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
 2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。

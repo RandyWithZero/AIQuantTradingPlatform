@@ -14,20 +14,18 @@
 
 ## 获准后复现
 
-在适用授权、本版材料、独立监护和指定断网 Docker 环境齐备后使用干净副本和既有离线 Web 依赖。在仓库根目录逐步执行，失败即停。
+各项须有适用授权、本版材料、独立监护就绪回执及指定断网 Docker 环境。按 [Ops 离线说明](../../../ops/personal/README.md) 预置依赖和挂载，源码 `/src` 全程只读，失败即停。
 
-```sh
-set -eu
-cd apps/web
-node --test personal/state.test.mjs
-mkdir personal/dist
-node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
-cp personal/index.html personal/dist/
-cd ../..
-python -B -m backend.personal --db /work/demo.sqlite3
-```
+**单测**独立执行。在 `/src/apps/web` 按获准范围运行，例如 `node --test personal/state.test.mjs`。无需构建页面、启动服务或打开浏览器。
 
-Relay 集成端须将 `apps/web/personal/dist/` 中的 index.html、app.js、app.css 分别映射到 `/`、`/app.js`、`/app.css`。在同一隔离环境打开 `http://127.0.0.1:8765/`。不单独起静态服务。
+**完整页面**使用 [offline.sh](../../../ops/personal/offline.sh)，下列脚本命令均从 `/src` 执行。
+
+1. 构建副本单独挂载可写 `/out`，不挂数据目录。执行 `sh ops/personal/offline.sh build` 新建 `/out/dist`，目录已存在即停。
+2. 仅在构建成功且核实同版三件 `index.html`、`app.js`、`app.css` 齐全后，将整个 `/out/dist` 只读挂载到运行副本预留的 `/src/apps/web/personal/dist`。缺件或混版不得启动。
+3. 每市每案独占持久可写的 `/work`。新案须确认 `/work` 为空，再执行 `sh ops/personal/offline.sh start-new`（`--db-mode new`）。
+4. 仅在同案重开时，先确认原进程已退出，验明 `/work/demo.sqlite3` 是本案原库，再执行 `sh ops/personal/offline.sh start-existing`（`--db-mode existing`）。缺库或对账失败即停，不换模式重试。
+
+等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间访问该地址。服务将三件分别映射到 `/`、`/app.js`、`/app.css`，不单独起静态服务。
 
 ## 八区导航与双语检查
 
@@ -56,7 +54,7 @@ Relay 集成端须将 `apps/web/personal/dist/` 中的 index.html、app.js、app
 
 每份合约独立展示张数、权利金乘数、每张交割股数、UTC 和事件前后值及变动。现金用 USD 或 HKD 的分，交割用股。页面不计算或合并余额。两地看跌合约的第 5 步冲回第 4 步，第 6 步是另一笔指派。切市与换语只读已核结果。重新读取先撤下明细，任一市场缺步、关联错误、超时或 503 `OPTION_REPLAY_UNAVAILABLE` 均清除两市结果并显示提示。仅限合成只读，与股票账、绩效和券商样本分开，不作为期权策略或交易验收。
 
-两案分别获准后沿用上文同版构建、`CHROME_PATH` 和完整服务。每案独立使用尚不存在的库路径并指定 `--db-mode new`，保持初始暂停。在 `apps/web` 运行对应命令。
+两案分别获准后沿用上文同版构建、`CHROME_PATH` 和完整服务。每案独占空的 `/work`，按上文 `start-new` 新建库，保持初始暂停。在 `apps/web` 运行对应命令。
 
 | 首选市场 | 浏览器入口 | 交割与冲回对照 |
 | --- | --- | --- |
@@ -141,7 +139,7 @@ node personal/browser.mjs US-S STOP
 
 另三案分别用 `US-S STOP_LOSS`、`HK-S STOP`、`HK-S STOP_LOSS`。脚本只打开固定回环地址。真实点击后以页面自己的 HTTP 读回核首笔持仓。手动案只发一次急停，以直接回执核 STOP。止损案不发急停，核第四帧 STOP_LOSS。核停机留仓、末次估值 UTC、风险提示、英文切换及刷新、切回中文和跨下一步进周期的只读复查。首次失败即停，保全原库和输出，由获准监护流程处置服务。
 
-首段成功时保留末行摘要。由获准流程结束原服务并以同一路径重启一次，等就绪后，将本案摘要原样作为第三参。下例对应美股手动案。
+首段成功时保留末行摘要。由获准流程结束原服务，确认原进程退出并验明本案原库后，按上文 `start-existing` 重开一次。等就绪后，将本案摘要原样作为第三参。下例对应美股手动案。
 
 ```sh
 node personal/browser.mjs US-S STOP "$STOP_DIGEST"
