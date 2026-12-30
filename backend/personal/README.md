@@ -15,7 +15,7 @@
 
 两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径。旧调用省略 `--db-mode` 会按路径是否存在推断模式，缺库时可能新建。新建遇已有文件、重开遇缺库或空库、对账失败均须停步。禁止预建空文件、补表、换库或省略模式重试。
 
-等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、[GET /api/strategy-replay](strategy_replay.md)、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}

@@ -210,6 +210,10 @@ class Engine:
             record(s, "RECONCILED")
         self._save(s)
 
+    def replay_config(self):
+        """Export only validated, saved settings, including the legacy threshold default."""
+        return settings(self._load()["config"])
+
     def state(self):
         s = self._load()
         s.pop("opening_quote", None)

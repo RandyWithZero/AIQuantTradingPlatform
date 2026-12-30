@@ -52,6 +52,19 @@ class Desk(BaseHTTPRequestHandler):
             return self._send(403, {})
         if self.path == "/api/state":
             return self._send(200, self.server.engine.state())
+        if self.path == "/api/strategy-replay":
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, {})
+            try:
+                from backend.backtest.strategy_replay import run
+
+                saved = self.server.engine.replay_config()
+                result = run(saved.copy())
+                if result["mode"] != "STRATEGY_REPLAY" or result["config"] != saved:
+                    raise ValueError("REPLAY_CONFIG_MISMATCH")
+            except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
+                return self._send(503, {"error": "STRATEGY_REPLAY_UNAVAILABLE"})
+            return self._send(200, result)
         if self.path == "/api/option-replay":
             if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
                 return self._send(400, {})
