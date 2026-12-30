@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict'
+import {readState} from './state.mjs'
+import {checkFirstFrame} from './buy-limit.browser.mjs'
+import {observePolling} from './navigation.browser.mjs'
+
+// Independent expected values for the two synthetic tapes. Each service case
+// starts paused with settings already saved outside this read-only exercise.
+function sample(route,outcome) {
+  const us = route === 'US-S'
+  const filled = outcome === 'FILLED'
+  const minute = '2026-03-09T'+(us ? '13:30' : '05:00')
+  const min_move_bps = outcome === 'HOLD' ? 102 : 101
+  return {
+    mode:'STRATEGY_REPLAY',
+    config:{strategy:'demo',model:'offline',route,qty:us ? 10 : 200,min_move_bps,
+      max_shares:200,max_order_minor:(us ? 10000 : 400000) - Number(outcome === 'REJECTED'),stop_loss_bps:500},
+    first_frame:{route,at:minute+':00.000Z',currency:us ? 'USD' : 'HKD',model:'offline',
+      action:outcome === 'HOLD' ? 'HOLD' : 'BUY',min_move_bps,
+      price_minor:us ? 1000 : 2000,reference_minor:us ? 990 : 1980},
+    outcome,reason:outcome === 'REJECTED' ? 'LIMIT_EXCEEDED' : null,
+    end_reason:filled ? 'STOP_LOSS' : 'COMPLETE',end_at:minute+(filled ? ':03.000Z' : ':04.000Z'),
+    end_price_minor:us ? (filled ? 950 : 940) : (filled ? 1900 : 1880),
+    shares:filled ? (us ? 10 : 200) : 0,fees_minor:filled ? 100 : 0,net_minor:filled ? (us ? -600 : -20100) : 0,
+  }
+}
+
+async function checkResult(panel,expected,en) {
+  const {first_frame:frame,config,outcome} = expected
+  const filled = outcome === 'FILLED'
+  const hold = outcome === 'HOLD'
+  const money = n => (n/100).toFixed(2).replace('-','−')+' '+frame.currency
+  const stamp = at => at.replace('T',' ').replace('Z','')
+  await panel.locator('.valuation').waitFor()
+  assert.equal(await panel.locator('h2').textContent(),en ? 'Current strategy replay · Read only' : '当前策略回放 · 只读')
+  assert.deepEqual(await panel.locator('.settings dd').allTextContents(),[
+    'demo · offline',config.route+' · '+frame.currency,String(config.qty),String(config.min_move_bps),
+    '200',String(config.max_order_minor),'500',
+  ])
+  const values = [
+    hold ? (en ? 'Hold · HOLD' : '观望 · HOLD') : (en ? 'Buy signal · BUY' : '买入信号 · BUY'),
+    hold ? (en ? 'No opening order' : '未提交开仓订单') : filled ?
+      (en ? 'Filled · FILLED' : '已成交 · FILLED') : (en ? 'Rejected · REJECTED' : '已拒绝 · REJECTED'),
+  ]
+  if (expected.reason) values.push(en ? 'Risk limit exceeded · LIMIT_EXCEEDED' : '超过风控限额 · LIMIT_EXCEEDED')
+  assert.deepEqual(await panel.locator('.valuation dd').allTextContents(),[
+    ...values,money(frame.reference_minor),money(frame.price_minor),stamp(frame.at),
+    filled ? (en ? 'First stop loss, shares retained · STOP_LOSS' : '首次触发止损，保留持仓 · STOP_LOSS') :
+      (en ? 'Last quote · COMPLETE' : '末帧行情 · COMPLETE'),
+    stamp(expected.end_at),money(expected.end_price_minor),String(expected.shares),
+    money(expected.fees_minor),money(expected.net_minor),
+  ])
+  assert.equal(await panel.getByText(en ? 'Replay P&L after fees' : '回放净盈亏（含费）',{exact:true}).count(),1)
+}
+
+export async function exerciseStrategyReplay(page,origin,route,outcome) {
+  const expected = sample(route,outcome)
+  const panel = page.locator('#strategy-replay')
+  const run = panel.locator('button')
+  const language = lang => page.locator('button[lang="'+lang+'"]').click()
+  const faults = []
+  const state = origin+'/api/state'
+  const replay = origin+'/api/strategy-replay'
+  let reads = 0
+  let snapshot,reply
+  page.on('pageerror',error => faults.push(error.name))
+  page.on('request',r => {
+    if (r.url() === replay) reads++
+    if (r.method() !== 'GET' || r.postData() !== null) faults.push('not read only')
+  })
+  await page.addInitScript(observePolling)
+  await page.route('**/*',r => {
+    const req = r.request()
+    const url = req.url()
+    if (req.method() !== 'GET' || req.postData() !== null ||
+        ![origin+'/',origin+'/app.js',origin+'/app.css',state,replay].includes(url)) {
+      faults.push('unexpected request')
+      return r.abort()
+    }
+    if (url === state && snapshot) return r.fulfill({json:snapshot})
+    if (url === replay && reply) return r.fulfill(reply)
+    return r.continue()
+  })
+  async function read(url,action) {
+    const [request] = await Promise.all([page.waitForRequest(url),action?.()])
+    const response = await request.response()
+    assert.equal(response?.status(),200)
+    return response.json()
+  }
+  const initial = readState(await read(state,() => page.goto(origin)))
+  assert.equal(initial.status,'PAUSED')
+  assert.deepEqual(initial.config,expected.config)
+  assert.deepEqual([initial.quotes,initial.orders,initial.fills],[[],[],[]])
+  await panel.waitFor()
+  await page.evaluate(() => { window.navReads.armed = true })
+  const draft = page.locator('input[name="min_move_bps"]')
+  await draft.fill(outcome === 'HOLD' ? '101' : '102')
+  assert.equal(reads,0)
+  assert.deepEqual(await read(replay,() => run.click()),expected)
+  for (const width of [1280,320]) {
+    await page.setViewportSize({width,height:900})
+    for (const lang of ['zh-CN','en']) {
+      await language(lang)
+      await checkResult(panel,expected,lang === 'en')
+      assert.equal(await draft.inputValue(),outcome === 'HOLD' ? '101' : '102')
+      assert.equal(await page.locator('#opening-decision dl,#backtest table').count(),0)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    }
+  }
+  assert.deepEqual(readState(await read(state)),initial)
+  assert.equal(reads,1)
+
+  if (outcome === 'FILLED') {
+    // Only this section substitutes polling and replay responses. Change
+    // a risk limit alone, keeping a distinct historical HOLD throughout.
+    const rejected = sample(route,'REJECTED')
+    const hold = sample(route,'HOLD')
+    const {at,price_minor} = hold.first_frame
+    snapshot = {...initial,first_frame:hold.first_frame,quotes:[{route,at,price_minor}]}
+    await checkFirstFrame(page,snapshot,route,true,'HOLD',102)
+    await checkResult(panel,expected,true)
+    async function change(next) {
+      snapshot = {...snapshot,config:next.config}
+      await panel.locator('.settings dd').nth(5).filter({hasText:String(next.config.max_order_minor)}).waitFor()
+      assert.equal(await panel.locator('.valuation,[role=alert]').count(),0)
+      await checkFirstFrame(page,snapshot,route,true,'HOLD',102)
+    }
+    await change(rejected)
+    assert.equal(reads,1)
+    reply = {json:rejected}
+    await run.click()
+    await checkResult(panel,rejected,true)
+    // Delay delivery after decoding, even if the old request is cancelled.
+    await page.evaluate(() => {
+      const send = window.fetch
+      window.fetch = async (url,options) => {
+        if (url !== '/api/strategy-replay') return send(url,options)
+        window.fetch = send
+        const response = await send(url,options)
+        const body = await response.json()
+        return {status:response.status,json:() => new Promise(resolve => {
+          window.releaseReplay = () => resolve(body)
+        })}
+      }
+    })
+    await run.click()
+    await page.waitForFunction(() => !!window.releaseReplay)
+    assert.ok(await run.isDisabled())
+    assert.equal(await panel.locator('.valuation').count(),0)
+    await change(expected)
+    assert.equal(reads,3)
+    reply = {json:expected}
+    await run.click()
+    await checkResult(panel,expected,true)
+    await page.evaluate(async () => {
+      window.releaseReplay()
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    })
+    await read(state)
+    await checkResult(panel,expected,true)
+    await language('zh-CN')
+    await checkFirstFrame(page,snapshot,route,false,'HOLD',102)
+    await checkResult(panel,expected,false)
+    reply = {status:503,json:{error:'STRATEGY_REPLAY_UNAVAILABLE'}}
+    await run.click()
+    await panel.getByRole('alert').waitFor()
+    assert.equal(await panel.locator('.valuation').count(),0)
+    assert.equal(await panel.getByRole('alert').textContent(),'回放不可用，请核对已确认配置与服务状态。')
+    await language('en')
+    assert.equal(await panel.locator('.valuation').count(),0)
+    assert.equal(await panel.getByRole('alert').textContent(),'Replay unavailable. Check the saved settings and service.')
+    reply = {json:expected}
+    await run.click()
+    await checkResult(panel,expected,true)
+    snapshot = {...snapshot,live_enabled:null}
+    await panel.waitFor({state:'detached'})
+    snapshot = initial
+    await panel.waitFor()
+    assert.equal(await panel.locator('.valuation').count(),0)
+  }
+  assert.equal(await page.evaluate(() => window.navReads.extra),0)
+  await page.close()
+  assert.equal(reads,outcome === 'FILLED' ? 6 : 1)
+  assert.deepEqual(faults,[])
+}
