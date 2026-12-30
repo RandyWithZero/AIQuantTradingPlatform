@@ -5,7 +5,7 @@ import {languageNames,messages,translator} from './messages.mjs'
 import {controller,controlNotice,readNotice} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,canApplyConfig,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+import {accountView,canApplyConfig,configLimits,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
@@ -108,7 +108,7 @@ test('keep cents and basis points exact, including real zero and missing observa
     ['demo','USD','0.00','0.00%','0.00','—','0.00%','0.00',0])
   data.fills[0].currency = 'HKD'
   assert.throws(() => readState(data))
-  data.fills = []
+  data.fills[0].currency = 'USD'
   data.accounts[1].currency = 'USD'
   assert.throws(() => readState(data))
 })
@@ -1103,6 +1103,60 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
   assert.equal(validConfig({...config,min_move_bps:-1}),false)
   assert.equal(validConfig({...config,route:'HK-C'}),false)
 })
+
+for (const [problem,change] of [
+  ['missing',fills => fills.pop()],
+  ['duplicated under another execution ID',fills => fills.push({...fills[0],execution_id:'other-fill'})],
+]) {
+  test('a filled buy with its execution '+problem+' clears the desk until a valid poll',async () => {
+    const before = pausedExit()
+    assert.equal(Object.hasOwn(before.fills[0],'side'),false)
+    assert.equal(readState(before),before)
+    const bad = structuredClone(before)
+    change(bad.fills)
+    assert.throws(() => readState(bad),/unmatched/)
+
+    const restored = structuredClone(before)
+    restored.config.stop_loss_bps = 400
+    restored.exit_id = 'second'
+    const desk = controlSequence(before,bad,restored)
+    const loosen = ({config}) => ({action:'configure',config:{...config,stop_loss_bps:config.stop_loss_bps+1}})
+    await desk.update()
+    assert.equal(desk.latest.data,before)
+    assert.equal(desk.latest.readError,null)
+    assert.equal(configLimits(desk.latest.data).stopCap,500)
+    assert.ok(validConfig(loosen(before).config))
+    assert.equal(canApplyConfig(desk.latest.data,loosen(before).config),false)
+    assert.ok(permitted(desk.latest.data,'start'))
+    assert.equal(exitProblem(desk.latest.data,sell.qty),null)
+    await desk.update(loosen(before))
+    assert.deepEqual(desk.calls,['GET'])
+
+    await desk.update()
+    assert.equal(desk.latest.data,null)
+    assert.equal(desk.latest.readError,'unknown')
+    assert.equal(confirmedInputs(desk.latest),null)
+    for (const command of [loosen(before),{action:'start'},sell,{action:'pause'},{action:'stop'}]) {
+      assert.equal(permitted(desk.latest.data,command.action),false)
+      await desk.update(command)
+      assert.deepEqual(desk.calls,['GET','GET'])
+      assert.equal(desk.latest.data,null)
+      assert.equal(desk.latest.action,null)
+      assert.equal(desk.latest.outcome,null)
+    }
+
+    await desk.update()
+    assert.equal(desk.latest.data,restored)
+    assert.equal(desk.latest.readError,null)
+    assert.equal(configLimits(desk.latest.data).stopCap,400)
+    assert.ok(permitted(desk.latest.data,'configure'))
+    assert.ok(canApplyConfig(desk.latest.data,{...restored.config,max_shares:201}))
+    assert.equal(canApplyConfig(desk.latest.data,loosen(restored).config),false)
+    await desk.update(loosen(restored))
+    assert.equal(desk.latest.data,restored)
+    assert.deepEqual(desk.calls,['GET','GET','GET'])
+  })
+}
 
 test('the first quote locks the market, but a rejected buy does not cap the stop',async () => {
   const opening = pausedExit()

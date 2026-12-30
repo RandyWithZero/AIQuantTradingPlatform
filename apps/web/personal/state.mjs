@@ -172,16 +172,18 @@ export function readState(data) {
       !rows(logs) || !logs.every(l => name(l.code) && utc(l.at))) throw new Error('snapshot')
   const sales = orders.filter(o => o.side === 'SELL')
   if (new Set(sales.map(o => o.exit_id)).size !== sales.length) throw new Error('duplicate exit')
+  if (sales.some(o => o.status === 'FILLED' && o.reason !== null)) throw new Error('unmatched sale')
+  // Each FILLED order in the personal simulator has exactly one full execution.
+  const unmatched = new Map(orders.filter(o => o.status === 'FILLED').map(o => [o.order_id,o]))
   for (const fill of fills) {
-    const order = orders.find(o => o.order_id === fill.order_id)
+    const order = unmatched.get(fill.order_id)
     // The original nine-field BUY fill has no side. A sale must explicitly say SELL.
-    if (order?.status !== 'FILLED' || order.side !== (fill.side ?? 'BUY') ||
+    if (!order || order.side !== (fill.side ?? 'BUY') ||
         !['route','strategy','currency','qty','at','price_minor'].every(k => fill[k] === order[k]))
       throw new Error('unmatched fill')
+    unmatched.delete(fill.order_id)
   }
-  if (sales.some(o => o.status === 'FILLED' &&
-      (o.reason !== null || fills.filter(f => f.order_id === o.order_id).length !== 1)))
-    throw new Error('unmatched sale')
+  if (unmatched.size) throw new Error('unmatched order')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
   return data
