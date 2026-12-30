@@ -59,6 +59,8 @@ export function reasonLabel(code,t) {
     case 'NO_POSITION': return t('noPosition')
     case 'INSUFFICIENT_SHARES': return t('insufficientShares')
     case 'LIMIT_EXCEEDED': return t('riskLimit')
+    case 'QUOTE_STALE': return t('staleQuote')
+    case 'STALE_QUOTE': return t('quoteSnapshotMismatch')
     case 'NO_NEXT_QUOTE': return t('noQuote')
     default: return t('unknownReason')
   }

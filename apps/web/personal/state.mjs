@@ -150,6 +150,32 @@ function matchesFillTime(order,fill,opening) {
   return age >= 0 && age < 5000
 }
 
+// Historical model output is optional on old stores. Never derive it from
+// the current threshold, subsequent HOLD events or an execution price.
+function validFirstFrame(data) {
+  if (!Object.hasOwn(data,'first_frame') || data.first_frame === null) return true
+  const frame = data.first_frame
+  if (!frame || typeof frame !== 'object' || Array.isArray(frame) || Object.keys(frame).length !== 8 ||
+      !stock(frame) || frame.route !== data.config.route || frame.model !== 'offline' ||
+      !utc(frame.at) || !natural(frame.min_move_bps) || frame.min_move_bps > 10000 ||
+      !positive(frame.price_minor) || !positive(frame.reference_minor)) return false
+
+  const matches = row => row && row.route === frame.route && row.at === frame.at &&
+    row.price_minor === frame.price_minor
+  const first = data.quotes[0]
+  const buys = data.orders.filter(order => order.side === 'BUY')
+  if (frame.action === 'HOLD') return matches(first) && !buys.length && !data.fills.length
+  const [order] = buys
+  if (frame.action !== 'BUY' || buys.length !== 1 || order !== data.orders[0] ||
+      order.strategy !== data.config.strategy || !matches(order)) return false
+  // Pending orders can precede the first mark. FILLED is also checked
+  // against the unique booked execution in readState.
+  if (order.status === 'REJECTED') return matches(first) && name(order.reason)
+  if (order.reason !== null) return false
+  if (order.status === 'FILLED') return matches(first)
+  return ['READY','ATTEMPTED','CONFIRMED'].includes(order.status) && (!first || matches(first))
+}
+
 export function readState(data) {
   if (!data || data.environment !== 'SIMULATOR' || data.account_id !== 'A' ||
       data.live_enabled !== false || data.allow_options !== false ||
@@ -194,6 +220,7 @@ export function readState(data) {
     unmatched.delete(fill.order_id)
   }
   if (unmatched.size) throw new Error('unmatched order')
+  if (!validFirstFrame(data)) throw new Error('first frame')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
   return data
