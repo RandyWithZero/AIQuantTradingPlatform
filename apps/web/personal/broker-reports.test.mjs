@@ -4,8 +4,10 @@ import {reportReader,reportRows} from './broker-reports.mjs'
 
 function sample() {
   const stocks = [
-    {contract_id:'US-S',instrument_id:'SYNTH',currency:'USD',filled_shares:10,position_shares:17,fee_minor:125},
-    {contract_id:'HK-S',instrument_id:'HK_SYNTH',currency:'HKD',filled_shares:200,position_shares:300,fee_minor:230},
+    {contract_id:'US-S',instrument_id:'SYNTH',currency:'USD',match_status:'MATCHED',
+      limit_minor:1001,fill_price_minor:1000,filled_shares:10,position_shares:17,fee_minor:125},
+    {contract_id:'HK-S',instrument_id:'HK_SYNTH',currency:'HKD',match_status:'MATCHED',
+      limit_minor:2005,fill_price_minor:2000,filled_shares:200,position_shares:300,fee_minor:230},
   ]
   const options = [
     ['US-C','SYNTH-C10','USD',1,100,100,100],
@@ -23,14 +25,16 @@ test('select by source and contract, keeping fills, positions, pricing and deliv
   const data = sample()
   // Both real fixtures match. Vary only the second source here to detect aliasing.
   const tiger = data.sources[1]
-  tiger.stocks[0].fee_minor = 0
-  tiger.stocks[0].position_shares = 0
+  Object.assign(tiger.stocks[0],{limit_minor:1012,fill_price_minor:1009,fee_minor:0,position_shares:0})
   Object.assign(tiger.options[1],{contracts:2,deliverable_shares:150})
   tiger.options.reverse()
   data.sources.reverse()
   const {IBKR,TIGER} = reportRows(data)
-  assert.deepEqual(IBKR.stocks,[['US-S','SYNTH','USD',10,17,'1.25'],['HK-S','HK_SYNTH','HKD',200,300,'2.30']])
-  assert.deepEqual(TIGER.stocks[0],['US-S','SYNTH','USD',10,0,'0.00'])
+  assert.deepEqual(IBKR.stocks,[
+    ['US-S','SYNTH','USD','MATCHED','10.01','10.00',10,17,'1.25'],
+    ['HK-S','HK_SYNTH','HKD','MATCHED','20.05','20.00',200,300,'2.30'],
+  ])
+  assert.deepEqual(TIGER.stocks[0],['US-S','SYNTH','USD','MATCHED','10.12','10.09',10,0,'0.00'])
   assert.deepEqual(IBKR.options[1],['US-P','SYNTH-P12A','USD',3,37,75,225])
   assert.deepEqual(TIGER.options[1],['US-P','SYNTH-P12A','USD',2,37,75,150])
   assert.deepEqual(TIGER.options[3],['HK-P','HK_SYNTH-P18A','HKD',3,40,60,180])
@@ -48,7 +52,34 @@ async function checkCleared(change) {
   assert.deepEqual(frames[2],{pending:true})
   await refresh
   assert.deepEqual(frames.slice(2),[{pending:true},{failed:true}])
+  data = sample()
+  // A cached copy of the first success must not satisfy the recovery check.
+  data.sources[0].stocks[0].fill_price_minor = 999
+  await reader.load()
+  assert.deepEqual(frames.slice(4),[{pending:true},{reports:reportRows(data)}])
+  assert.equal(frames[5].reports.IBKR.stocks[0][5],'9.99')
 }
+
+test('both sources accept at-limit BUY fills and clear the batch on a single stock conflict',async () => {
+  for (const [index,group] of sample().sources.entries()) {
+    for (const [i,row] of group.stocks.entries()) {
+      const equal = sample()
+      equal.sources[index].stocks[i].fill_price_minor = row.limit_minor
+      const values = reportRows(equal)[group.source].stocks[i]
+      assert.equal(values[5],i === 0 ? '10.01' : '20.05')
+      const tick = i === 0 ? 1 : 5
+      for (const patch of [
+        {match_status:'UNMATCHED'},{match_status:true},{instrument_id:group.stocks[1-i].instrument_id},
+        {side:'SELL'},{source:group.source === 'IBKR' ? 'TIGER' : 'IBKR'},
+        {fill_price_minor:row.limit_minor+tick},{limit_minor:row.fill_price_minor-tick},
+        {limit_minor:null},{limit_minor:1_000_000_000},{limit_minor:String(row.limit_minor)},
+        {fill_price_minor:0},{fill_price_minor:row.fill_price_minor-0.5},
+      ]) await checkCleared(data => Object.assign(data.sources[index].stocks[i],patch))
+    }
+    for (const patch of [{limit_minor:2001},{fill_price_minor:1999},{filled_shares:201},{position_shares:301}])
+      await checkCleared(data => Object.assign(data.sources[index].stocks[1],patch))
+  }
+})
 
 test('missing fields and wrong currencies clear both sources before any selection',async () => {
   for (const [index,group] of sample().sources.entries()) {

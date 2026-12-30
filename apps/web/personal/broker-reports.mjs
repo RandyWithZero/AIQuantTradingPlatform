@@ -3,8 +3,9 @@ import {hundredths} from './state.mjs'
 export const sources = ['IBKR','TIGER']
 // Fixed market-v2 bindings. Never infer a deliverable from the pricing multiplier.
 const stocks = [
-  ['US-S','SYNTH','USD'],
-  ['HK-S','HK_SYNTH','HKD'],
+  // Price tick in local cents, shares per lot.
+  ['US-S','SYNTH','USD',1,1],
+  ['HK-S','HK_SYNTH','HKD',5,100],
 ]
 const options = [
   ['US-C','SYNTH-C10','USD',100,100],
@@ -24,10 +25,20 @@ function rows(items,bindings,values) {
   })
 }
 
-function stockValues(row) {
-  if (!positive(row.filled_shares) || !natural(row.position_shares) || !natural(row.fee_minor))
+function stockUnit(n,step,minimum) {
+  return Number.isSafeInteger(n) && n >= minimum && n <= 999_999_999 && n % step === 0
+}
+
+function stockValues(row,tick,lot) {
+  // The desk contract projects only matched BUY samples. Compare integer
+  // cents per share before formatting, without adding the order fee.
+  const {match_status,limit_minor,fill_price_minor,filled_shares,position_shares,fee_minor} = row
+  if (Object.keys(row).length !== 9 || match_status !== 'MATCHED' ||
+      !stockUnit(limit_minor,tick,1) || !stockUnit(fill_price_minor,tick,1) || fill_price_minor > limit_minor ||
+      !stockUnit(filled_shares,lot,1) || !stockUnit(position_shares,lot,0) || !stockUnit(fee_minor,1,0))
     throw new Error('stock report')
-  return [row.filled_shares,row.position_shares,hundredths(row.fee_minor)]
+  return [match_status,hundredths(limit_minor),hundredths(fill_price_minor),
+    filled_shares,position_shares,hundredths(fee_minor)]
 }
 
 function optionValues(row,multiplier,perContract) {

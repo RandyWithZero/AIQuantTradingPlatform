@@ -486,7 +486,7 @@ async function exercise(page) {
     if (synthetic) await exerciseSynthetic(checkTraffic)
     else await exerciseReports(page,origin,shots)
     assert.deepEqual(await poll(),data)
-    checkTraffic(synthetic ? 6 : 1)
+    checkTraffic(synthetic ? 15 : 1)
     return
   }
   async function checkNextSnapshot(baseline) {
@@ -653,7 +653,7 @@ try {
 if (strategy) console.log(route,reason,argument,'· read only, 2 languages, 2 widths')
 else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')
 else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
-else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
+else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted reads, 7 clears and recoveries, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')

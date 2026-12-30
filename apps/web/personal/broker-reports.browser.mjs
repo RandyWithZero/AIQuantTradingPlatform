@@ -60,14 +60,16 @@ export async function reportPanel(page,origin) {
     assert.equal(await tables.count(),2)
     const us = en ? 'US · US-' : '美国 · US-'
     const hk = en ? 'HK · HK-' : '香港 · HK-'
-    await grid(0,source+' · '+(en ? 'Stock fills and positions' : '股票成交与持仓'),en ?
-      ['Market','Instrument','Currency','Filled shares','Position (shares)','Fee'] :
-      ['市场','产品标识','币种','成交股数','持仓股数','费用'],alternate ? [
-      [us+'S','SYNTH','USD','12','19','1.37'],
-      [hk+'S','HK_SYNTH','HKD','300','400','3.45'],
+    const matched = en ? 'Matched' : '已匹配'
+    await grid(0,source+' · '+(en ? 'Stock purchases and positions' : '股票买入成交与持仓'),en ?
+      ['Market','Instrument','Currency','Order check','Original limit per share','Fill price per share',
+        'Filled shares','Position (shares)','Fee'] :
+      ['市场','产品标识','币种','原委托核对','原限价（每股）','成交价（每股）','成交股数','持仓股数','费用'],alternate ? [
+      [us+'S','SYNTH','USD',matched,'10.12','10.09','12','19','1.37'],
+      [hk+'S','HK_SYNTH','HKD',matched,'20.30','20.15','300','400','3.45'],
     ] : [
-      [us+'S','SYNTH','USD','10','17','1.25'],
-      [hk+'S','HK_SYNTH','HKD','200','300','2.30'],
+      [us+'S','SYNTH','USD',matched,'10.01','10.00','10','17','1.25'],
+      [hk+'S','HK_SYNTH','HKD',matched,'20.05','20.00','200','300','2.30'],
     ])
     await grid(1,source+' · '+(en ? 'Option contracts · Trading disabled' : '期权合约 · 交易禁用'),en ?
       ['Market','Contract','Currency','Contracts','Multiplier','Shares per contract','Total deliverable shares'] :
@@ -92,6 +94,13 @@ export async function exerciseReports(page,origin,shots) {
   const body = await load()
   assert.deepEqual([body.synthetic,body.connected,body.live_enabled,body.allow_options],[true,false,false,false])
   assert.deepEqual(body.sources.map(item => item.source),['IBKR','TIGER'])
+  for (const {stocks} of body.sources) {
+    assert.deepEqual(stocks.map(row => [row.contract_id,row.currency,row.match_status,row.limit_minor,
+      row.fill_price_minor,row.filled_shares,row.position_shares,row.fee_minor]),[
+      ['US-S','USD','MATCHED',1001,1000,10,17,125],
+      ['HK-S','HKD','MATCHED',2005,2000,200,300,230],
+    ])
+  }
   async function verify(source,lang,width) {
     await check(source,lang === 'en')
     assert.equal(page.viewportSize().width,width)
@@ -105,20 +114,16 @@ export async function exerciseReports(page,origin,shots) {
   await verify('TIGER','zh-CN',1280)
   await language('en')
   await verify('TIGER','en',1280)
-  if (shots) {
-    await click('IBKR')
-    await verify('IBKR','en',1280)
-    await click('TIGER')
-    await check('TIGER',true)
-  }
+  await click('IBKR')
+  await verify('IBKR','en',1280)
+  await click('TIGER')
+  await check('TIGER',true)
   await page.setViewportSize({width:320,height:900})
   await verify('TIGER','en',320)
   await click('IBKR')
   await verify('IBKR','en',320)
   await language('zh-CN')
   await verify('IBKR','zh-CN',320)
-  if (shots) {
-    await click('TIGER')
-    await verify('TIGER','zh-CN',320)
-  }
+  await click('TIGER')
+  await verify('TIGER','zh-CN',320)
 }

@@ -14,6 +14,9 @@ export function BrokerReports({t}) {
   }
   const stocks = source+' · '+t('stockReports')
   const options = source+' · '+t('optionReports')
+  const checks = {MATCHED:t('orderMatched')}
+  const stockRow = ([id,instrument,unit,status,...values]) =>
+    byMarket([id,instrument,unit,checks[status],...values])
   return <div id="broker-reports" tabIndex={-1}>
     <Panel id="broker-reports" title={t('reportsTitle')} icon="sources">
       <p className="quiet">{t('reportsHint')}</p>
@@ -29,7 +32,8 @@ export function BrokerReports({t}) {
       {result.failed && <p role="alert">{t('reportsError')}</p>}
       {rows && <>
         <h3>{stocks}</h3>
-        <Grid label={stocks} rows={rows.stocks.map(byMarket)} headers={[t('market'),t('instrument'),t('currency'),
+        <Grid label={stocks} rows={rows.stocks.map(stockRow)} headers={[t('market'),t('instrument'),t('currency'),
+          t('orderCheck'),t('originalLimit'),t('fillPrice'),
           t('filledShares'),t('heldShares'),t('fee')]}/>
         <h3>{options}</h3>
         <Grid label={options} rows={rows.options.map(byMarket)} headers={[t('market'),t('contract'),t('currency'),
