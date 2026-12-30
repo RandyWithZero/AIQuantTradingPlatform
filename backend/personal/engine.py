@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from backend.backtest.personal import _tape, frame
+from backend.backtest.personal import DEFAULT_MODEL, MODEL_IDS, _tape, frame, model_id
 from backend.core import personal as book
 from backend.data.outbox import SCOPE, digest
 from backend.simulator.markets.evidence import encode, instant, require
@@ -17,7 +17,7 @@ from . import exits
 from .broker import Broker, FEE, Simulator, quote_bytes, verified_fill
 
 
-DEFAULT = dict(strategy="demo", model="offline", route="US-S", qty=10, max_shares=200,
+DEFAULT = dict(strategy="demo", model=DEFAULT_MODEL, route="US-S", qty=10, max_shares=200,
                max_order_minor=500000, stop_loss_bps=500, min_move_bps=0)
 CURRENCY = {"US-S": "USD", "HK-S": "HKD"}
 ACTIONS = {"PAUSED": ["configure", "start", "stop"], "RUNNING": ["pause", "stop"],
@@ -28,10 +28,14 @@ class ExitUnconfirmed(RuntimeError):
     """An accepted control failed. Do not advertise a definitive rejection."""
 
 
-def settings(value):
+def settings(value, *, stored=False):
+    # Only a missing key in a legacy record has a default. Never patch a
+    # historical order in place: its original configuration binds the grant.
+    if stored and type(value) is dict and "model" not in value:
+        value = dict(value, model=DEFAULT_MODEL)
     require(type(value) is dict and set(value) in (set(DEFAULT), set(DEFAULT) - {"min_move_bps"})
-            and value["model"] == "offline" and value["strategy"] == "demo"
-            and value["route"] in ("US-S", "HK-S"), "INVALID_CONFIG")
+            and value["strategy"] == "demo" and value["route"] in ("US-S", "HK-S"), "INVALID_CONFIG")
+    model_id(value["model"])
     for field in ("qty", "max_shares", "max_order_minor", "stop_loss_bps"):
         require(type(value[field]) is int and 0 < value[field] <= 999_999_999, "INVALID_CONFIG")
     move = value.get("min_move_bps", 0)
@@ -124,22 +128,33 @@ class Engine:
             state["exit_id"] = uuid4().hex
         self.db.execute("INSERT OR REPLACE INTO demo VALUES(1,?,?)", (encode(state), digest(state)))
 
-    def _load(self):
+    def _load(self, *, recovering=False):
         raw, seal = self.db.execute("SELECT body,seal FROM demo WHERE id=1").fetchone()
         state = json.loads(raw)
         require(digest(state) == seal, "OMS_HISTORY_CHANGED")
-        settings(state["config"])
+        config = settings(state["config"], stored=True)
+        if not recovering:
+            # Recovery needs the exact original bytes for pending order checks.
+            state["config"].setdefault("model", config["model"])
         return state
 
     def _recover(self):
-        s = self._load()
+        s = self._load(recovering=True)
         snapshot = book.snapshot(self.db)
+        opening = s.get("first_frame")
+        if opening is not None:
+            # A historical HOLD may have later rejected exits but no opening order.
+            has_buy_order = bool(s["orders"]) and s["orders"][0].get("side", "BUY") == "BUY"
+            require(type(opening) is dict and opening.get("model") in MODEL_IDS
+                    and opening.get("action") == ("BUY" if has_buy_order else "HOLD"),
+                    "OPENING_MODEL_MISMATCH")
         pending, fills = [], []
         exit_ids = set()
         last_sale = 0
         shares = 0
         for index, row in enumerate(s["orders"]):
             require(not pending, "AMBIGUOUS_ATTEMPT")
+            original = settings(row["config"], stored=True)
             if row.get("side") == "SELL":
                 token = row["exit_id"]
                 require(token not in exit_ids and row["route"] == s["config"]["route"],
@@ -149,7 +164,6 @@ class Engine:
                     require("attempt" not in row and "callback" not in row and "reserved_shares" not in row,
                             "REJECTION_CONFLICT")
                     continue
-                settings(row["config"])
                 cursor = s["quotes"].index(row["previous"]) + 1
                 require(cursor > last_sale, "CURSOR_MISMATCH")
                 exits.verify(row, s["quotes"][cursor - 1], fills, shares)
@@ -165,6 +179,10 @@ class Engine:
                     pending.append(row)
                 continue
             require(index == 0 and row.get("side", "BUY") == "BUY", "AMBIGUOUS_ATTEMPT")
+            require(original["model"] == "offline", "OPENING_MODEL_MISMATCH")
+            if opening is not None:
+                require(opening["model"] == original["model"]
+                        and opening.get("min_move_bps") == original["min_move_bps"], "OPENING_MODEL_MISMATCH")
             tick = {k: row[k] for k in ("route", "at", "price_minor")}
             require(row["raw"] == s["opening_quote"]
                     and row["key"] == intent(row["config"], tick)
@@ -484,7 +502,8 @@ class Engine:
             tick = _replay_tick(s, point)
             require(type(signal) is dict and set(signal) == {"action", "qty"}
                     and type(signal["qty"]) is int and (signal == dict(action="HOLD", qty=0)
-                    or (index == 0 and signal == dict(action="BUY", qty=cfg["qty"]))), "INVALID_SIGNAL")
+                    or (index == 0 and cfg["model"] == "offline"
+                        and signal == dict(action="BUY", qty=cfg["qty"]))), "INVALID_SIGNAL")
             if index == 0:
                 # Only at slot zero does frame preserve the checked model action
                 # verbatim. Capture its immutable tape reference with the same

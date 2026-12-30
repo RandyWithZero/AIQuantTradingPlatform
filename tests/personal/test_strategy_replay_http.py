@@ -54,11 +54,14 @@ def test_saved_strategy_replay(tmp_path, route, currency, qty, price, at):
         demo.tick()
         paused = demo.control({"action": "pause"})
         assert len(paused["fills"]) == 1 and paused["first_frame"]["min_move_bps"] == 0
-        for threshold, outcome in ((101, "FILLED"), (102, "HOLD"), (101, "REJECTED")):
+        for model, threshold, outcome in (("offline", 101, "FILLED"), ("hold_only", 101, "HOLD"),
+                                          ("offline", 102, "HOLD"), ("offline", 101, "REJECTED")):
             limit = qty * price - int(outcome == "REJECTED")
-            config = dict(paused["config"], min_move_bps=threshold, max_order_minor=limit)
-            saved = demo.control(dict(action="configure", config=config))
+            config = dict(paused["config"], model=model, min_move_bps=threshold, max_order_minor=limit)
+            code, saved = exchange("POST", "/api/control", dict(action="configure", config=config))
+            assert code == 200 and saved["config"] == config
             assert saved["first_frame"] == paused["first_frame"]
+            assert exchange("GET", "/api/state") == (200, saved)
             with isolated(demo, db) as statements, patch.object(
                     strategy_replay, "run", wraps=strategy_replay.run) as run:
                 status, report = exchange("GET", ENDPOINT)
@@ -68,8 +71,8 @@ def test_saved_strategy_replay(tmp_path, route, currency, qty, price, at):
             filled = outcome == "FILLED"
             assert report == dict(
                 mode="STRATEGY_REPLAY", config=config,
-                first_frame=dict(route=route, currency=currency, at=at, model="offline",
-                                 min_move_bps=threshold, action="HOLD" if threshold == 102 else "BUY",
+                first_frame=dict(route=route, currency=currency, at=at, model=model,
+                                 min_move_bps=threshold, action="HOLD" if outcome == "HOLD" else "BUY",
                                  price_minor=price, reference_minor=990 if route == "US-S" else 1980),
                 outcome=outcome, reason="LIMIT_EXCEEDED" if outcome == "REJECTED" else None,
                 end_reason="STOP_LOSS" if filled else "COMPLETE",

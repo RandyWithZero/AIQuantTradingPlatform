@@ -1,0 +1,149 @@
+"""A changed model can affect the next observation, never recreate an opening."""
+
+from contextlib import ExitStack, closing, contextmanager
+from os.path import samestat
+from unittest.mock import patch
+
+import pytest
+
+from backend.backtest import personal as feed
+from backend.personal import broker, engine
+from backend.simulator.markets.gateway import Gateway
+from test_demo import OPENING_CASES, committed_opening
+
+
+@contextmanager
+def no_execution():
+    # Include construction and count even calls caught by the recovering engine.
+    with ExitStack() as stack:
+        calls = [stack.enter_context(patch.object(target, name, side_effect=AssertionError(name)))
+                 for target, name in ((broker.Simulator, "issue"), (broker.Simulator, "claim"),
+                                      (broker.Simulator, "execute"), (broker.Source, "submit"),
+                                      (broker.Source, "match"), (Gateway, "submit"), (Gateway, "match"),
+                                      (engine.exits, "execute"), (engine.exits, "estimate"),
+                                      (engine.book, "post"))]
+        yield
+        for call in calls:
+            call.assert_not_called()
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])
+@pytest.mark.parametrize("original,selected", [("offline", "hold_only"), ("hold_only", "offline")])
+def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, original, selected):
+    path = tmp_path / "model.db"
+    initial = dict(engine.DEFAULT, route=route, qty=qty, model=original, min_move_bps=101)
+    changed = dict(initial, model=selected)
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        assert demo.state()["config"]["model"] == "offline"
+        demo.control(dict(action="configure", config=initial))
+        identity = path.stat()
+
+    with closing(engine.Engine(path, db_mode="existing")) as demo:
+        assert samestat(identity, path.stat())
+        saved = demo.control(dict(action="start"))
+        assert saved["config"] == initial and saved["first_frame"] is None
+        demo.tick()
+        paused = demo.control(dict(action="pause"))
+        history, ledger, postings = committed_opening(path)
+        buy = original == "offline"
+        first = dict(route=route, currency=currency, at=at, price_minor=price,
+                     reference_minor=990 if route == "US-S" else 1980, min_move_bps=101,
+                     model=original, action="BUY" if buy else "HOLD")
+        assert history["first_frame"] == paused["first_frame"] == first
+        assert [p[0] for p in postings] == (["BUY", "MARK"] if buy else ["MARK"])
+        assert len(history["orders"]) == len(ledger["fills"]) == int(buy)
+        if buy:
+            assert history["orders"][0]["config"] == initial
+            assert history["orders"][0]["status"] == "FILLED"
+
+        with no_execution(), patch.object(feed, "predict", wraps=feed.predict) as predict:
+            reply = demo.control(dict(action="configure", config=changed))
+            assert reply["first_frame"] == first and reply["config"] == changed
+            assert demo.replay_config() == changed
+            predict.assert_not_called()
+
+    with no_execution(), patch.object(feed, "predict", wraps=feed.predict) as predict:
+        with closing(engine.Engine(path, db_mode="existing")) as reopened:
+            assert samestat(identity, path.stat())
+            state = reopened.state()
+            assert state["status"] == "PAUSED" and state["logs"][-1]["code"] == "RECONCILED"
+            assert state["config"] == reopened.replay_config() == changed
+            assert state["first_frame"] == first
+            restored, reread, rows = committed_opening(path)
+            assert restored["config"] == changed and restored["first_frame"] == first
+            assert restored["orders"] == history["orders"] and (reread, rows) == (ledger, postings)
+            predict.assert_not_called()
+            reopened.control(dict(action="start"))
+            reopened.tick()
+            predict.assert_called_once_with(route, 1, dict(model=selected, min_move_bps=101))
+            later = reopened.state()
+            assert later["first_frame"] == first and len(later["quotes"]) == 2
+            assert later["accounts"] == paused["accounts"] and later["fills"] == paused["fills"]
+            assert later["orders"] == paused["orders"]
+            if buy:
+                # The new hold-only model cannot disable the existing position's stop.
+                reopened.tick()
+                reopened.tick()
+                stopped = reopened.state()
+                assert (stopped["status"], stopped["stop_reason"]) == ("STOPPED", "STOP_LOSS")
+                assert stopped["accounts"] == paused["accounts"] and stopped["orders"] == paused["orders"]
+                assert stopped["first_frame"] == first and stopped["fills"] == paused["fills"]
+
+
+def test_legacy_model_only_defaults_on_read(tmp_path):
+    path = tmp_path / "legacy.db"
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        missing = dict(engine.DEFAULT)
+        del missing["model"]
+        with no_execution(), pytest.raises(ValueError, match="INVALID_CONFIG"):
+            demo.control(dict(action="configure", config=missing))
+        with demo._write():
+            old = demo._load()
+            del old["config"]["model"], old["config"]["min_move_bps"]
+            demo._save(old)
+    with closing(engine.Engine(path, db_mode="existing")) as demo:
+        assert demo.state()["config"]["model"] == "offline"
+        assert demo.replay_config() == engine.DEFAULT
+        demo.control(dict(action="start"))
+        demo.tick()
+        first = demo.state()["first_frame"]
+        assert (first["model"], first["min_move_bps"], first["action"]) == ("offline", 0, "BUY")
+
+
+@pytest.mark.parametrize("bad", [None, "", "remote", False, ["offline"], {"model": "offline"}])
+def test_invalid_model_never_falls_back(tmp_path, bad):
+    path = tmp_path / "bad.db"
+    with no_execution(), closing(engine.Engine(path, db_mode="new")) as demo:
+        before = committed_opening(path)
+        with pytest.raises(ValueError, match="INVALID_CONFIG"):
+            demo.control(dict(action="configure", config=dict(engine.DEFAULT, model=bad)))
+        assert committed_opening(path) == before
+        with demo._write():
+            state = demo._load()
+            state["config"]["model"] = bad
+            demo._save(state)
+    invalid = committed_opening(path)
+    with no_execution(), pytest.raises(ValueError, match="INVALID_CONFIG"):
+        with closing(engine.Engine(path, db_mode="existing")):
+            pytest.fail("invalid stored selection was accepted")
+    assert committed_opening(path) == invalid
+
+
+@pytest.mark.parametrize("action", ["BUY", "HOLD"])
+def test_reopen_rejects_misattributed_buy(tmp_path, action):
+    path = tmp_path / "history.db"
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        demo.control(dict(action="start"))
+        demo.tick()
+        demo.control(dict(action="pause"))
+        demo.control(dict(action="configure", config=dict(engine.DEFAULT, model="hold_only")))
+        with demo._write():
+            state = demo._load()
+            # Even a sealed HOLD consistent with the new model contradicts the original BUY.
+            state["first_frame"].update(model="hold_only", action=action)
+            demo._save(state)
+    before = committed_opening(path)
+    with no_execution(), pytest.raises(ValueError, match="OPENING_MODEL_MISMATCH"):
+        with closing(engine.Engine(path, db_mode="existing")):
+            pytest.fail("misattributed opening was accepted")
+    assert committed_opening(path) == before

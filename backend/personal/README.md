@@ -27,6 +27,19 @@
 - 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
 - 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
 
+## 保存与恢复内置模型
+
+暂停时用 `configure` 显式选择一个本地模型。两市 101 基点下，默认 `offline` 首帧给出 BUY，仍须通过独立风控。`hold_only` 始终观望。仅旧库配置缺少模型键时按 `offline` 读取，缺少阈值按 0 解释。显式空值、数组或未知标识会被拒绝。失败不切换模型。
+
+保存后，当前策略回放从空仓首帧起算。模拟账户从原游标继续，保留历史首帧的模型、信号和原单。换成只观望仍检查原持仓止损，改回阈值模型也不补买。重开先按原配置对账，不重算历史。旧库缺首帧证据时继续显示未知。
+
+另获本版许可后从仓库根分项复核，第二条需要回环。回退先停模拟，保全原库和未决记录。已使用 `hold_only` 的库不得交旧版续写或改写成 `offline`。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_model_choice.py
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_strategy_replay_http.py
+```
+
 ## 两来源合成回报
 
 在工作台选择「合成回报」→「读取样本」。同源无参 `GET /api/broker-reports` 一次返回 [IBKR 和 TIGER 两套本地固定样本](broker_reports.md#工作台只读字段)。页面切源、换语只使用本次结果。请求不接受来源选择或上传。读取或转换失败返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`，页面清除两份旧值。期权仅列合约条款和张数，交易保持禁用。回报独立于模拟账户、费用和策略盈亏。
@@ -56,7 +69,7 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.
 {"route":"US-S","at":"2026-03-09T13:30:00.000Z","currency":"USD","model":"offline","action":"BUY","min_move_bps":101,"price_minor":1000,"reference_minor":990}
 ```
 
-- `at` 是首帧报价 UTC（毫秒）。`price_minor` 与合成前收 `reference_minor` 为本币整数分。港股为 `HK-S`、`HKD`、`2026-03-09T05:00:00.000Z`、2000 和 1980。阈值 `min_move_bps` 为当时整数基点，0 至 10000，零有效。两市 101 预期 BUY，102 预期 HOLD。
+- `at` 是首帧报价 UTC（毫秒）。`price_minor` 与合成前收 `reference_minor` 为本币整数分。港股为 `HK-S`、`HKD`、`2026-03-09T05:00:00.000Z`、2000 和 1980。阈值 `min_move_bps` 为当时整数基点，0 至 10000，零有效。两市 `offline` 在 101 预期 BUY，102 预期 HOLD。`hold_only` 两档均为 HOLD。
 - `action` 仅为当次离线模型的 BUY 或 HOLD。HOLD 为观望，无开仓单，之后仍可能有空仓卖出拒单。BUY 的执行结果沿用首笔同市场、同报价时点的 BUY 订单和原成交校验，分别显示 REJECTED 及原拒因、FILLED 或未决。未决时可已有订单但尚无 MARK。后续报价、卖出和当前配置都不能替代首帧依据。
 - 尚无首帧或旧库缺证时为 `null`，旧服务缺键同样显示未知。不得从订单、事件或新配置补算。畸形或冲突快照按原异常路径撤显。无新增请求或可写字段。
 
