@@ -338,6 +338,9 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
   Object.assign(flat.metrics[0],{realized_minor:-300,net_minor:-300,return_bps:-3,fees_minor:300,
     win_rate_bps:0,closed_trades:1,max_drawdown_bps:3})
   flat.exit_id = 'third'
+  const first_frame = {...flat.quotes[0],currency:'USD',model:'offline',action:'BUY',
+    min_move_bps:0,reference_minor:990}
+  assert.equal(readState({...flat,first_frame}).first_frame,first_frame)
   const frames = [pausedExit(),partialExit(),flat]
   let latest
   const posts = []
@@ -597,6 +600,30 @@ function controlSequence(...frames) {
   return {update:desk.update,calls,get latest() {return latest}}
 }
 
+async function checkOpeningConflict(valid,invalid) {
+  assert.throws(() => readState(invalid),/first frame/)
+  const restored = structuredClone(valid)
+  const desk = controlSequence(valid,invalid,restored)
+  await desk.update()
+  assert.equal(desk.latest.data,valid)
+  assert.equal(desk.latest.readError,null)
+  await desk.update()
+  assert.equal(desk.latest.data,null)
+  assert.equal(desk.latest.readError,'unknown')
+  assert.equal(confirmedInputs(desk.latest),null)
+  for (const command of [{action:'configure',config:valid.config},{action:'start'},{action:'pause'},
+    {action:'exit',exit_id:valid.exit_id,qty:valid.config.qty},{action:'stop'}]) {
+    assert.equal(permitted(desk.latest.data,command.action),false)
+    await desk.update(command)
+    assert.deepEqual(desk.calls,['GET','GET'])
+    assert.equal(desk.latest.data,null)
+  }
+  await desk.update()
+  assert.equal(desk.latest.data,restored)
+  assert.equal(desk.latest.readError,null)
+  assert.deepEqual(desk.calls,['GET','GET','GET'])
+}
+
 for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]]) {
   function decided() {
     const data = make()
@@ -628,11 +655,16 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     assert.deepEqual(fresh.calls,['GET'])
   })
 
-  test(route+' separates HOLD, risk rejection and pending BUY without a mark',() => {
+  function unbooked() {
     const data = decided()
     data.fills = []
     data.metrics = []
     for (const a of data.accounts) Object.assign(a,{shares:0,cash_minor:1000000})
+    return data
+  }
+
+  test(route+' separates HOLD, risk rejection and pending BUY without a mark',() => {
+    const data = unbooked()
     const order = data.orders.pop()
     data.first_frame.action = 'HOLD'
     for (const threshold of [102,0]) {
@@ -657,6 +689,65 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     }
   })
 
+  for (const status of ['READY','ATTEMPTED','CONFIRMED']) {
+    test(route+' '+status+' requires the exact opening reserve in its own currency',async () => {
+      const data = unbooked()
+      Object.assign(data,{status:'REVIEW',allowed_actions:[],quotes:[]})
+      const order = data.orders[0]
+      order.status = status
+      const own = data.accounts.findIndex(a => a.currency === order.currency)
+      const amount = route === 'US-S' ? 10000 : 400000
+      data.accounts[own].reserved_minor = amount
+      for (const [index,value] of [[own,0],[own,amount-1],[own,amount+100],[1-own,1]]) {
+        const bad = structuredClone(data)
+        bad.accounts[index].reserved_minor = value
+        await checkOpeningConflict(data,bad)
+      }
+    })
+  }
+
+  test(route+' rejects a booked sale after a rejected opening but permits NO_POSITION',async () => {
+    const data = unbooked()
+    const buy = data.orders[0]
+    data.config.max_order_minor = buy.qty * buy.price_minor - 1
+    Object.assign(buy,{status:'REJECTED',reason:'LIMIT_EXCEEDED'})
+    data.exit_id = 'second'
+    data.allowed_actions.push('exit')
+    const bad = structuredClone(data)
+    const sale = partialExit()
+    const qty = route === 'US-S' ? 4 : 100
+    const terms = {route,currency:buy.currency,qty,at:buy.at.replace(':00.000Z',':01.000Z'),
+      price_minor:route === 'US-S' ? 1018 : 2030}
+    bad.orders.push({...sale.orders[1],...terms})
+    bad.fills.push({...sale.fills[1],...terms})
+    await checkOpeningConflict(data,bad)
+
+    const denied = structuredClone(data)
+    denied.orders.push({...buy,order_id:'two',side:'SELL',qty,exit_id:'first',reason:'NO_POSITION'})
+    assert.equal(readState(denied),denied)
+  })
+
+  test(route+' checks the model input tick without inferring a new signal',async () => {
+    const data = decided()
+    const previous = structuredClone(data)
+    previous.first_frame.reference_minor++
+    // Isolate the price tick on HOLD, with the mark still matching the model input.
+    const hold = unbooked()
+    hold.orders = []
+    hold.first_frame.action = 'HOLD'
+    hold.first_frame.min_move_bps = hold.config.min_move_bps = 200
+    const current = structuredClone(hold)
+    current.first_frame.price_minor++
+    current.quotes[0].price_minor++
+    if (route === 'HK-S') {
+      await checkOpeningConflict(data,previous)
+      await checkOpeningConflict(hold,current)
+    } else {
+      assert.equal(readState(previous),previous)
+      assert.equal(readState(current),current)
+    }
+  })
+
   test(route+' never reconstructs missing evidence and clears a conflicting snapshot',async () => {
     const data = decided()
     const old = structuredClone(data)
@@ -673,15 +764,7 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
       {reference_minor:0},{reference_minor:0.5},{min_move_bps:null},{min_move_bps:10001},
     ]) {
       const invalid = {...data,first_frame:{...frame,...change}}
-      const desk = controlSequence(data,invalid,data)
-      await desk.update()
-      assert.equal(desk.latest.data,data)
-      await desk.update()
-      assert.equal(desk.latest.data,null)
-      await desk.update({action:'start'})
-      await desk.update()
-      assert.equal(desk.latest.data,data)
-      assert.deepEqual(desk.calls,['GET','GET','GET'])
+      await checkOpeningConflict(data,invalid)
     }
   })
 }

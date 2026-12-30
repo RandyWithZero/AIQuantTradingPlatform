@@ -150,20 +150,38 @@ function matchesFillTime(order,fill,opening) {
   return age >= 0 && age < 5000
 }
 
-// Historical model output is optional on old stores. Never derive it from
-// the current threshold, subsequent HOLD events or an execution price.
+// A personal store has one opening. Until it books there are no shares to sell.
+function validUnbookedBuy(data,order) {
+  if (order !== data.orders[0] || data.fills.length || data.accounts.some(a => a.shares !== 0))
+    return false
+  if (order.status === 'REJECTED') {
+    return data.accounts.every(a => a.reserved_minor === 0) &&
+      data.orders.slice(1).every(o => o.side === 'SELL' && o.route === order.route &&
+        o.strategy === order.strategy && o.status === 'REJECTED' && o.reason === 'NO_POSITION')
+  }
+  if (!['READY','ATTEMPTED','CONFIRMED'].includes(order.status) || data.orders.length !== 1)
+    return false
+  // The outstanding approval reserves the gross order amount, excluding fees.
+  const amount = BigInt(order.qty) * BigInt(order.price_minor)
+  return data.accounts.every(a => BigInt(a.reserved_minor) === (a.currency === order.currency ? amount : 0n))
+}
+
 function validFirstFrame(data) {
+  const buys = data.orders.filter(order => order.side === 'BUY')
+  if (buys.some(order => order.status !== 'FILLED' && !validUnbookedBuy(data,order))) return false
+  // Legacy stores lack model evidence. Check the orders above but never infer the signal.
   if (!Object.hasOwn(data,'first_frame') || data.first_frame === null) return true
   const frame = data.first_frame
   if (!frame || typeof frame !== 'object' || Array.isArray(frame) || Object.keys(frame).length !== 8 ||
       !stock(frame) || frame.route !== data.config.route || frame.model !== 'offline' ||
       !utc(frame.at) || !natural(frame.min_move_bps) || frame.min_move_bps > 10000 ||
       !positive(frame.price_minor) || !positive(frame.reference_minor)) return false
+  const tick = frame.route === 'HK-S' ? 5 : 1
+  if (frame.price_minor % tick !== 0 || frame.reference_minor % tick !== 0) return false
 
   const matches = row => row && row.route === frame.route && row.at === frame.at &&
     row.price_minor === frame.price_minor
   const first = data.quotes[0]
-  const buys = data.orders.filter(order => order.side === 'BUY')
   if (frame.action === 'HOLD') return matches(first) && !buys.length && !data.fills.length
   const [order] = buys
   if (frame.action !== 'BUY' || buys.length !== 1 || order !== data.orders[0] ||
@@ -173,7 +191,7 @@ function validFirstFrame(data) {
   if (order.status === 'REJECTED') return matches(first) && name(order.reason)
   if (order.reason !== null) return false
   if (order.status === 'FILLED') return matches(first)
-  return ['READY','ATTEMPTED','CONFIRMED'].includes(order.status) && (!first || matches(first))
+  return !first || matches(first)
 }
 
 export function readState(data) {
