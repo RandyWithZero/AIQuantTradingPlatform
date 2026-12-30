@@ -102,6 +102,7 @@ async function checkPage(page,data,en) {
 // Stop on the first gap so that later good frames cannot hide it.
 function watchDelayedFrames({lang,rows,books}) {
   const trace = window.delayedFrames = {frames:0,translated:0,busy:[],idleFrame:null}
+  const completedReads = () => performance.getEntriesByName(location.origin+'/api/state','resource').length
   const refresh = document.querySelector('.actions button:first-child')
   const interrupted = () => {trace.failure ??= 'Desk visibility changed'}
   document.addEventListener('visibilitychange',interrupted)
@@ -162,7 +163,20 @@ function watchDelayedFrames({lang,rows,books}) {
   }
   function sample() {
     checkLedger(true)
-    if (!trace.failure) trace.next = requestAnimationFrame(sample)
+    if (trace.failure) return
+    // Close the poll in the page, even if the driver is still checking its
+    // response. Count starts too, so an extra in-flight read cannot escape.
+    if (!trace.round && trace.idleFrame !== null && trace.frames > trace.idleFrame) {
+      const completed = completedReads()
+      if (completed > trace.before) {
+        const {reads,extra} = window.navReads
+        trace.round = {reads,completed,extra,busy:trace.busy.slice()}
+        observer.disconnect()
+        window.navReads.armed = false
+      }
+    }
+    // The ledger remains under observation throughout the final desk checks.
+    trace.next = requestAnimationFrame(sample)
   }
 
   // React localizes side/status and rekeys the account fields by label.
@@ -199,9 +213,10 @@ function watchDelayedFrames({lang,rows,books}) {
     if (!trace.translated || refresh.disabled) return false
     // The driver count is only a lower bound. Count completed reads from
     // navigation in the same idle browser turn that attaches the observer.
-    const completed = performance.getEntriesByName(location.origin+'/api/state','resource').length
-    if (completed < minimum) return false
+    const completed = completedReads()
+    if (completed < minimum || completed !== window.navReads.reads) return false
     trace.before = completed
+    window.navReads.armed = true
     observer.observe(refresh,{attributeFilter:['disabled']})
     return true
   }
@@ -213,7 +228,7 @@ function watchDelayedFrames({lang,rows,books}) {
     document.removeEventListener('visibilitychange',interrupted)
     delete window.delayedFrames
     if (trace.failure) throw Error(trace.failure)
-    return trace.busy
+    return trace.round
   }
   trace.next = requestAnimationFrame(sample)
 }
@@ -328,15 +343,17 @@ async function checkDelayedReopen(page,data,reads) {
     await page.waitForFunction(received => {
       const trace = window.delayedFrames
       if (trace.failure) throw Error(trace.failure)
-      return trace.idleFrame !== null && trace.frames > Math.max(received,trace.idleFrame)
+      return !!trace.round && trace.frames > received
     },received)
     await checkDesk(lang)
-    assert.deepEqual(await page.evaluate(() => {
+    assert.deepEqual(await page.evaluate(minimum => {
       const trace = window.delayedFrames
-      if (trace.failure) throw Error(trace.failure)
-      return trace.stop()
-    }),[true,false])
-    assert.equal(reads.length,before+1)
+      const round = trace.stop()
+      // Any GET already seen by the driver must have a page-side start.
+      // A later poll can advance both totals without changing the round.
+      if (minimum > window.navReads.reads) throw Error('Untracked state GET')
+      return round
+    },reads.length),{reads:before+1,completed:before+1,extra:0,busy:[true,false]})
     assert.equal(reads[before],request)
   }
 }
@@ -383,7 +400,7 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
-  if (offline || hkExit) await page.addInitScript(observePolling)
+  if (offline || hkExit || delayed) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (delayed) {
     await checkDelayedReopen(page,data,delayedReads)
