@@ -187,6 +187,7 @@ class Engine:
                     pending.append(row)
                 continue
             require(index == 0 and row.get("side", "BUY") == "BUY", "AMBIGUOUS_ATTEMPT")
+            require(row.get("currency") == CURRENCY[original["route"]], "BUY_CURRENCY_MISMATCH")
             require(original["model"] == "offline", "OPENING_MODEL_MISMATCH")
             if opening is not None:
                 require(opening["model"] == original["model"]

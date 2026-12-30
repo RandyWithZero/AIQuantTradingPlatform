@@ -118,12 +118,62 @@ def test_reopen_rejects_misbound_hold(tmp_path, target, field, value, error):
     assert history["orders"] == ledger["fills"] == []
     quote, = history["quotes"]
     assert quote["route"] == "HK-S" and rows == [("MARK", quote, 0, 0, 0)]
+    assert_reopen_denied(path, before, error)
+
+
+def assert_reopen_denied(path, before, error):
     with no_execution(), patch.object(engine.Engine, "_save", side_effect=AssertionError("save")) as save:
         with pytest.raises(ValueError, match=error):
             with closing(engine.Engine(path, db_mode="existing")):
                 pytest.fail("misbound opening was accepted")
         save.assert_not_called()
     assert committed_opening(path) == before
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])
+@pytest.mark.parametrize("cut,status", [("claim", "READY"), ("execute", "ATTEMPTED")])
+@pytest.mark.parametrize("legacy", [False, True], ids=["first-frame", "legacy"])
+@pytest.mark.parametrize("wrong", [False, True], ids=["same", "wrong"])
+def test_pending_buy_currency(tmp_path, route, currency, qty, price, at, cut, status, legacy, wrong):
+    path = tmp_path / "pending.db"
+    other = "HKD" if currency == "USD" else "USD"
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        start(demo, route=route, qty=qty)
+        with patch.object(engine.Simulator, cut, side_effect=SystemExit), pytest.raises(SystemExit):
+            demo.tick()
+        if legacy:
+            with demo._write():
+                state = demo._load()
+                del state["first_frame"]
+                demo._save(state)
+        history, ledger, rows = committed_opening(path)
+        order, = history["orders"]
+        assert ("first_frame" not in history) == legacy
+        if not legacy:
+            assert history["first_frame"]["currency"] == currency
+        assert order["status"] == status and order["currency"] == currency
+        assert order["route"] == order["config"]["route"] == history["config"]["route"] == route
+        assert order["at"] == at and order["state"]["reserved"] == qty * price
+        assert history["quotes"] == ledger["fills"] == rows == []
+        if wrong:
+            with demo._write():
+                state = demo._load()
+                state["orders"][0]["currency"] = other
+                demo._save(state)
+
+    if wrong:
+        before = committed_opening(path)
+        assert before == (dict(history, orders=[dict(order, currency=other)]), ledger, rows)
+        assert_reopen_denied(path, before, "BUY_CURRENCY_MISMATCH")
+    else:
+        with no_execution(), closing(engine.Engine(path, db_mode="existing")) as reopened:
+            state = reopened.state()
+            assert state["status"] == "REVIEW" and state["allowed_actions"] == []
+            assert state["first_frame"] == history.get("first_frame")
+            reserved = {a["currency"]: a["reserved_minor"] for a in state["accounts"]}
+            assert reserved == {currency: qty * price, other: 0}
+        restored, reread, postings = committed_opening(path)
+        assert restored["orders"] == [order] and (reread, postings) == (ledger, rows)
 
 
 def test_legacy_model_only_defaults_on_read(tmp_path):
