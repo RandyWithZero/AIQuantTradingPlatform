@@ -243,6 +243,109 @@ def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash,
     assert durable_exit(path, reopened, command) == evidence
 
 
+@pytest.mark.parametrize("route,ccy,qty,minute,prices", [
+    ("US-S", "USD", 10, "13:30", (1000, 1020, 990, 950, 940)),
+    ("HK-S", "HKD", 200, "05:00", (2000, 2040, 1980, 1900, 1880)),
+], ids=["US-S", "HK-S"])
+@pytest.mark.parametrize("original,selected", [("offline", "hold_only"), ("hold_only", "offline")])
+def test_http_switch_model_restart(tmp_path, route, ccy, qty, minute, prices, original, selected):
+    path = tmp_path / "model.sqlite3"
+    ticks = [dict(route=route, at=f"2026-03-09T{minute}:0{i}.000Z", price_minor=p)
+             for i, p in enumerate(prices)]
+    buy = original == "offline"
+    first = dict(ticks[0], currency=ccy, model=original, action="BUY" if buy else "HOLD",
+                 min_move_bps=101, reference_minor=990 if route == "US-S" else 1980)
+    key = digest(["SIMULATOR", "A", "demo", route, first["at"]])
+    fill = dict(ticks[0], strategy="demo", currency=ccy, qty=qty, fee_minor=100,
+                order_id="I" + key, execution_id="X" + key)
+
+    def observe(count, status):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            state = exchange()
+            cursor = len(state["quotes"])
+            assert cursor <= count and state["quotes"] == ticks[:cursor]
+            if cursor == count and state["status"] == status:
+                return state
+            assert state["status"] == "RUNNING"
+            time.sleep(0.1)
+        pytest.fail(f"missed {status} at cursor {count}")
+
+    def evidence(state):
+        assert samestat(identity, path.stat())
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            oms, head, journal = read_evidence(db, state)
+            ledger = book.snapshot(db)
+        assert oms["first_frame"] == state["first_frame"] == first
+        assert len(oms["orders"]) == len(state["orders"]) == int(buy)
+        assert ledger["fills"] == state["fills"] == ([fill] if buy else [])
+        assert [(row[1], json.loads(row[2])) for row in journal] == (
+            [("BUY", f) for f in ledger["fills"]] + [("MARK", q) for q in state["quotes"]])
+        assert ledger["accounts"] == [
+            dict(currency=code, shares=qty, cash_minor=1_000_000 - qty * prices[0] - 100)
+            if buy and code == ccy else dict(currency=code, shares=0, cash_minor=1_000_000)
+            for code in ("USD", "HKD")]
+        assert state["accounts"] == [dict(a, reserved_minor=0, reserved_shares=0) for a in ledger["accounts"]]
+        assert ledger["metrics"] == state["metrics"] and len(state["metrics"]) == int(buy)
+        if buy:
+            order, = oms["orders"]
+            assert order["config"] == config and order["state"]["reserved"] == 0
+            assert order["execution_id"] == fill["execution_id"]
+            assert [order["counts"][k] for k in ("calls", "submissions", "acceptances", "fills")] == [1]*4
+            assert order["order_id"] == fill["order_id"] and order["status"] == "FILLED"
+            assert state["orders"] == [dict(ticks[0], strategy="demo", currency=ccy, qty=qty,
+                                            order_id=fill["order_id"], side="BUY", status="FILLED",
+                                            decision_at=first["at"], exit_id=None, reason=None)]
+            metric, = ledger["metrics"]
+            assert (metric["strategy"], metric["currency"], metric["fees_minor"]) == ("demo", ccy, 100)
+            assert metric["net_minor"] == qty * (state["quotes"][-1]["price_minor"] - prices[0]) - 100
+        return oms["orders"], head, journal
+
+    with service(path, "new"):
+        identity = path.stat()
+        initial = exchange()
+        assert initial["status"] == "PAUSED" and initial["first_frame"] is None
+        assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
+        assert initial["live_enabled"] is initial["allow_options"] is False
+        config = dict(initial["config"], route=route, qty=qty, model=original,
+                      min_move_bps=101, stop_loss_bps=500)
+        changed = dict(config, model=selected)
+        assert exchange({"action": "configure", "config": config})["config"] == config
+        assert exchange({"action": "start"})["status"] == "RUNNING"
+        observe(1, "RUNNING")  # HOLD has a MARK but no fill to wait for.
+        paused = exchange({"action": "pause"})
+        assert paused["status"] == "PAUSED" and paused["quotes"] == ticks[:1] and paused["config"] == config
+        before = evidence(paused)
+        saved = exchange({"action": "configure", "config": changed})
+        assert saved["config"] == changed and saved["logs"][-1]["code"] == "CONFIGURE"
+        assert dict(saved, config=config, logs=saved["logs"][:-1], exit_id=paused["exit_id"]) == paused
+        assert evidence(saved) == before
+
+    assert evidence(saved) == before
+    with service(path, "existing"):
+        reopened = exchange()
+        assert reopened["logs"][-1]["code"] == "RECONCILED"
+        assert reopened["exit_id"] and reopened["exit_id"] != saved["exit_id"]
+        assert dict(reopened, logs=reopened["logs"][:-1], exit_id=saved["exit_id"]) == saved
+        assert evidence(reopened) == before
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
+            version = data_version(observer)
+            time.sleep(2.1)  # Cross one automatic step before explicitly resuming.
+            assert exchange() == reopened and data_version(observer) == version
+        resumed = exchange({"action": "start"})
+        assert resumed["status"] == "RUNNING" and resumed["quotes"] == ticks[:1]
+        second = observe(2, "RUNNING")
+        final = observe(4, "STOPPED") if buy else observe(5, "COMPLETE")
+        assert final["stop_reason"] == ("STOP_LOSS" if buy else None)
+        for state in (resumed, second, final):
+            assert state["config"] == changed and state["first_frame"] == first
+            for field in ("orders", "fills", "accounts"):
+                assert state[field] == paused[field]
+    original_orders, _, prefix = before
+    orders, _, journal = evidence(final)
+    assert orders == original_orders and journal[:len(prefix)] == prefix
+
+
 @pytest.mark.parametrize("reason", ["STOP", "STOP_LOSS"])
 def test_http_stop_and_restart(tmp_path, reason):
     path = tmp_path / "desk.sqlite3"
