@@ -30,6 +30,30 @@ for (const route of ['US-S','HK-S']) {
       for (const key of ['fees_minor','net_minor','shares','end_at','end_price_minor','first_frame'])
         assert.throws(() => readReplay({...data,[key]:null},data.config))
     }
+    // The echo also carries the tighter limit. Only the claimed fill is stale.
+    for (const config of [rejected.config,{...saved,max_shares:saved.qty-1}]) {
+      assert.throws(() => readReplay({...fill,config},config),/replay limits/)
+      const denied = {...rejected,config}
+      assert.equal(readReplay(denied,config),denied)
+    }
+    const exact = {...fill,config:{...saved,max_shares:saved.qty}}
+    assert.equal(readReplay(exact,exact.config),exact)
+    assert.throws(() => readReplay({...fill,net_minor:0},saved),/replay net/)
+    assert.throws(() => readReplay({...fill,fees_minor:101},saved),/replay outcome/)
+    for (const patch of [{end_reason:'COMPLETE'},{end_at:hold.end_at},{end_price_minor:hold.end_price_minor}])
+      assert.throws(() => readReplay({...fill,...patch},saved),/replay endpoint/)
+    for (const patch of [{at:hold.end_at},{price_minor:first.price_minor+5},{reference_minor:first.reference_minor+5}])
+      assert.throws(() => readReplay({...fill,first_frame:{...first,...patch}},saved),/replay quotes/)
+
+    const early = {...fill,config:{...saved,stop_loss_bps:100},end_at:minute+':02.000Z',
+      end_price_minor:usd ? 990 : 1980,net_minor:usd ? -200 : -4100}
+    const lastStop = {...fill,config:{...saved,stop_loss_bps:600},end_at:hold.end_at,
+      end_price_minor:hold.end_price_minor,net_minor:usd ? -700 : -24100}
+    const complete = {...lastStop,config:{...saved,stop_loss_bps:601},end_reason:'COMPLETE'}
+    for (const data of [early,lastStop,complete]) assert.equal(readReplay(data,data.config),data)
+    assert.throws(() => readReplay({...lastStop,config:saved},saved),/replay endpoint/)
+    assert.throws(() => readReplay({...lastStop,end_reason:'COMPLETE'},lastStop.config),/replay endpoint/)
+    assert.throws(() => readReplay({...complete,end_reason:'STOP_LOSS'},complete.config),/replay endpoint/)
     for (const key of Object.keys(saved)) {
       const other = {...saved,[key]:typeof saved[key] === 'string' ? 'other' : saved[key]+1}
       assert.throws(() => readReplay({...fill,config:other},saved))

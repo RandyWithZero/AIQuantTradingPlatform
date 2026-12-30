@@ -31,10 +31,11 @@ async function checkResult(panel,expected,en) {
   const money = n => (n/100).toFixed(2).replace('-','−')+' '+frame.currency
   const stamp = at => at.replace('T',' ').replace('Z','')
   await panel.locator('.valuation').waitFor()
+  assert.equal(await panel.getByRole('alert').count(),0)
   assert.equal(await panel.locator('h2').textContent(),en ? 'Current strategy replay · Read only' : '当前策略回放 · 只读')
   assert.deepEqual(await panel.locator('.settings dd').allTextContents(),[
     'demo · offline',config.route+' · '+frame.currency,String(config.qty),String(config.min_move_bps),
-    '200',String(config.max_order_minor),'500',
+    String(config.max_shares),String(config.max_order_minor),String(config.stop_loss_bps),
   ])
   const values = [
     hold ? (en ? 'Hold · HOLD' : '观望 · HOLD') : (en ? 'Buy signal · BUY' : '买入信号 · BUY'),
@@ -44,7 +45,7 @@ async function checkResult(panel,expected,en) {
   if (expected.reason) values.push(en ? 'Risk limit exceeded · LIMIT_EXCEEDED' : '超过风控限额 · LIMIT_EXCEEDED')
   assert.deepEqual(await panel.locator('.valuation dd').allTextContents(),[
     ...values,money(frame.reference_minor),money(frame.price_minor),stamp(frame.at),
-    filled ? (en ? 'First stop loss, shares retained · STOP_LOSS' : '首次触发止损，保留持仓 · STOP_LOSS') :
+    expected.end_reason === 'STOP_LOSS' ? (en ? 'First stop loss, shares retained · STOP_LOSS' : '首次触发止损，保留持仓 · STOP_LOSS') :
       (en ? 'Last quote · COMPLETE' : '末帧行情 · COMPLETE'),
     stamp(expected.end_at),money(expected.end_price_minor),String(expected.shares),
     money(expected.fees_minor),money(expected.net_minor),
@@ -120,7 +121,8 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     await checkResult(panel,expected,true)
     async function change(next) {
       snapshot = {...snapshot,config:next.config}
-      await panel.locator('.settings dd').nth(5).filter({hasText:String(next.config.max_order_minor)}).waitFor()
+      for (const [i,key] of ['max_shares','max_order_minor','stop_loss_bps'].entries())
+        await panel.locator('.settings dd').nth(4+i).filter({hasText:new RegExp('^'+next.config[key]+'$')}).waitFor()
       assert.equal(await panel.locator('.valuation,[role=alert]').count(),0)
       await checkFirstFrame(page,snapshot,route,true,'HOLD',102)
     }
@@ -160,17 +162,48 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     await language('zh-CN')
     await checkFirstFrame(page,snapshot,route,false,'HOLD',102)
     await checkResult(panel,expected,false)
+    async function checkUnavailable() {
+      await panel.getByRole('alert').waitFor()
+      assert.equal(await panel.locator('.valuation').count(),0)
+      assert.equal(await panel.getByRole('alert').textContent(),'回放不可用，请核对已确认配置与服务状态。')
+      await language('en')
+      assert.equal(await panel.locator('.valuation').count(),0)
+      assert.equal(await panel.getByRole('alert').textContent(),'Replay unavailable. Check the saved settings and service.')
+    }
+    async function recover(data) {
+      reply = {json:data}
+      await run.click()
+      await checkResult(panel,data,true)
+      await language('zh-CN')
+      await checkResult(panel,data,false)
+      await language('en')
+    }
     reply = {status:503,json:{error:'STRATEGY_REPLAY_UNAVAILABLE'}}
     await run.click()
-    await panel.getByRole('alert').waitFor()
-    assert.equal(await panel.locator('.valuation').count(),0)
-    assert.equal(await panel.getByRole('alert').textContent(),'回放不可用，请核对已确认配置与服务状态。')
-    await language('en')
-    assert.equal(await panel.locator('.valuation').count(),0)
-    assert.equal(await panel.getByRole('alert').textContent(),'Replay unavailable. Check the saved settings and service.')
-    reply = {json:expected}
-    await run.click()
-    await checkResult(panel,expected,true)
+    await checkUnavailable()
+    await recover(expected)
+
+    // Start each case with a visible valid fill. For tighter limits the
+    // poll and replay echo agree, so a config-only comparison would pass.
+    for (const patch of [
+      {config:rejected.config},{config:{...expected.config,max_shares:expected.shares-1}},
+      {net_minor:0},{fees_minor:101},{end_reason:'COMPLETE'},
+      {end_at:hold.end_at},{end_price_minor:hold.end_price_minor},
+    ]) {
+      if (patch.config) await change(patch)
+      await language('zh-CN')
+      reply = {json:{...expected,...patch}}
+      assert.deepEqual(await read(replay,() => run.click()),reply.json)
+      await checkUnavailable()
+      if (patch.config) await change(expected)
+      await recover(expected)
+    }
+    const last = {...expected,config:{...expected.config,stop_loss_bps:600},end_at:hold.end_at,
+      end_price_minor:hold.end_price_minor,net_minor:route === 'US-S' ? -700 : -24100}
+    for (const data of [last,{...last,config:{...last.config,stop_loss_bps:601},end_reason:'COMPLETE'}]) {
+      await change(data)
+      await recover(data)
+    }
     snapshot = {...snapshot,live_enabled:null}
     await panel.waitFor({state:'detached'})
     snapshot = initial
@@ -179,6 +212,7 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
   }
   assert.equal(await page.evaluate(() => window.navReads.extra),0)
   await page.close()
-  assert.equal(reads,outcome === 'FILLED' ? 6 : 1)
+  // FILLED adds seven invalid/recovery pairs and two last-tick controls to the original six.
+  assert.equal(reads,outcome === 'FILLED' ? 6 + 7*2 + 2 : 1)
   assert.deepEqual(faults,[])
 }
