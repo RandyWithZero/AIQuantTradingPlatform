@@ -271,13 +271,20 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
         assert row["order_id"] == "I" + key and row["key"] == key
         assert row["at"] == at and row["decision_at"] == now
         assert row["raw"] == oms["opening_quote"] == broker.quote_bytes(initial["config"], tick).decode()
-        assert oms["quotes"] == [tick]
+        assert state["quotes"] == oms["quotes"] == [tick]
+        order = dict(tick, order_id="I" + key, strategy="demo", side="BUY", exit_id=None,
+                     currency=currency, qty=qty)
         stages = ["T1"] if age_ms == 5000 else ["T1", "T2", "CALL", "H3"]
         assert observations == [(stage, now, now, 1_000_000, 0) for stage in stages]
         assert [(a["stage"], a["at"]) for a in row["audit"]] == [(stage, now) for stage in stages]
         assert state["accounts"] == [dict(a, reserved_minor=0, reserved_shares=0) for a in ledger["accounts"]]
         mark = ("MARK", tick, 0, 0, 0)
         if age_ms == 5000:
+            assert state["orders"] == [dict(order, status="REJECTED", reason="QUOTE_STALE")]
+            assert state["status"] == "REVIEW" and state["fills"] == []
+            with closing(Engine(path, db_mode="existing")) as restarted:
+                assert restarted.state() == state
+            assert committed_opening(path) == (oms, ledger, postings)
             for call in calls:
                 call.assert_not_called()
             t1, = row["audit"]
@@ -287,6 +294,7 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
             assert ledger == before and postings == [mark]
             return
 
+        assert state["orders"] == [dict(order, status="FILLED", reason=None, decision_at=now)]
         assert row["status"] == "FILLED" and row["state"]["reserved"] == 0
         assert row["audit"][0]["primary"] == "SIM_ISSUED"
         assert json.loads(row["ack"])["occurred_at"] == json.loads(row["callback"])["occurred_at"] == now
@@ -294,7 +302,7 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
                     execution_id="X" + key, at=now, qty=qty, price_minor=price, fee_minor=100)
         cost = qty * price
         assert postings == [mark, ("BUY", fill, cost, 100, cost + 100)]
-        assert ledger["fills"] == [fill]
+        assert state["fills"] == ledger["fills"] == [fill]
         assert ledger["accounts"] == [
             dict(a, shares=qty, cash_minor=1_000_000 - cost - 100) if a["currency"] == currency else a
             for a in before["accounts"]]
@@ -306,11 +314,13 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
         with closing(Engine(path, db_mode="existing")) as restarted:
             recovered = restarted.state()
             assert recovered["status"] == "PAUSED" and recovered["logs"][-1]["code"] == "RECONCILED"
+            assert recovered["orders"] == state["orders"]
             assert recovered["fills"] == [fill] and recovered["quotes"] == [tick]
             saved, reread, journal = committed_opening(path)
             assert saved["orders"] == [row] and reread == ledger and journal == postings
             # This one-second tape's next event now predates the fill.
-            restarted.control({"action": "start"})
+            resumed = restarted.control({"action": "start"})
+            assert resumed["orders"] == state["orders"] and resumed["fills"] == [fill]
             with pytest.raises(ValueError, match="^CLOCK_REGRESSED$"):
                 restarted.tick()
             halted, reread, journal = committed_opening(path)
@@ -345,7 +355,11 @@ def test_opening_clock_recovery(tmp_path, change):
     before = committed_opening(path)
     if change == "legacy":
         with closing(Engine(path, db_mode="existing")) as restarted:
-            assert restarted.state()["status"] == "PAUSED"
+            recovered = restarted.state()
+            assert recovered["status"] == "PAUSED"
+            buy, = recovered["orders"]
+            fill, = recovered["fills"]
+            assert "decision_at" not in buy and buy["at"] == row["at"] == fill["at"]
         saved, ledger, journal = committed_opening(path)
         assert saved["orders"] == [row] and (ledger, journal) == before[1:]
     else:
@@ -743,6 +757,10 @@ def test_http_explicit_exit(tmp_path, monkeypatch):
         assert code == 200 and reduced["status"] == "PAUSED"
         assert reduced["orders"][-1]["exit_id"] == refused["exit_id"]
         assert reduced["fills"][-1]["side"] == "SELL" and reduced["accounts"][0]["shares"] == 6
+        buy, rejected, sale = reduced["orders"]
+        assert buy["decision_at"] == buy["at"] == reduced["fills"][0]["at"]
+        assert "decision_at" not in rejected and "decision_at" not in sale
+        assert sale["at"] == reduced["fills"][-1]["at"]
         assert control("exit", exit_id=refused["exit_id"], qty=4)[0] == 400
         assert exchange("GET", "/api/state") == (200, reduced)
 

@@ -225,8 +225,14 @@ class Engine:
             a["reserved_shares"] = sum(r.get("reserved_shares", 0)
                                        for r in s["orders"] if r["currency"] == a["currency"])
         visible = ("order_id", "strategy", "route", "currency", "at", "qty", "price_minor", "status", "reason")
-        s["orders"] = [dict({k: r[k] for k in visible}, side=r.get("side", "BUY"), exit_id=r.get("exit_id"))
-                       for r in s["orders"]]
+        orders = []
+        for row in s["orders"]:
+            order = dict({k: row[k] for k in visible}, side=row.get("side", "BUY"), exit_id=row.get("exit_id"))
+            # Keep the quote time. Only expose the recorded opening decision, never infer it from a fill.
+            if order["side"] == "BUY" and order["status"] == "FILLED" and "decision_at" in row:
+                order["decision_at"] = row["decision_at"]
+            orders.append(order)
+        s["orders"] = orders
         actions = list(ACTIONS[s["status"]])
         if any(r["side"] == "SELL" and r["status"] not in ("FILLED", "REJECTED") for r in s["orders"]):
             actions = []
