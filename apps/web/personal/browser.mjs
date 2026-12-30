@@ -98,9 +98,68 @@ async function checkPage(page,data,en) {
     [data.fills[0].execution_id,data.orders[0].order_id])
 }
 
+// Sample the DOM on every animation callback, including while a GET is busy.
+// Stop on the first gap so that later good frames cannot hide it.
+function watchDelayedFrames({lang,rows,books}) {
+  const trace = window.delayedFrames = {frames:0,translated:0,busy:[],applied:null}
+  const refresh = document.querySelector('.actions button:first-child')
+  const interrupted = () => {trace.failure ??= 'Desk visibility changed'}
+  document.addEventListener('visibilitychange',interrupted)
+  const text = node => {
+    if (!node?.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
+        !node.offsetWidth || !node.offsetHeight) throw Error('Missing or hidden ledger value')
+    return node.textContent
+  }
+  const cells = (root,selector) => Array.from(root.querySelectorAll(selector),text)
+  const same = (actual,expected) => JSON.stringify(actual) === JSON.stringify(expected)
+  function sample() {
+    const locale = document.documentElement.lang
+    try {
+      if (document.hidden || !refresh.isConnected) throw Error('Desk unavailable')
+      for (const id of ['orders','fills']) {
+        const matches = document.querySelectorAll('#'+id+'-title + table tbody tr')
+        if (matches.length !== 1 || !same(cells(matches[0],'td > span'),rows[locale][id]) ||
+            !text(matches[0].querySelector('time'))) throw Error(id)
+      }
+      const accounts = document.querySelectorAll('.book')
+      if (accounts.length !== books.length) throw Error('Missing or extra account')
+      for (const [i,book] of accounts.entries()) {
+        const {id,code,values,times} = books[i]
+        if (!text(book.querySelector('h3')).endsWith(' · '+id+' · '+code) ||
+            !same(cells(book,'dd'),values) || !same(cells(book,'time'),times)) throw Error(code)
+      }
+      if (locale === lang) trace.translated++
+      else if (trace.translated) throw Error('Language reverted')
+      trace.frames++
+      trace.next = requestAnimationFrame(sample)
+    } catch (error) {
+      trace.failure ??= 'Frame '+(trace.frames+1)+': '+error.message
+    }
+  }
+  // control.mjs serializes reads. Its synchronous renders disable refresh
+  // before send and re-enable it only after the ticket is retired.
+  const observer = new MutationObserver(() => {
+    trace.busy.push(refresh.disabled)
+    if (!refresh.disabled) trace.applied = trace.frames
+  })
+  trace.arm = () => {
+    if (!trace.translated || refresh.disabled) return false
+    observer.observe(refresh,{attributeFilter:['disabled']})
+    return true
+  }
+  trace.stop = () => {
+    observer.disconnect()
+    cancelAnimationFrame(trace.next)
+    document.removeEventListener('visibilitychange',interrupted)
+    delete window.delayedFrames
+    return trace.busy
+  }
+  trace.next = requestAnimationFrame(sample)
+}
+
 // test_opening_quote_age's 4999 ms case, reopened by the full service.
 // Observe only the page's own GETs. Never resume the one-second tape.
-async function checkDelayedReopen(page,data,poll) {
+async function checkDelayedReopen(page,data) {
   const first = tape[0]
   const decision = us ? '2026-03-09T13:30:04.999Z' : '2026-03-09T05:00:04.999Z'
   const intent = JSON.stringify(['SIMULATOR','A','demo',route,first.at])
@@ -127,6 +186,23 @@ async function checkDelayedReopen(page,data,poll) {
   const [fill] = data.fills
   const stamp = iso => iso.replace('T',' ').replace('Z',' UTC')
   const money = cents => (cents/100).toFixed(2)
+  const rows = {}
+  for (const lang of ['zh-CN','en']) {
+    const en = lang === 'en'
+    const side = en ? 'Buy' : '买入'
+    rows[lang] = {
+      orders:[order.order_id,order.strategy,order.route,order.currency,side,String(order.qty),
+        money(order.price_minor),en ? 'Filled' : '已成交','—',stamp(order.at)],
+      fills:[fill.execution_id,fill.order_id,fill.strategy,fill.route,fill.currency,side,String(fill.qty),
+        money(fill.price_minor),money(fill.fee_minor),stamp(fill.at)],
+    }
+  }
+  const books = data.accounts.map(a => {
+    const id = a.currency === 'USD' ? 'US-S' : 'HK-S'
+    const quote = data.quotes.find(q => q.route === id)
+    return {id,code:a.currency,values:[money(a.cash_minor),money(a.reserved_minor),String(a.shares),
+      String(a.reserved_shares),quote ? money(quote.price_minor) : '—'],times:quote ? [stamp(quote.at)] : []}
+  })
   async function checkRow(name,values,at) {
     const row = page.getByRole('table',{name,exact:true}).locator('tbody tr')
     assert.equal(await row.count(),1)
@@ -136,33 +212,26 @@ async function checkDelayedReopen(page,data,poll) {
   }
   async function checkDesk(lang) {
     const en = lang === 'en'
-    const side = en ? 'Buy' : '买入'
     const loss = en ? 'Loss' : '亏损'
     assert.equal(await page.locator('html').getAttribute('lang'),lang)
     assert.deepEqual(await page.locator('.state strong').allTextContents(),
       ['SIMULATOR / A · '+(en ? 'Paused' : '已暂停')])
-    await checkRow(en ? 'Orders and risk checks' : '订单与风控',
-      [order.order_id,order.strategy,order.route,order.currency,side,String(order.qty),money(order.price_minor),
-        en ? 'Filled' : '已成交','—',stamp(order.at)],order.at)
-    await checkRow(en ? 'Booked fills' : '已入账成交',
-      [fill.execution_id,fill.order_id,fill.strategy,fill.route,fill.currency,side,String(fill.qty),
-        money(fill.price_minor),money(fill.fee_minor),stamp(fill.at)],order.decision_at)
+    await checkRow(en ? 'Orders and risk checks' : '订单与风控',rows[lang].orders,order.at)
+    await checkRow(en ? 'Booked fills' : '已入账成交',rows[lang].fills,order.decision_at)
     await checkRow(en ? 'Strategy results' : '策略表现',
       ['demo',currency,'−1.00 '+loss,'−0.01% '+loss,'1.00','—','0.01%','0.00','0'])
     const events = page.getByRole('table',{name:en ? 'Event log' : '事件日志',exact:true})
     assert.deepEqual(await events.locator('tbody tr:last-child td').allTextContents(),
       [last.code,en ? 'Restart reconciliation complete' : '重启对账完成',stamp(last.at)])
     assert.equal(await page.locator('.book').count(),2)
-    for (const a of data.accounts) {
-      const id = a.currency === 'USD' ? 'US-S' : 'HK-S'
-      const book = page.locator('.book').filter({hasText:id+' · '+a.currency})
+    for (const {id,code,values} of books) {
+      const book = page.locator('.book').filter({hasText:id+' · '+code})
       assert.ok(await book.isVisible())
       const quote = data.quotes.find(q => q.route === id)
       assert.deepEqual(await book.locator('dt').allTextContents(),en ?
         ['Total cash','Of which reserved','Remaining shares','Of which reserved for sale','Historical quote'] :
         ['总现金','其中预留','剩余持仓（股）','其中卖出冻结（股）','历史报价'])
-      assert.deepEqual(await book.locator('dd').allTextContents(),[money(a.cash_minor),money(a.reserved_minor),
-        String(a.shares),String(a.reserved_shares),quote ? money(quote.price_minor) : '—'])
+      assert.deepEqual(await book.locator('dd').allTextContents(),values)
       assert.deepEqual(await book.locator('time').evaluateAll(nodes => nodes.map(n => n.dateTime)),
         quote ? [quote.at] : [])
       assert.equal(await book.locator('small').textContent(),
@@ -172,11 +241,43 @@ async function checkDelayedReopen(page,data,poll) {
 
   await page.locator('.state strong').filter({hasText:'已暂停'}).waitFor()
   await checkDesk('zh-CN')
+  const reads = []
+  const isStateRead = r => r.method() === 'GET' && r.url() === origin+'/api/state'
+  page.on('request',r => { if (isStateRead(r)) reads.push(r) })
   for (const lang of ['en','zh-CN']) {
+    await page.evaluate(watchDelayedFrames,{lang,rows,books})
+    await page.waitForFunction(() => {
+      const trace = window.delayedFrames
+      if (trace.failure) throw Error(trace.failure)
+      return trace.frames > 0
+    })
     await page.locator('button[lang="'+lang+'"]').click()
     await checkDesk(lang)
-    assert.deepEqual(await poll(),data)
+    // Drain any pre-switch read. Only a new request and its own body qualify.
+    const before = reads.length
+    await page.waitForFunction(() => {
+      const trace = window.delayedFrames
+      if (trace.failure) throw Error(trace.failure)
+      return trace.arm()
+    })
+    const request = reads[before] ?? await page.waitForRequest(isStateRead)
+    const response = await request.response()
+    assert.equal(response?.status(),200)
+    assert.deepEqual(readState(await response.json()),data)
+    const received = await page.evaluate(() => window.delayedFrames.frames)
+    await page.waitForFunction(received => {
+      const trace = window.delayedFrames
+      if (trace.failure) throw Error(trace.failure)
+      return trace.applied !== null && trace.frames > Math.max(received,trace.applied)
+    },received)
     await checkDesk(lang)
+    assert.deepEqual(await page.evaluate(() => {
+      const trace = window.delayedFrames
+      if (trace.failure) throw Error(trace.failure)
+      return trace.stop()
+    }),[true,false])
+    assert.equal(reads.length,before+1)
+    assert.equal(reads[before],request)
   }
 }
 
@@ -223,7 +324,7 @@ async function exercise(page) {
   if (offline || hkExit) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (delayed) {
-    await checkDelayedReopen(page,data,poll)
+    await checkDelayedReopen(page,data)
     assert.deepEqual(writes,[])
     assert.deepEqual(faults,[])
     return
