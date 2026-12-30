@@ -101,18 +101,41 @@ async function checkPage(page,data,en) {
 // Sample the DOM on every animation callback, including while a GET is busy.
 // Stop on the first gap so that later good frames cannot hide it.
 function watchDelayedFrames({lang,rows,books}) {
-  const trace = window.delayedFrames = {frames:0,translated:0,busy:[],applied:null}
+  const trace = window.delayedFrames = {frames:0,translated:0,busy:[],idleFrame:null}
   const refresh = document.querySelector('.actions button:first-child')
   const interrupted = () => {trace.failure ??= 'Desk visibility changed'}
   document.addEventListener('visibilitychange',interrupted)
+  // The desk scrolls past the viewport. Check local clipping along each
+  // value's ancestor chain, without requiring all panels to fit on screen.
+  const clips = new Map()
   const text = node => {
     if (!node?.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
         !node.offsetWidth || !node.offsetHeight) throw Error('Missing or hidden ledger value')
+    let rect
+    for (let box = node; box; box = box.parentElement) {
+      if (!clips.has(box)) {
+        const style = getComputedStyle(box)
+        if (style.clipPath !== 'none' || style.clip !== 'auto')
+          throw Error('Unexpected ledger clip on '+box.tagName)
+        const x = style.overflowX !== 'visible'
+        const y = style.overflowY !== 'visible'
+        clips.set(box,box !== document.scrollingElement && (x || y) ?
+          {x,y,bounds:box.getBoundingClientRect()} : null)
+      }
+      const clip = clips.get(box)
+      if (!clip || box === node) continue
+      rect ??= node.getBoundingClientRect()
+      const {x,y,bounds} = clip
+      if ((x && (rect.right <= bounds.left || rect.left >= bounds.right || !bounds.width)) ||
+          (y && (rect.bottom <= bounds.top || rect.top >= bounds.bottom || !bounds.height)))
+        throw Error('Ledger value outside clipping ancestor')
+    }
     return node.textContent
   }
   const cells = (root,selector) => Array.from(root.querySelectorAll(selector),text)
   const same = (actual,expected) => JSON.stringify(actual) === JSON.stringify(expected)
-  function sample() {
+  function checkLedger(frame) {
+    clips.clear()
     const locale = document.documentElement.lang
     try {
       if (document.hidden || !refresh.isConnected) throw Error('Desk unavailable')
@@ -128,30 +151,68 @@ function watchDelayedFrames({lang,rows,books}) {
         if (!text(book.querySelector('h3')).endsWith(' · '+id+' · '+code) ||
             !same(cells(book,'dd'),values) || !same(cells(book,'time'),times)) throw Error(code)
       }
-      if (locale === lang) trace.translated++
-      else if (trace.translated) throw Error('Language reverted')
-      trace.frames++
-      trace.next = requestAnimationFrame(sample)
+      if (locale !== lang && trace.translated) throw Error('Language reverted')
+      if (frame) {
+        if (locale === lang) trace.translated++
+        trace.frames++
+      }
     } catch (error) {
-      trace.failure ??= 'Frame '+(trace.frames+1)+': '+error.message
+      trace.failure ??= (frame ? 'Frame ' : 'Mutation before frame ')+(trace.frames+1)+': '+error.message
     }
   }
-  // control.mjs serializes reads. Its synchronous renders disable refresh
-  // before send and re-enable it only after the ticket is retired.
+  function sample() {
+    checkLedger(true)
+    if (!trace.failure) trace.next = requestAnimationFrame(sample)
+  }
+
+  // React localizes side/status and rekeys the account fields by label.
+  // Only the ID text nodes, their paths and the two books must stay mounted.
+  const fixed = new Set()
+  const ids = new Map()
+  for (const cell of document.querySelectorAll(
+    '#orders-title + table tbody td:first-child > span, #fills-title + table tbody td:nth-child(-n+2) > span'
+  )) ids.set(cell.firstChild,cell.textContent)
+  for (const node of [...ids.keys(),...document.querySelectorAll('.book')]) {
+    for (let parent = node; parent; parent = parent.parentNode) fixed.add(parent)
+  }
+  function inspect(records) {
+    // Final DOM alone misses detach/reattach or ID A -> B -> A in one batch.
+    for (const record of records) {
+      if (record.type === 'childList' && Array.from(record.removedNodes).some(node => fixed.has(node)))
+        trace.failure ??= 'Ledger identity removed'
+      if (record.type === 'characterData' && ids.has(record.target) && record.oldValue !== ids.get(record.target))
+        trace.failure ??= 'Ledger ID changed'
+    }
+    checkLedger(false)
+  }
+  const ledger = new MutationObserver(inspect)
+  ledger.observe(document,{subtree:true,childList:true,characterData:true,characterDataOldValue:true,
+    attributeFilter:['class','style','hidden','clip-path','id','lang']})
+
+  // Refresh tracks the serialized read's busy cycle. Identical snapshots
+  // cannot show whether the controller replaced its prior data object.
   const observer = new MutationObserver(() => {
     trace.busy.push(refresh.disabled)
-    if (!refresh.disabled) trace.applied = trace.frames
+    if (!refresh.disabled) trace.idleFrame = trace.frames
   })
-  trace.arm = () => {
+  trace.arm = minimum => {
     if (!trace.translated || refresh.disabled) return false
+    // The driver count is only a lower bound. Count completed reads from
+    // navigation in the same idle browser turn that attaches the observer.
+    const completed = performance.getEntriesByName(location.origin+'/api/state','resource').length
+    if (completed < minimum) return false
+    trace.before = completed
     observer.observe(refresh,{attributeFilter:['disabled']})
     return true
   }
   trace.stop = () => {
+    inspect(ledger.takeRecords())
+    ledger.disconnect()
     observer.disconnect()
     cancelAnimationFrame(trace.next)
     document.removeEventListener('visibilitychange',interrupted)
     delete window.delayedFrames
+    if (trace.failure) throw Error(trace.failure)
     return trace.busy
   }
   trace.next = requestAnimationFrame(sample)
@@ -159,7 +220,9 @@ function watchDelayedFrames({lang,rows,books}) {
 
 // test_opening_quote_age's 4999 ms case, reopened by the full service.
 // Observe only the page's own GETs. Never resume the one-second tape.
-async function checkDelayedReopen(page,data) {
+const isStateRead = r => r.method() === 'GET' && r.url() === origin+'/api/state'
+
+async function checkDelayedReopen(page,data,reads) {
   const first = tape[0]
   const decision = us ? '2026-03-09T13:30:04.999Z' : '2026-03-09T05:00:04.999Z'
   const intent = JSON.stringify(['SIMULATOR','A','demo',route,first.at])
@@ -241,9 +304,6 @@ async function checkDelayedReopen(page,data) {
 
   await page.locator('.state strong').filter({hasText:'已暂停'}).waitFor()
   await checkDesk('zh-CN')
-  const reads = []
-  const isStateRead = r => r.method() === 'GET' && r.url() === origin+'/api/state'
-  page.on('request',r => { if (isStateRead(r)) reads.push(r) })
   for (const lang of ['en','zh-CN']) {
     await page.evaluate(watchDelayedFrames,{lang,rows,books})
     await page.waitForFunction(() => {
@@ -254,12 +314,12 @@ async function checkDelayedReopen(page,data) {
     await page.locator('button[lang="'+lang+'"]').click()
     await checkDesk(lang)
     // Drain any pre-switch read. Only a new request and its own body qualify.
-    const before = reads.length
-    await page.waitForFunction(() => {
+    await page.waitForFunction(minimum => {
       const trace = window.delayedFrames
       if (trace.failure) throw Error(trace.failure)
-      return trace.arm()
-    })
+      return trace.arm(minimum)
+    },reads.length)
+    const before = await page.evaluate(() => window.delayedFrames.before)
     const request = reads[before] ?? await page.waitForRequest(isStateRead)
     const response = await request.response()
     assert.equal(response?.status(),200)
@@ -268,7 +328,7 @@ async function checkDelayedReopen(page,data) {
     await page.waitForFunction(received => {
       const trace = window.delayedFrames
       if (trace.failure) throw Error(trace.failure)
-      return trace.applied !== null && trace.frames > Math.max(received,trace.applied)
+      return trace.idleFrame !== null && trace.frames > Math.max(received,trace.idleFrame)
     },received)
     await checkDesk(lang)
     assert.deepEqual(await page.evaluate(() => {
@@ -283,6 +343,7 @@ async function checkDelayedReopen(page,data) {
 
 async function exercise(page) {
   const writes = []
+  const delayedReads = []
   const faults = []
   let reportReads = 0
   let stateReads = 0
@@ -292,6 +353,7 @@ async function exercise(page) {
   if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
   page.on('request',r => {
+    if (delayed && isStateRead(r)) delayedReads.push(r)
     if ((offline || hkExit) && r.method() === 'GET' && r.url() === origin+'/api/state') stateReads++
     if ((reports || delayed) && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
@@ -324,7 +386,7 @@ async function exercise(page) {
   if (offline || hkExit) await page.addInitScript(observePolling)
   let data = await poll(() => page.goto(origin))
   if (delayed) {
-    await checkDelayedReopen(page,data)
+    await checkDelayedReopen(page,data,delayedReads)
     assert.deepEqual(writes,[])
     assert.deepEqual(faults,[])
     return
