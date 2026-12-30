@@ -205,18 +205,24 @@ test('a bad quote replaces the prior valuation even on a fresh read after restar
   }
 })
 
-test('HK bad quote keeps the HK mark only, and a non-price review retains booked metrics',() => {
+function hkBought() {
   const data = bought()
   const at = '2026-03-09T05:00:00.000Z'
-  Object.assign(data,{status:'REVIEW',allowed_actions:[]})
   Object.assign(data.config,{route:'HK-S',qty:200})
   Object.assign(data.accounts[0],{shares:0,cash_minor:1000000})
   Object.assign(data.accounts[1],{shares:200,cash_minor:599900})
   data.quotes = [{route:'HK-S',at,price_minor:2000}]
   for (const row of [...data.orders,...data.fills])
     Object.assign(row,{route:'HK-S',currency:'HKD',at,price_minor:2000,qty:200})
+  data.metrics[0].currency = 'HKD'
+  return data
+}
+
+test('HK bad quote keeps the HK mark only, and a non-price review retains booked metrics',() => {
+  const data = hkBought()
+  const at = '2026-03-09T05:00:00.000Z'
+  Object.assign(data,{status:'REVIEW',allowed_actions:[]})
   const [metric] = data.metrics
-  metric.currency = 'HKD'
   assert.deepEqual(metricRow(readState(data).metrics[0],en),
     ['demo','HKD','−1.00','−0.01%','1.00','—','0.01%','0.00',0])
   data.valuation_invalid = true
@@ -590,6 +596,101 @@ function controlSequence(...frames) {
   },state => {latest=state})
   return {update:desk.update,calls,get latest() {return latest}}
 }
+
+// Match test_opening_quote_age's two clocks. These frames exercise the page controller only.
+for (const [route,make,minute] of [
+  ['US-S',bought,'2026-03-09T13:30:'],
+  ['HK-S',hkBought,'2026-03-09T05:00:'],
+]) {
+  const quote = minute+'00.000Z'
+  const decision = minute+'04.999Z'
+  const expired = minute+'05.000Z'
+  function delayedBuy() {
+    const data = make()
+    data.orders[0].decision_at = decision
+    data.fills[0].at = decision
+    return data
+  }
+
+  test(route+' preserves the 4999 ms opening on GET, recovery and the resume receipt',async () => {
+    const running = delayedBuy()
+    const reopened = {...structuredClone(running),status:'PAUSED',exit_id:'first',
+      allowed_actions:['configure','start','stop','exit'],logs:[{code:'RECONCILED',at:minute+'06.000Z'}]}
+    const resumed = {...structuredClone(running),logs:[...reopened.logs,{code:'START',at:minute+'07.000Z'}]}
+    const desk = controlSequence(running)
+    const fresh = controlSequence(reopened,resumed)
+    const start = {action:'start'}
+    for (const [reader,command,frame] of [[desk,undefined,running],[fresh,undefined,reopened],[fresh,start,resumed]]) {
+      await reader.update(command)
+      const {data,outcome,readError} = reader.latest
+      assert.equal(readError,null)
+      assert.equal(outcome,command ? 'confirmed' : null)
+      assert.equal(data,frame)
+      assert.deepEqual([data.orders[0].route,data.quotes[0].at,data.orders[0].at,
+        data.orders[0].decision_at,data.fills[0].at],[route,quote,quote,decision,decision])
+      const account = data.accounts.find(a => a.currency === data.orders[0].currency)
+      assert.equal(accountView(account,data,zh).asOf,quote)
+      assert.equal(configLimits(data).stopCap,500)
+    }
+    assert.deepEqual(desk.calls,['GET'])
+    assert.deepEqual(fresh.calls,['GET',start])
+  })
+
+  test(route+' keeps a 5000 ms QUOTE_STALE rejection without a fill',async () => {
+    const data = make()
+    Object.assign(data,{status:'REVIEW',allowed_actions:[],fills:[],metrics:[]})
+    for (const account of data.accounts) Object.assign(account,{shares:0,cash_minor:1000000})
+    // The rejection exposes the original quote, not the internal decision clock.
+    Object.assign(data.orders[0],{status:'REJECTED',reason:'QUOTE_STALE'})
+    for (const frame of [data,structuredClone(data)]) {
+      const reader = controlSequence(frame)
+      await reader.update()
+      const state = reader.latest.data
+      assert.deepEqual([state.orders[0].status,state.orders[0].reason],['REJECTED','QUOTE_STALE'])
+      assert.deepEqual(state.fills,[])
+      assert.equal(state.orders[0].at,quote)
+      assert.equal(Object.hasOwn(state.orders[0],'decision_at'),false)
+      assert.equal(permitted(state,'start'),false)
+      await reader.update({action:'start'})
+      assert.deepEqual(reader.calls,['GET'])
+    }
+    data.fills.push(make().fills[0])
+    assert.throws(() => readState(data),/unmatched fill/)
+  })
+
+  test(route+' requires exact decision evidence and a single BUY execution',() => {
+    const legacy = make()
+    assert.equal(readState(legacy),legacy)
+    legacy.orders[0].decision_at = quote
+    assert.equal(readState(legacy),legacy)
+    for (const change of [
+      d => {delete d.orders[0].decision_at},
+      d => {d.orders[0].decision_at = minute+'04.998Z'},
+      d => {d.orders[0].at = decision},
+      d => {d.fills[0].at = quote},
+      d => {d.fills[0].at = minute+'04.998Z'},
+      d => {d.orders[0].decision_at = d.fills[0].at = new Date(Date.parse(quote)-1).toISOString()},
+      d => {d.orders[0].decision_at = d.fills[0].at = expired},
+      d => {d.fills.pop()},
+      d => {d.fills.push({...d.fills[0],execution_id:'another'})},
+    ]) {
+      const bad = delayedBuy()
+      change(bad)
+      assert.throws(() => readState(bad),/unmatched/)
+    }
+    for (const invalid of [null,'',decision]) {
+      legacy.orders[0].decision_at = invalid
+      assert.throws(() => readState(legacy),/unmatched fill/)
+    }
+  })
+}
+
+test('a decision timestamp cannot override the SELL execution quote',() => {
+  const data = partialExit()
+  assert.equal(readState(data),data)
+  data.orders[1].decision_at = data.fills[1].at = '2026-03-09T13:30:01.001Z'
+  assert.throws(() => readState(data),/unmatched fill/)
+})
 
 test('only accepted stock settings supply backtest inputs, including explicit zero and legacy zero',async () => {
   const initial = snapshot()

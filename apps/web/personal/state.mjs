@@ -140,6 +140,16 @@ export function canApplyConfig(data,config) {
     (stopCap === null || config.stop_loss_bps <= stopCap)
 }
 
+function matchesFillTime(order,fill,opening) {
+  // SELL uses its execution quote. Legacy buys without a decision clock were synchronous.
+  if (order.side === 'SELL' || !Object.hasOwn(order,'decision_at')) return fill.at === order.at
+  if (fill.at !== order.decision_at || opening?.route !== order.route || opening.at !== order.at)
+    return false
+  // Independently reject impossible FILLED snapshots at the opening quote's expiry.
+  const age = Date.parse(order.decision_at) - Date.parse(order.at)
+  return age >= 0 && age < 5000
+}
+
 export function readState(data) {
   if (!data || data.environment !== 'SIMULATOR' || data.account_id !== 'A' ||
       data.live_enabled !== false || data.allow_options !== false ||
@@ -178,8 +188,8 @@ export function readState(data) {
   for (const fill of fills) {
     const order = unmatched.get(fill.order_id)
     // The original nine-field BUY fill has no side. A sale must explicitly say SELL.
-    if (!order || order.side !== (fill.side ?? 'BUY') ||
-        !['route','strategy','currency','qty','at','price_minor'].every(k => fill[k] === order[k]))
+    if (!order || order.side !== (fill.side ?? 'BUY') || !matchesFillTime(order,fill,quotes[0]) ||
+        !['route','strategy','currency','qty','price_minor'].every(k => fill[k] === order[k]))
       throw new Error('unmatched fill')
     unmatched.delete(fill.order_id)
   }
