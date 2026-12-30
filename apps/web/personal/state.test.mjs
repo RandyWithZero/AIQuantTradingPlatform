@@ -597,6 +597,95 @@ function controlSequence(...frames) {
   return {update:desk.update,calls,get latest() {return latest}}
 }
 
+for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]]) {
+  function decided() {
+    const data = make()
+    const first_frame = {...data.quotes[0],model:'offline',action:'BUY',currency:data.orders[0].currency,
+      min_move_bps:101,reference_minor:reference}
+    return {...data,first_frame,status:'PAUSED',allowed_actions:['configure','start','stop'],
+      config:{...data.config,min_move_bps:101}}
+  }
+
+  test(route+' keeps the opening evidence across reconfiguration, later HOLD and reopen',async () => {
+    const initial = decided()
+    const changed = structuredClone(initial)
+    changed.config.min_move_bps = 102
+    const reopened = structuredClone(changed)
+    const at = initial.first_frame.at.replace(':00.000Z',':01.000Z')
+    reopened.quotes.push({route,at,price_minor:route === 'US-S' ? 1020 : 2040})
+    reopened.logs.push({code:'HOLD',at},{code:'RECONCILED',at})
+    const reader = controlSequence(initial,changed)
+    const configure = {action:'configure',config:changed.config}
+    await reader.update()
+    await reader.update(configure)
+    assert.equal(reader.latest.outcome,'confirmed')
+    assert.deepEqual(reader.latest.data.first_frame,initial.first_frame)
+    assert.deepEqual(reader.calls,['GET',configure])
+    const fresh = controlSequence(reopened)
+    await fresh.update()
+    assert.deepEqual(fresh.latest.data.first_frame,initial.first_frame)
+    assert.equal(fresh.latest.data.config.min_move_bps,102)
+    assert.deepEqual(fresh.calls,['GET'])
+  })
+
+  test(route+' separates HOLD, risk rejection and pending BUY without a mark',() => {
+    const data = decided()
+    data.fills = []
+    data.metrics = []
+    for (const a of data.accounts) Object.assign(a,{shares:0,cash_minor:1000000})
+    const order = data.orders.pop()
+    data.first_frame.action = 'HOLD'
+    for (const threshold of [102,0]) {
+      // Even when the tape would suggest BUY, the captured action wins.
+      data.first_frame.min_move_bps = threshold
+      assert.equal(readState(data).first_frame.action,'HOLD')
+    }
+    data.orders.push({...order,status:'REJECTED',reason:'LIMIT_EXCEEDED'})
+    assert.throws(() => readState(data),/first frame/)
+    data.first_frame.action = 'BUY'
+    assert.equal(readState(data).first_frame.min_move_bps,0)
+    assert.throws(() => readState({...data,orders:[]}),/first frame/)
+    assert.throws(() => readState({...data,orders:[{...data.orders[0],price_minor:order.price_minor+1}]}),/first frame/)
+    data.quotes = []
+    assert.throws(() => readState(data),/first frame/)
+    Object.assign(data,{status:'REVIEW',allowed_actions:[]})
+    data.accounts.find(a => a.currency === order.currency).reserved_minor = order.qty*order.price_minor
+    for (const status of ['READY','ATTEMPTED','CONFIRMED']) {
+      data.orders = [{...order,status}]
+      assert.equal(readState(data).orders[0].status,status)
+      for (const t of [zh,en]) assert.notEqual(orderLabel(status,t),t('filled'))
+    }
+  })
+
+  test(route+' never reconstructs missing evidence and clears a conflicting snapshot',async () => {
+    const data = decided()
+    const old = structuredClone(data)
+    delete old.first_frame
+    const reader = controlSequence(data,old,{...data,first_frame:null})
+    for (const expected of [data.first_frame,undefined,null]) {
+      await reader.update()
+      assert.deepEqual(reader.latest.data.first_frame,expected)
+    }
+    const frame = data.first_frame
+    for (const change of [
+      {currency:route === 'US-S' ? 'HKD' : 'USD'},{action:'HOLD'},{action:'SELL'},{model:'other'},
+      {at:frame.at.replace('.000Z','.001Z')},{price_minor:frame.price_minor+1},
+      {reference_minor:0},{reference_minor:0.5},{min_move_bps:null},{min_move_bps:10001},
+    ]) {
+      const invalid = {...data,first_frame:{...frame,...change}}
+      const desk = controlSequence(data,invalid,data)
+      await desk.update()
+      assert.equal(desk.latest.data,data)
+      await desk.update()
+      assert.equal(desk.latest.data,null)
+      await desk.update({action:'start'})
+      await desk.update()
+      assert.equal(desk.latest.data,data)
+      assert.deepEqual(desk.calls,['GET','GET','GET'])
+    }
+  })
+}
+
 // Match test_opening_quote_age's two clocks. These frames exercise the page controller only.
 for (const [route,make,minute] of [
   ['US-S',bought,'2026-03-09T13:30:'],
@@ -650,6 +739,8 @@ for (const [route,make,minute] of [
       assert.deepEqual(state.fills,[])
       assert.equal(state.orders[0].at,quote)
       assert.equal(Object.hasOwn(state.orders[0],'decision_at'),false)
+      assert.equal(reasonLabel(state.orders[0].reason,zh),'行情已过期')
+      assert.equal(reasonLabel(state.orders[0].reason,en),'Quote expired')
       assert.equal(permitted(state,'start'),false)
       await reader.update({action:'start'})
       assert.deepEqual(reader.calls,['GET'])

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {readState} from './state.mjs'
+import {checkFirstFrame} from './buy-limit.browser.mjs'
 
 const sections = ['strategy','positions','performance','orders','events','backtest','broker-reports','option-replay']
 const labels = {
@@ -41,6 +42,8 @@ function pausedPurchase() {
     accounts:[{currency:'USD',cash_minor:989900,reserved_minor:0,shares:10,reserved_shares:0},
       {currency:'HKD',cash_minor:1000000,reserved_minor:0,shares:0,reserved_shares:0}],
     quotes:[{route:'US-S',at,price_minor:1000}],
+    first_frame:{route:'US-S',at,price_minor:1000,currency:'USD',model:'offline',
+      min_move_bps:101,reference_minor:990,action:'BUY'},
     orders:[{...buy,side:'BUY',status:'FILLED',reason:null}],
     fills:[{...buy,execution_id:'nav-fill',fee_minor:100}],
     // Display-only rows exercise repeated strategy / currency keys across distinct pairs.
@@ -333,6 +336,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
           assert.equal(await rule.textContent(),en ?
             'The strategy checks for an entry only on the first quote. Changing order size or the signal threshold later cannot trigger an entry.' :
             '策略仅在首帧行情判定是否开仓。之后修改每单股数或信号阈值不会重新触发开仓。')
+          if (synthetic) await checkFirstFrame(page,data,'US-S',en,'FILLED',101)
         }
         if (synthetic && id === 'events') await checkEventLog(page,en,data.logs)
         await preserved(en)
@@ -351,7 +355,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   if (synthetic) {
     async function cleared(en) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
-      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,input,.metric-change,#opening-rule').count(),0)
+      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,input,.metric-change,#opening-rule,#opening-decision').count(),0)
       assert.doesNotMatch(await page.locator('main').textContent(),/FUTURE_FILLED|UNRESOLVED_ATTEMPT|15:00:00\.123/)
       assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
       assert.ok(await stop.isDisabled())
@@ -389,6 +393,31 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await page.locator('.metric-change[data-tone=loss]').first().waitFor()
     await checkPerformance(page,false)
     await checkLocked(false)
+    // The legacy sample still has an order, a fill and HOLD log entries.
+    // None of these can supply the missing model decision.
+    const opening = page.locator('#opening-decision')
+    stateReply = {...sample,first_frame:null}
+    await poll()
+    await opening.locator('p').waitFor()
+    for (const lang of ['zh-CN','en']) {
+      if (lang === 'en') await page.locator('button[lang="en"]').click()
+      assert.equal(await opening.locator('p').textContent(),lang === 'en' ?
+        'Unknown · No first quote decision on record.' : '未知 · 暂无首帧判断记录。')
+      assert.equal(await opening.locator('dl,time').count(),0)
+      assert.equal(await page.getByText('nav-fill',{exact:true}).count(),1)
+    }
+    stateReply = sample
+    await poll()
+    await checkFirstFrame(page,sample,'US-S',true,'FILLED',101)
+    stateReply = {...sample,first_frame:{...sample.first_frame,currency:'HKD'}}
+    await poll()
+    await page.locator('.desk').waitFor({state:'detached'})
+    await cleared(true)
+    await page.locator('button[lang="zh-CN"]').click()
+    await cleared(false)
+    stateReply = sample
+    await poll()
+    await checkFirstFrame(page,sample,'US-S',false,'FILLED',101)
     await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
     await cleared(false)
   } else {

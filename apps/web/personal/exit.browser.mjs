@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {checkFirstFrame} from './buy-limit.browser.mjs'
 
 // The first pause must precede the second frame. Never retry a missed window.
 export async function exerciseExit(page,paused,press,writes) {
@@ -102,8 +103,11 @@ export async function exerciseExit(page,paused,press,writes) {
   }
   const accepted = us ? 500 : 400
   if (!us) await stopLoss.fill(String(accepted))
+  // The accepted threshold can now differ from the one that produced the BUY.
+  await settings.locator('input[name="min_move_bps"]').fill('102')
   const limited = await press('应用配置')
-  assert.deepEqual(limited.config,{...paused.config,max_order_minor:cap,stop_loss_bps:accepted})
+  assert.deepEqual(limited.config,{...paused.config,max_order_minor:cap,stop_loss_bps:accepted,min_move_bps:102})
+  assert.deepEqual(limited.first_frame,paused.first_frame)
   await quantity.fill(String(first+rest))
   assert.equal(await stopLoss.getAttribute('max'),String(accepted))
   assert.ok(await stop.isEnabled())
@@ -118,6 +122,7 @@ export async function exerciseExit(page,paused,press,writes) {
     if (await page.locator('html').getAttribute('lang') !== lang)
       await page.locator('button[lang="'+lang+'"]').click()
     const en = lang === 'en'
+    await checkFirstFrame(page,denied,route,en,'FILLED')
     const result = cells(en ? 'Orders and risk checks' : '订单与风控','tbody tr:last-child td')
     assert.deepEqual((await result.allTextContents()).slice(7,9),en ?
       ['Rejected','Risk limit exceeded · LIMIT_EXCEEDED'] : ['已拒绝','超过风控限额 · LIMIT_EXCEEDED'])
@@ -182,6 +187,7 @@ export async function exerciseExit(page,paused,press,writes) {
       if (await page.locator('html').getAttribute('lang') !== lang)
         await page.locator('button[lang="'+lang+'"]').click()
       const en = lang === 'en'
+      await checkFirstFrame(page,after,route,en,'FILLED')
       const [strategy,unit,net,rate,...metricTail] = stats
       const outcome = i === 0 && !us ? (en ? 'Gain' : '盈利') : (en ? 'Loss' : '亏损')
       const rateOutcome = i === 0 && us ? (en ? 'Flat' : '持平') : outcome

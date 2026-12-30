@@ -7,7 +7,7 @@ import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
-import {exerciseBuyLimit} from './buy-limit.browser.mjs'
+import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {exerciseExit} from './exit.browser.mjs'
 import {exerciseNavigation,observePolling} from './navigation.browser.mjs'
 import {exerciseOptionReplay} from './option-replay.browser.mjs'
@@ -23,12 +23,13 @@ const reopen = reports || navigation ? undefined : argument
 const exiting = reason === 'EXIT'
 const hkExit = exiting && route === 'HK-S'
 const buyLimit = reason === 'BUY_LIMIT'
+const hold = reason === 'HOLD'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
 else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','DELAYED_REOPEN'].includes(reason))
-  if (exiting || buyLimit || delayed) assert.equal(process.argv.length,4)
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','HOLD','DELAYED_REOPEN'].includes(reason))
+  if (exiting || buyLimit || hold || delayed) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
@@ -77,6 +78,7 @@ async function checkPage(page,data,en) {
   await page.locator('.state strong').filter({hasText:label}).waitFor()
   assert.equal(await page.locator('.state strong').textContent(),'SIMULATOR / A · '+label)
   assert.equal(await page.locator('html').getAttribute('lang'),en ? 'en' : 'zh-CN')
+  await checkFirstFrame(page,data,route,en,'FILLED')
   assert.equal(await page.locator('.actions button:disabled:not(:first-child)').count(),2)
   assert.ok(await page.locator('button.stop').isDisabled())
   const book = page.locator('.book').filter({hasText:route})
@@ -448,8 +450,8 @@ async function exercise(page) {
     assert.equal(data.status,'PAUSED')
     for (const key of ['orders','quotes','fills','metrics','logs']) assert.deepEqual(data[key],[])
     assert.ok(data.accounts.every(a => a.cash_minor === 1000000 && !a.shares && !a.reserved_minor))
-    if (buyLimit) {
-      await exerciseBuyLimit(page,data,press,poll,tape[0],qty,currency)
+    if (buyLimit || hold) {
+      await exerciseOpening(page,data,press,poll,tape[0],qty,currency,hold)
       assert.deepEqual(writes,['configure','start'])
       assert.deepEqual(faults,[])
       return
@@ -567,5 +569,6 @@ else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control r
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
+else if (hold) console.log(route,'HOLD · no orders or fills')
 else if (exiting) console.log(route,'EXIT · 2 sales')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)

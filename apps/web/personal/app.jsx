@@ -7,9 +7,29 @@ import {Backtest} from './backtest.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
-import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,stoppedLabel} from './state.mjs'
+import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,hundredths,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
-import {exitNotice,exitProblem,exitWarning,reasonLabel,sharesHeld} from './exit.mjs'
+import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
+
+function OpeningDecision({data,t}) {
+  const frame = data.first_frame
+  if (!frame) return <p className="quiet">{t('openingUnknown')}</p>
+  const buy = frame.action === 'BUY'
+  const order = buy ? data.orders[0] : null
+  const fields = [
+    [t('modelDecision'),(buy ? t('buySignal') : t('holdSignal'))+' · '+frame.action],
+    [t('executionResult'),order ? orderLabel(order.status,t) : t('noOpeningOrder')],
+    [t('openingThreshold'),frame.min_move_bps],
+    [t('openingPrice'),hundredths(frame.price_minor)+' '+frame.currency],
+    [t('referencePrice'),hundredths(frame.reference_minor)+' '+frame.currency],
+    [t('market'),frame.route],
+    [t('openingAt'),<time dateTime={frame.at}>{frame.at.replace('T',' ').replace('Z','')}</time>],
+  ]
+  if (order?.reason) fields.push([t('reason'),reasonLabel(order.reason,t)+' · '+order.reason])
+  if (order) fields.push([t('orderId'),order.order_id])
+  return <dl>{fields.map(([label,value]) =>
+    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+}
 
 function Configuration({data,t,disabled,save,dirty,setDirty}) {
   const current = data.config
@@ -44,6 +64,10 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
     numbers.push(['min_move_bps',t('signalThreshold'),10000])
   return <Panel id="strategy" title={t('settings')} icon="market">
     <p className="quiet" id="opening-rule">{t('openingRule')}</p>
+    <div id="opening-decision">
+      <h3>{t('openingTitle')}</h3>
+      <OpeningDecision data={data} t={t}/>
+    </div>
     <form onSubmit={e => {
       e.preventDefault()
       if (canSave) save(form)
