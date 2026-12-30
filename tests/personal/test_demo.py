@@ -227,18 +227,27 @@ def test_opening_order_limit(tmp_path, route, currency, qty, price, at, low, exa
     assert requests[0] == requests[1]
 
 
-@pytest.mark.parametrize("route,currency,qty,price,at", [
+OPENING_CASES = (
     ("US-S", "USD", 10, 1000, "2026-03-09T13:30:00.000Z"),
     ("HK-S", "HKD", 200, 2000, "2026-03-09T05:00:00.000Z"),
-], ids=["US-S", "HK-S"])
+)
+
+
+def tick_opening(demo, route, at, age_ms):
+    now = (engine.instant(at) + timedelta(milliseconds=age_ms)).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
+    with patch.object(demo, "_opening_time", return_value=now) as clock:
+        demo.tick()
+    clock.assert_called_once_with(route, at)
+    return now
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])
 @pytest.mark.parametrize("age_ms", [4999, 5000])
 def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
     path = tmp_path / f"{route}-{age_ms}.db"
-    now = (engine.instant(at) + timedelta(milliseconds=age_ms)).isoformat(
-        timespec="milliseconds").replace("+00:00", "Z")
     tick = dict(route=route, at=at, price_minor=price)
     key = engine.digest(["SIMULATOR", "A", "demo", route, at])
-    clock = Mock(return_value=now)
     observations = []
     evidence = broker.Simulator._evidence
 
@@ -260,9 +269,7 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
             assert entries == [] and before["fills"] == before["metrics"] == []
             assert before["accounts"] == [dict(currency=c, cash_minor=1_000_000, shares=0)
                                           for c in ("USD", "HKD")]
-            with patch.object(demo, "_opening_time", clock):
-                demo.tick()
-            clock.assert_called_once_with(route, at)
+            now = tick_opening(demo, route, at, age_ms)
             state = demo.state()
             oms, ledger, postings = committed_opening(path)
 
