@@ -48,6 +48,18 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.py -k HK
 ```
 
+## 首帧模型判断（Console 只读约定）
+
+`GET /api/state` 和成功的 `POST /api/control` 快照共用顶层 `first_frame`。以下为美股首帧样例。
+
+```json
+{"route":"US-S","at":"2026-03-09T13:30:00.000Z","currency":"USD","model":"offline","action":"BUY","min_move_bps":101,"price_minor":1000,"reference_minor":990}
+```
+
+- `at` 是首帧报价 UTC（毫秒）。`price_minor` 与合成前收 `reference_minor` 为本币整数分。港股为 `HK-S`、`HKD`、`2026-03-09T05:00:00.000Z`、2000 和 1980。阈值 `min_move_bps` 为当时整数基点，0 至 10000，零有效。两市 101 预期 BUY，102 预期 HOLD。
+- `action` 仅为当次离线模型的 BUY 或 HOLD。HOLD 为观望，无订单。BUY 的执行结果沿用首笔同市场、同报价时点的 BUY 订单和原成交校验，分别显示 REJECTED 及原拒因、FILLED 或未决。未决时可已有订单但尚无 MARK。后续报价、卖出和当前配置都不能替代首帧依据。
+- 尚无首帧或旧库缺证时为 `null`，旧服务缺键同样显示未知。不得从订单、事件或新配置补算。畸形或冲突快照按原异常路径撤显。无新增请求或可写字段。
+
 ## 首帧报价时效
 
 开仓时，内部合成回放提供一次判定时点 `decision_at`，默认与信号和报价同刻。控制接口、配置和启动参数均不接收该值。报价原文、信号所属帧、订单键与 MARK 沿用原时点。各阶段在账户事务内重读持仓，按判定时点复核时效。网关 ACK 和成交回报均须匹配该时点。延迟成交时同事务先记原报价 MARK 再记 BUY，同刻仍先 BUY 后 MARK。旧库缺判定字段仅按同刻核对，不能用回报反推或补写判定时间。
