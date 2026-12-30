@@ -100,20 +100,29 @@ function checkFlat(data) {
   // Keep every historical exit ID, including the rejection, in the book digest.
   const {exit_id,logs,...book} = data
   assert.match(exit_id,/^[a-f0-9]{32}$/)
-  assert.ok(data.orders.every(o => o.exit_id !== exit_id))
   assert.equal(logs.filter(l => l.code === 'RECONCILED').length,exitReopen ? 1 : 0)
   if (exitReopen) assert.deepEqual(logs.at(-1),{code:'RECONCILED',at:logs.at(-1).at})
   const history = exitReopen ? logs.slice(0,-1) : logs
   assert.equal(history.at(-1)?.code,'EXIT_FILLED')
   const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-  const saved = digest({...book,logs:history})
-  const token = digest(exit_id)
-  if (exitReopen) {
-    const [prior,unused] = reopen.split('.')
-    assert.equal(saved,prior)
-    assert.notEqual(token,unused)
+  const tokenFor = (market,id) => digest([market,id])
+  const token = tokenFor(route,exit_id)
+  const bind = previous => digest([{...book,logs:history},previous])
+  function verify(handoff,current) {
+    const [saved,previous] = handoff.split('.')
+    assert.equal(bind(previous),saved,'EXIT snapshot binding mismatch')
+    assert.notEqual(current,previous,'EXIT ID was not rotated')
   }
-  return saved+'.'+token
+  if (exitReopen) {
+    verify(reopen,token)
+    // Keep the actual book and simulate reuse of its old ID in both negative controls.
+    const [saved,previous] = reopen.split('.')
+    const foreign = tokenFor(us ? 'HK-S' : 'US-S','0123456789ab4def8123456789abcdef')
+    assert.throws(() => verify(saved+'.'+foreign,previous),/EXIT snapshot binding mismatch/)
+    assert.throws(() => verify(reopen,previous),/EXIT ID was not rotated/)
+  }
+  assert.ok(data.orders.every(o => o.exit_id !== exit_id))
+  if (!exitReopen) return bind(token)+'.'+token
 }
 
 async function checkPage(page,data,en) {
