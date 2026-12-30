@@ -11,6 +11,7 @@ import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
 import {exerciseNavigation,observePolling} from './navigation.browser.mjs'
 import {exerciseOptionReplay} from './option-replay.browser.mjs'
+import {exerciseStrategyReplay} from './strategy-replay.browser.mjs'
 
 const [route,reason,argument] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
@@ -18,8 +19,9 @@ const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
 const reports = route === 'BROKER_REPORTS' || synthetic
 const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
 const replay = route === 'US_OPTIONS' || route === 'HK_OPTIONS'
+const strategy = reason === 'STRATEGY_REPLAY'
 const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
-const reopen = reports || navigation ? undefined : argument
+const reopen = reports || navigation || strategy ? undefined : argument
 const exiting = reason === 'EXIT'
 const exitReopen = reason === 'EXIT_REOPEN'
 const hkExit = exiting && route === 'HK-S'
@@ -28,7 +30,10 @@ const hold = reason === 'HOLD'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay) assert.equal(process.argv.length,3)
-else if (exitReopen) {
+else if (strategy) {
+  assert.equal(process.argv.length,5)
+  assert.ok(['US-S','HK-S'].includes(route) && ['FILLED','HOLD','REJECTED'].includes(argument))
+} else if (exitReopen) {
   assert.ok(['US-S','HK-S'].includes(route))
   assert.equal(process.argv.length,5)
   assert.match(reopen,/^[a-f0-9]{64}\.[a-f0-9]{64}$/)
@@ -421,6 +426,7 @@ async function exercise(page) {
   let stateReads = 0
   let hkRuns = 0
   page.setDefaultTimeout(18000)
+  if (strategy) return exerciseStrategyReplay(page,origin,route,argument)
   if (replay) return exerciseOptionReplay(page,origin,route.slice(0,2))
   if (navigation) return exerciseNavigation(page,origin,route === 'NAVIGATION_SYNTHETIC',shots)
   page.on('pageerror',error => faults.push(error.name))
@@ -644,7 +650,8 @@ try {
 } finally {
   await browser.close()
 }
-if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')
+if (strategy) console.log(route,reason,argument,'· read only, 2 languages, 2 widths')
+else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')
 else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 6 intercepted reads, 3 clears, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')

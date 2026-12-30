@@ -45,6 +45,11 @@ h2[id] { scroll-margin-top:28px }
 #opening-decision dd { font-weight:600 }
 #opening-decision dl > div:last-child { grid-column:1 / -1 }
 #opening-decision dl > div:last-child dd { font:14px/1.5 var(--mono) }
+#strategy-replay dl { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr)) }
+#strategy-replay .settings { margin:12px 0; padding:12px; background:#f2f7f7; border-radius:6px }
+#strategy-replay .valuation { margin-top:16px; padding-top:12px; border-top:1px solid var(--edge) }
+#strategy-replay dd { font-weight:600 }
+#strategy-replay [role=alert] { color:var(--danger); margin-top:10px }
 section,.state { background:white; border:1px solid var(--edge); border-radius:9px; padding:18px; min-width:0 }
 .state { margin-bottom:16px; border-left:5px solid var(--accent); gap:14px }
 .state strong { margin-right:auto; font-size:19px }

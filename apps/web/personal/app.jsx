@@ -4,6 +4,7 @@ import {flushSync} from 'react-dom'
 import {Desk,Panel,Sections} from './shell.jsx'
 import {Ledger} from './ledger.jsx'
 import {Backtest} from './backtest.jsx'
+import {StrategyReplay} from './strategy-replay.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
@@ -136,7 +137,7 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t}) {
+function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t,source}) {
   const [dirty,setDirty] = useState(false)
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
@@ -176,6 +177,7 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
         <p className="quiet">{t('editHint')}</p>
         {permitted(data,'exit') && <ExitPosition key={data.exit_id} data={data} t={t}
           disabled={dirty || exitUsed || !can('exit')}/>}
+        {source && <StrategyReplay config={data.config} busy={busy} t={t}/>}
       </div>
       <Ledger data={data} t={t}/>
     </div>}
@@ -184,10 +186,12 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
 
 const root = createRoot(document.getElementById('app'))
 const desk = controller(request,snapshot => {
+  const source = confirmedInputs(snapshot)
+  // Replace the whole workspace (including in-flight replay state) on a confirmed change.
   const key = JSON.stringify(snapshot.data?.config)
   flushSync(() => root.render(<Desk>{t => <>
-    <Workspace key={key} {...snapshot} t={t}/>
-    {snapshot.data && <Backtest t={t} source={confirmedInputs(snapshot)} busy={snapshot.busy}/>}
+    <Workspace key={key} {...snapshot} t={t} source={source}/>
+    {snapshot.data && <Backtest t={t} source={source} busy={snapshot.busy}/>}
     {snapshot.data && <BrokerReports t={t}/>}
     {snapshot.data && <OptionReplay t={t}/>}
   </>}</Desk>))

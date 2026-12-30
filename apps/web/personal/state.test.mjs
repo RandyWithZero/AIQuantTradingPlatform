@@ -17,7 +17,7 @@ test('all desk labels have explicit keys and both translations',() => {
   const used = new Set()
   const call = /\bt\(\s*'(\w+)'\s*\)/g
   for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','broker-reports.jsx',
-    'option-replay.jsx','state.mjs','exit.mjs','control.mjs']) {
+    'option-replay.jsx','strategy-replay.jsx','state.mjs','exit.mjs','control.mjs']) {
     const source = read(file)
     assert.doesNotMatch(source,/\p{Script=Han}/u,file)
     for (const [,key] of source.matchAll(call)) used.add(key)

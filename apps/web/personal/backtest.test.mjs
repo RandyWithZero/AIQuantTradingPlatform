@@ -1,12 +1,51 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {resultRows,validInputs} from './backtest.mjs'
+import {readReplay} from './strategy-replay.mjs'
 
 const config = {'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0}}
 const us = {strategy:'trend-2-v1',route:'US-S',currency:'USD',net_minor:1760,return_bps:18,
   fees_minor:200,max_drawdown_bps:21,closed_trades:1,win_rate_bps:10000}
 const hk = {...us,route:'HK-S',currency:'HKD',net_minor:7800,return_bps:78,max_drawdown_bps:16}
 const result = {mode:'BACKTEST',config,metrics:[us,hk]}
+
+for (const route of ['US-S','HK-S']) {
+  test(route+' strategy replay uses all saved fields and separates HOLD, limit rejection and fill',() => {
+    const usd = route === 'US-S'
+    const minute = '2026-03-09T'+(usd ? '13:30' : '05:00')
+    const saved = {strategy:'demo',model:'offline',route,qty:usd ? 10 : 200,min_move_bps:101,
+      max_shares:200,max_order_minor:usd ? 10000 : 400000,stop_loss_bps:500}
+    const first = {route,model:'offline',currency:usd ? 'USD' : 'HKD',at:minute+':00.000Z',
+      action:'BUY',min_move_bps:101,price_minor:usd ? 1000 : 2000,reference_minor:usd ? 990 : 1980}
+    const fill = {mode:'STRATEGY_REPLAY',config:saved,first_frame:first,outcome:'FILLED',reason:null,
+      shares:saved.qty,fees_minor:100,net_minor:usd ? -600 : -20100,end_reason:'STOP_LOSS',
+      end_at:minute+':03.000Z',end_price_minor:usd ? 950 : 1900}
+    const rejected = {...fill,config:{...saved,max_order_minor:saved.max_order_minor-1},
+      outcome:'REJECTED',reason:'LIMIT_EXCEEDED',shares:0,fees_minor:0,net_minor:0,
+      end_reason:'COMPLETE',end_at:minute+':04.000Z',end_price_minor:usd ? 940 : 1880}
+    const hold = {...rejected,config:{...saved,min_move_bps:102},outcome:'HOLD',reason:null,
+      first_frame:{...first,min_move_bps:102,action:'HOLD'}}
+    for (const data of [fill,rejected,hold]) {
+      assert.equal(readReplay(data,data.config),data)
+      for (const key of ['fees_minor','net_minor','shares','end_at','end_price_minor','first_frame'])
+        assert.throws(() => readReplay({...data,[key]:null},data.config))
+    }
+    for (const key of Object.keys(saved)) {
+      const other = {...saved,[key]:typeof saved[key] === 'string' ? 'other' : saved[key]+1}
+      assert.throws(() => readReplay({...fill,config:other},saved))
+    }
+    const legacy = {...saved}
+    delete legacy.min_move_bps
+    const zero = {...fill,config:{...legacy,min_move_bps:0},first_frame:{...first,min_move_bps:0}}
+    assert.equal(readReplay(zero,legacy),zero)
+    assert.throws(() => readReplay({...zero,config:legacy},legacy))
+    for (const invalid of [result,{...fill,first_frame:{...first,currency:usd ? 'HKD' : 'USD'}},
+      {...fill,first_frame:{...first,min_move_bps:0}},{...fill,shares:0},{...fill,fees_minor:0},
+      {...rejected,reason:null},{...hold,first_frame:{...hold.first_frame,action:'BUY'}},
+      {...hold,end_reason:'STOP_LOSS'},{...hold,net_minor:-1}])
+      assert.throws(() => readReplay(invalid,invalid.config))
+  })
+}
 
 test('two local stock inputs only, no account settings or option routes',() => {
   assert.ok(validInputs(config))
