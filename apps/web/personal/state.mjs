@@ -114,8 +114,16 @@ export function stoppedLabel(data,t) {
   }
 }
 
+const builtInModel = model => model === 'offline' || model === 'hold_only'
+
+export function modelLabel(model,t) {
+  if (model === 'offline') return t('offlineModel')
+  if (model === 'hold_only') return t('holdOnlyModel')
+  throw new Error('invalid model')
+}
+
 export function validConfig(config) {
-  return !!config && config.strategy === 'demo' && config.model === 'offline' &&
+  return !!config && config.strategy === 'demo' && builtInModel(config.model) &&
     (!Object.hasOwn(config,'min_move_bps') ||
       (natural(config.min_move_bps) && config.min_move_bps <= 10000)) &&
     Object.keys(config).length === (Object.hasOwn(config,'min_move_bps') ? 8 : 7) &&
@@ -173,7 +181,7 @@ function validFirstFrame(data) {
   if (!Object.hasOwn(data,'first_frame') || data.first_frame === null) return true
   const frame = data.first_frame
   if (!frame || typeof frame !== 'object' || Array.isArray(frame) || Object.keys(frame).length !== 8 ||
-      !stock(frame) || frame.route !== data.config.route || frame.model !== 'offline' ||
+      !stock(frame) || frame.route !== data.config.route || !builtInModel(frame.model) ||
       !utc(frame.at) || !natural(frame.min_move_bps) || frame.min_move_bps > 10000 ||
       !positive(frame.price_minor) || !positive(frame.reference_minor)) return false
   const tick = frame.route === 'HK-S' ? 5 : 1
@@ -184,7 +192,7 @@ function validFirstFrame(data) {
   const first = data.quotes[0]
   if (frame.action === 'HOLD') return matches(first) && !buys.length && !data.fills.length
   const [order] = buys
-  if (frame.action !== 'BUY' || buys.length !== 1 || order !== data.orders[0] ||
+  if (frame.model === 'hold_only' || frame.action !== 'BUY' || buys.length !== 1 || order !== data.orders[0] ||
       order.strategy !== data.config.strategy || !matches(order)) return false
   // Pending orders can precede the first mark. FILLED is also checked
   // against the unique booked execution in readState.

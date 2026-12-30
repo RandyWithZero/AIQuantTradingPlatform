@@ -334,8 +334,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
           const rule = page.getByRole('region',{name:headings[lang][index],exact:true}).locator('#opening-rule')
           assert.ok(await rule.isVisible())
           assert.equal(await rule.textContent(),en ?
-            'The strategy checks for an entry only on the first quote. Changing order size or the signal threshold later cannot trigger an entry.' :
-            '策略仅在首帧行情判定是否开仓。之后修改每单股数或信号阈值不会重新触发开仓。')
+            'The strategy checks for an entry only on the first quote. Changing the model, order size or signal threshold later cannot trigger an entry.' :
+            '策略仅在首帧行情判定是否开仓。之后切换模型、修改每单股数或信号阈值不会重新触发开仓。')
           if (synthetic) await checkFirstFrame(page,data,'US-S',en,'FILLED',101)
         }
         if (synthetic && id === 'events') await checkEventLog(page,en,data.logs)

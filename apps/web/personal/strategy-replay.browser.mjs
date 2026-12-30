@@ -5,16 +5,18 @@ import {observePolling} from './navigation.browser.mjs'
 
 // Independent expected values for the two synthetic tapes. Each service case
 // starts paused with settings already saved outside this read-only exercise.
-function sample(route,outcome) {
+function sample(route,scenario) {
   const us = route === 'US-S'
+  const model = scenario === 'HOLD_ONLY' ? 'hold_only' : 'offline'
+  const outcome = scenario === 'HOLD_ONLY' ? 'HOLD' : scenario
   const filled = outcome === 'FILLED'
   const minute = '2026-03-09T'+(us ? '13:30' : '05:00')
-  const min_move_bps = outcome === 'HOLD' ? 102 : 101
+  const min_move_bps = scenario === 'HOLD' ? 102 : 101
   return {
     mode:'STRATEGY_REPLAY',
-    config:{strategy:'demo',model:'offline',route,qty:us ? 10 : 200,min_move_bps,
+    config:{strategy:'demo',model,route,qty:us ? 10 : 200,min_move_bps,
       max_shares:200,max_order_minor:(us ? 10000 : 400000) - Number(outcome === 'REJECTED'),stop_loss_bps:500},
-    first_frame:{route,at:minute+':00.000Z',currency:us ? 'USD' : 'HKD',model:'offline',
+    first_frame:{route,at:minute+':00.000Z',currency:us ? 'USD' : 'HKD',model,
       action:outcome === 'HOLD' ? 'HOLD' : 'BUY',min_move_bps,
       price_minor:us ? 1000 : 2000,reference_minor:us ? 990 : 1980},
     outcome,reason:outcome === 'REJECTED' ? 'LIMIT_EXCEEDED' : null,
@@ -22,6 +24,11 @@ function sample(route,outcome) {
     end_price_minor:us ? (filled ? 950 : 940) : (filled ? 1900 : 1880),
     shares:filled ? (us ? 10 : 200) : 0,fees_minor:filled ? 100 : 0,net_minor:filled ? (us ? -600 : -20100) : 0,
   }
+}
+
+function modelText(model,en) {
+  return model === 'hold_only' ? (en ? 'demo · Hold only · hold_only' : 'demo · 只观望 · hold_only') :
+    (en ? 'demo · Price threshold · offline' : 'demo · 涨幅阈值 · offline')
 }
 
 async function checkResult(panel,expected,en) {
@@ -34,7 +41,7 @@ async function checkResult(panel,expected,en) {
   assert.equal(await panel.getByRole('alert').count(),0)
   assert.equal(await panel.locator('h2').textContent(),en ? 'Current strategy replay · Read only' : '当前策略回放 · 只读')
   assert.deepEqual(await panel.locator('.settings dd').allTextContents(),[
-    'demo · offline',config.route+' · '+frame.currency,String(config.qty),String(config.min_move_bps),
+    modelText(config.model,en),config.route+' · '+frame.currency,String(config.qty),String(config.min_move_bps),
     String(config.max_shares),String(config.max_order_minor),String(config.stop_loss_bps),
   ])
   const values = [
@@ -97,6 +104,12 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
   assert.deepEqual([initial.quotes,initial.orders,initial.fills],[[],[],[]])
   await panel.waitFor()
   await page.evaluate(() => { window.navReads.armed = true })
+  const model = page.locator('select[name="model"]')
+  const unsaved = expected.config.model === 'offline' ? 'hold_only' : 'offline'
+  assert.equal(await model.inputValue(),expected.config.model)
+  assert.equal(await model.evaluate(node => node.multiple),false)
+  await model.selectOption(unsaved)
+  assert.ok(await page.getByRole('button',{name:'应用配置',exact:true}).isEnabled())
   const draft = page.locator('input[name="min_move_bps"]')
   await draft.fill(outcome === 'HOLD' ? '101' : '102')
   assert.equal(reads,0)
@@ -106,6 +119,9 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     for (const lang of ['zh-CN','en']) {
       await language(lang)
       await checkResult(panel,expected,lang === 'en')
+      assert.deepEqual(await model.locator('option').allTextContents(),lang === 'en' ?
+        ['Price threshold','Hold only'] : ['涨幅阈值','只观望'])
+      assert.equal(await model.inputValue(),unsaved)
       assert.equal(await draft.inputValue(),outcome === 'HOLD' ? '101' : '102')
       assert.equal(await page.locator('#opening-decision dl,#backtest table').count(),0)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
@@ -125,8 +141,10 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     await checkResult(panel,expected,true)
     async function change(next) {
       snapshot = {...snapshot,config:next.config}
+      await panel.getByText(modelText(next.config.model,true),{exact:true}).waitFor()
       for (const [i,key] of ['qty','min_move_bps','max_shares','max_order_minor','stop_loss_bps'].entries())
         await panel.locator('.settings dd').nth(2+i).filter({hasText:new RegExp('^'+next.config[key]+'$')}).waitFor()
+      assert.equal(await model.inputValue(),next.config.model)
       assert.equal(await panel.locator('.valuation,[role=alert]').count(),0)
       await checkFirstFrame(page,snapshot,route,true,'HOLD',102)
     }
@@ -136,32 +154,39 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
     await run.click()
     await checkResult(panel,rejected,true)
     // Delay delivery after decoding, even if the old request is cancelled.
-    await page.evaluate(() => {
-      const send = window.fetch
-      window.fetch = async (url,options) => {
-        if (url !== '/api/strategy-replay') return send(url,options)
-        window.fetch = send
-        const response = await send(url,options)
-        const body = await response.json()
-        return {status:response.status,json:() => new Promise(resolve => {
-          window.releaseReplay = () => resolve(body)
-        })}
-      }
-    })
-    await run.click()
-    await page.waitForFunction(() => !!window.releaseReplay)
-    assert.ok(await run.isDisabled())
-    assert.equal(await panel.locator('.valuation').count(),0)
+    async function delayReplay() {
+      await page.evaluate(() => {
+        const send = window.fetch
+        window.fetch = async (url,options) => {
+          if (url !== '/api/strategy-replay') return send(url,options)
+          window.fetch = send
+          const response = await send(url,options)
+          const body = await response.json()
+          return {status:response.status,json:() => new Promise(resolve => {
+            window.releaseReplay = () => resolve(body)
+          })}
+        }
+      })
+      await run.click()
+      await page.waitForFunction(() => !!window.releaseReplay)
+      assert.ok(await run.isDisabled())
+      assert.equal(await panel.locator('.valuation').count(),0)
+    }
+    async function releaseReplay() {
+      await page.evaluate(async () => {
+        window.releaseReplay()
+        delete window.releaseReplay
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      await read(state)
+    }
+    await delayReplay()
     await change(expected)
     assert.equal(reads,3)
     reply = {json:expected}
     await run.click()
     await checkResult(panel,expected,true)
-    await page.evaluate(async () => {
-      window.releaseReplay()
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    })
-    await read(state)
+    await releaseReplay()
     await checkResult(panel,expected,true)
     await language('zh-CN')
     await checkFirstFrame(page,snapshot,route,false,'HOLD',102)
@@ -208,6 +233,30 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
       if (patch.config) await change(expected)
       await recover(expected)
     }
+    // A model-only change clears a visible fill. Repeat with a decoded
+    // offline fill still in flight and release it after the new HOLD.
+    const passive = sample(route,'HOLD_ONLY')
+    assert.deepEqual(passive.config,{...expected.config,model:'hold_only'})
+    await model.selectOption('hold_only')
+    await checkResult(panel,expected,true)
+    await page.getByRole('button',{name:'Discard changes and restore confirmed settings'}).click()
+    assert.equal(await model.inputValue(),'offline')
+    await checkResult(panel,expected,true)
+    await change(passive)
+    await recover(passive)
+    await change(expected)
+    reply = {json:expected}
+    await delayReplay()
+    await change(passive)
+    await recover(passive)
+    await releaseReplay()
+    for (const lang of ['en','zh-CN','en']) {
+      await language(lang)
+      await checkResult(panel,passive,lang === 'en')
+      await checkFirstFrame(page,snapshot,route,lang === 'en','HOLD',102)
+    }
+    await change(expected)
+    await recover(expected)
     const last = {...expected,config:{...expected.config,stop_loss_bps:600},end_at:hold.end_at,
       end_price_minor:hold.end_price_minor,net_minor:route === 'US-S' ? -700 : -24100}
     for (const data of [last,{...last,config:{...last.config,stop_loss_bps:601},end_reason:'COMPLETE'}]) {
@@ -222,8 +271,8 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
   }
   assert.equal(await page.evaluate(() => window.navReads.extra),0)
   await page.close()
-  // Five earlier interceptions, eight fault/recovery pairs, fee_room rejection and two last ticks.
-  assert.equal(intercepted,outcome === 'FILLED' ? 5 + 8*2 + 1 + 2 : 0)
+  // Five earlier reads, eight fault/recovery pairs, fee_room rejection, four model reads, two last ticks.
+  assert.equal(intercepted,outcome === 'FILLED' ? 5 + 8*2 + 1 + 4 + 2 : 0)
   assert.equal(reads,1 + intercepted)
   assert.deepEqual(faults,[])
 }

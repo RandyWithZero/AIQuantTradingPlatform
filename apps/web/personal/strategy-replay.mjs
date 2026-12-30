@@ -28,6 +28,7 @@ export function readReplay(data,saved) {
 
   const filled = outcome === 'FILLED'
   if (!['FILLED','REJECTED','HOLD'].includes(outcome) ||
+      (model === 'hold_only' && outcome !== 'HOLD') ||
       frame.action !== (outcome === 'HOLD' ? 'HOLD' : 'BUY') ||
       reason !== (outcome === 'REJECTED' ? 'LIMIT_EXCEEDED' : null) ||
       shares !== (filled ? qty : 0) || fees_minor !== (filled ? 100 : 0) || !Number.isSafeInteger(net_minor))

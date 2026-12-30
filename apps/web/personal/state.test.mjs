@@ -40,8 +40,8 @@ test('all desk labels have explicit keys and both translations',() => {
 })
 
 test('entry is checked only once and event meanings preserve pending and unknown outcomes',() => {
-  assert.equal(zh('openingRule'),'策略仅在首帧行情判定是否开仓。之后修改每单股数或信号阈值不会重新触发开仓。')
-  assert.equal(en('openingRule'),'The strategy checks for an entry only on the first quote. Changing order size or the signal threshold later cannot trigger an entry.')
+  assert.equal(zh('openingRule'),'策略仅在首帧行情判定是否开仓。之后切换模型、修改每单股数或信号阈值不会重新触发开仓。')
+  assert.equal(en('openingRule'),'The strategy checks for an entry only on the first quote. Changing the model, order size or signal threshold later cannot trigger an entry.')
   for (const [code,chinese,english] of [
     ['CONFIGURE','已应用配置','Settings applied'],
     ['START','已启动自动回放','Automatic replay started'],
@@ -632,6 +632,45 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     return {...data,first_frame,status:'PAUSED',allowed_actions:['configure','start','stop'],
       config:{...data.config,min_move_bps:101}}
   }
+
+  test(route+' saves just the model, preserving the actual first decision on reopen',async () => {
+    const initial = decided()
+    const changed = structuredClone(initial)
+    changed.config.model = 'hold_only'
+    const configure = {action:'configure',config:changed.config}
+    const desk = controlSequence(initial,changed)
+    await desk.update()
+    for (const model of [null,'','OFFLINE','other',false,0,['offline'],{}]) {
+      const config = {...initial.config,model}
+      assert.throws(() => readState({...initial,config}),/state/)
+      await desk.update({action:'configure',config})
+    }
+    const missing = {...initial.config}
+    delete missing.model
+    // Only the store reader can normalize legacy rows. Wire data must be explicit.
+    assert.throws(() => readState({...initial,config:missing}),/state/)
+    await desk.update({action:'configure',config:missing})
+    assert.deepEqual(desk.calls,['GET'])
+    assert.equal(confirmed(initial,configure),false)
+    await desk.update(configure)
+    assert.equal(desk.latest.outcome,'confirmed')
+    assert.deepEqual(desk.latest.data.first_frame,initial.first_frame)
+    assert.deepEqual(desk.calls,['GET',configure])
+    const fresh = controlSequence({...changed,logs:[...changed.logs,{code:'RECONCILED',at:initial.first_frame.at}]})
+    await fresh.update()
+    assert.equal(fresh.latest.data.config.model,'hold_only')
+    assert.deepEqual(fresh.latest.data.first_frame,initial.first_frame)
+    assert.deepEqual(fresh.calls,['GET'])
+    await checkOpeningConflict(changed,{...changed,first_frame:{...initial.first_frame,model:'hold_only'}})
+    await checkOpeningConflict(changed,{...changed,config:{...changed.config,model:null}},/state/)
+
+    const held = unbooked()
+    held.orders = []
+    Object.assign(held.first_frame,{model:'hold_only',action:'HOLD'})
+    assert.equal(readState(held).first_frame.model,'hold_only')
+    assert.equal(held.config.model,'offline')
+    assert.equal(readState({...changed,first_frame:null}).first_frame,null)
+  })
 
   test(route+' keeps the opening evidence across reconfiguration, later HOLD and reopen',async () => {
     const initial = decided()

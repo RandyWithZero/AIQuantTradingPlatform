@@ -115,6 +115,8 @@ node personal/browser.mjs BROKER_REPORTS_SYNTHETIC
 
 ## 首帧开仓判断
 
+「策略配置」的模型单选只提供本地内置的「涨幅阈值」(`offline`，默认) 和「只观望」(`hold_only`)。点击「应用配置」并收到匹配的已确认配置后才生效。旧库配置缺模型由服务端读库时补 `offline`，页面要求配置显式回传有效标识。首帧的「当时模型」取自历史记录。首帧过后切换模型不会再次开仓，也不会改写历史。
+
 「策略配置」上方的只读记录取自状态轮询和控制回包的 [`first_frame`](../../../backend/personal/README.md)。按首帧报价时间（UTC）分列离线模型判断、开仓执行结果、当时阈值（基点）、报价和参考价（合成前收）。美股报价 10.00 USD、参考价 9.90 USD，港股报价 20.00 HKD、参考价 19.80 HKD。页面只格式化本币分，不重跑模型。
 
 - `HOLD` 表示首帧观望。出现 `BUY` 时，按首笔买单显示订单号和状态，拒单保留原因码，成交须有同号匹配的已入账记录。后续卖单不会覆盖开仓结果。
@@ -128,11 +130,13 @@ node personal/browser.mjs BROKER_REPORTS_SYNTHETIC
 ```sh
 node personal/browser.mjs US-S HOLD
 node personal/browser.mjs HK-S HOLD
+node personal/browser.mjs US-S HOLD_ONLY
+node personal/browser.mjs HK-S HOLD_ONLY
 node personal/browser.mjs US-S BUY_LIMIT
 node personal/browser.mjs HK-S BUY_LIMIT
 ```
 
-两市 `HOLD` 案使用 102 基点、单笔限额 500000 本币分，预期首帧观望、无开仓订单，全程无订单、成交及费用。两种语言逐项核原始依据。配置和启动各一次，换语不得增加控制请求。下表为 `BUY_LIMIT` 案。
+两市 `HOLD` 案使用涨幅阈值模型、102 基点、单笔限额 500000 本币分。`HOLD_ONLY` 案在页面选择只观望模型，使用下表回放成交案同样的 101 基点、股数与毛额上限。两类观望案预期全程无订单、成交及费用。两种语言逐项核原始依据。配置和启动各一次，换语不得增加控制请求。下表为 `BUY_LIMIT` 案。
 
 |市场|首帧 UTC（2026-03-09）|买入股数 × 报价（本币分）|单笔限额（本币分）|
 |---|---|---|---|
@@ -222,20 +226,22 @@ node personal/browser.mjs HK-S EXIT
 
 ### 获准后分市核对
 
-在 `apps/web` 单测用 `node --test personal/state.test.mjs personal/backtest.test.mjs`。页面须另获同版授权并满足上述完整页面前置。每行单独用暂停新库，在另获批准的准备步骤中用工作台「应用配置」保存下表参数并关闭准备页，不启动自动运行。其余配置均为 `demo`、`offline`、持仓上限 200 股、止损 500 基点。以下命令本身只读。
+在 `apps/web` 单测用 `node --test personal/state.test.mjs personal/backtest.test.mjs`。页面须另获同版授权并满足上述完整页面前置。每行单独用暂停新库，在另获批准的准备步骤中用工作台「应用配置」保存下表参数并关闭准备页，不启动自动运行。仅 `HOLD_ONLY` 选择 `hold_only`，其余均为 `offline`。固定 `demo`、持仓上限 200 股、止损 500 基点。以下命令本身只读。
 
 |命令|每单股数|涨幅基点|单笔限额（本币分）|预期结果|
 |---|---:|---:|---:|---|
 |`node personal/browser.mjs US-S STRATEGY_REPLAY FILLED`|10|101|10000|成交，止损留仓，净 −6.00 USD|
+|`node personal/browser.mjs US-S STRATEGY_REPLAY HOLD_ONLY`|10|101|10000|只观望，无单|
 |`node personal/browser.mjs US-S STRATEGY_REPLAY HOLD`|10|102|10000|观望，无单|
 |`node personal/browser.mjs US-S STRATEGY_REPLAY REJECTED`|10|101|9999|买入信号，超限拒单|
 |`node personal/browser.mjs HK-S STRATEGY_REPLAY FILLED`|200|101|400000|成交，止损留仓，净 −201.00 HKD|
+|`node personal/browser.mjs HK-S STRATEGY_REPLAY HOLD_ONLY`|200|101|400000|只观望，无单|
 |`node personal/browser.mjs HK-S STRATEGY_REPLAY HOLD`|200|102|400000|观望，无单|
 |`node personal/browser.mjs HK-S STRATEGY_REPLAY REJECTED`|200|101|399999|买入信号，超限拒单|
 
-两市成交预期费用均为本币 1.00，观望与拒单为零持仓、零费用、零净额。各案保留相反的未保存阈值，核原服务一次回放、前后暂停快照全等、中英文及 1280、320 像素展示。全程拦截并拒绝非 GET 请求。
+两市成交预期费用均为本币 1.00，观望与拒单为零持仓、零费用、零净额。各案保留另一模型和不同阈值的未保存草稿，核原服务一次回放、前后暂停快照全等、中英文及 1280、320 像素展示。全程拦截并拒绝非 GET 请求。
 
-仅成交案在原服务核对后追加测试页合成对照。保留 102 基点观望历史，单改限额核撤显，扣住已解码的拒单结果，恢复原限额并显示新成交后才释放旧结果。另核 503 和环境证据丢失后清屏。合成段不作原服务实证，服务内部隔离由后端另核。
+仅成交案在原服务核对后追加测试页合成对照。保留 `offline` 的 102 基点观望历史。分别单改限额和模型核旧结果撤显，先显示新成交再释放旧拒单，先显示只观望结果再释放旧成交。另核 503 和环境证据丢失后清屏。合成段不作原服务实证，服务内部隔离由后端另核。
 
 ## 股票离线回测
 
