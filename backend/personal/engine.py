@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from backend.backtest.personal import frame
+from backend.backtest.personal import _tape, frame
 from backend.core import personal as book
 from backend.data.outbox import SCOPE, digest
 from backend.simulator.markets.evidence import encode, instant, require
@@ -213,6 +213,8 @@ class Engine:
     def state(self):
         s = self._load()
         s.pop("opening_quote", None)
+        # Never reconstruct a legacy signal from current settings or order history.
+        s.setdefault("first_frame", None)
         snap = book.snapshot(self.db)
         # One opening, one strategy and one market per file. Preserve the
         # journal and the last verified quote, mask only price-dependent values.
@@ -479,6 +481,13 @@ class Engine:
             require(type(signal) is dict and set(signal) == {"action", "qty"}
                     and type(signal["qty"]) is int and (signal == dict(action="HOLD", qty=0)
                     or (index == 0 and signal == dict(action="BUY", qty=cfg["qty"]))), "INVALID_SIGNAL")
+            if index == 0:
+                # Only at slot zero does frame preserve the checked model action
+                # verbatim. Capture its immutable tape reference with the same
+                # MARK (HOLD) or T1 (BUY), even if risk subsequently denies it.
+                s["first_frame"] = dict(tick, currency=CURRENCY[route], model=cfg["model"],
+                                        action=signal["action"], min_move_bps=cfg.get("min_move_bps", 0),
+                                        reference_minor=_tape(route, index).reference)
             if stop_reached(book.snapshot(self.db), tick, cfg):
                 s.update(status="STOPPED", stop_reason="STOP_LOSS")
                 self._mark(s, tick, "STOP_LOSS")

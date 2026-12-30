@@ -279,6 +279,9 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
         assert row["at"] == at and row["decision_at"] == now
         assert row["raw"] == oms["opening_quote"] == broker.quote_bytes(initial["config"], tick).decode()
         assert state["quotes"] == oms["quotes"] == [tick]
+        assert state["first_frame"] == oms["first_frame"] == dict(
+            tick, currency=currency, model="offline", action="BUY", min_move_bps=0,
+            reference_minor=990 if route == "US-S" else 1980)
         order = dict(tick, order_id="I" + key, strategy="demo", side="BUY", exit_id=None,
                      currency=currency, qty=qty)
         stages = ["T1"] if age_ms == 5000 else ["T1", "T2", "CALL", "H3"]
@@ -322,6 +325,7 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
             recovered = restarted.state()
             assert recovered["status"] == "PAUSED" and recovered["logs"][-1]["code"] == "RECONCILED"
             assert recovered["orders"] == state["orders"]
+            assert recovered["first_frame"] == state["first_frame"]
             assert recovered["fills"] == [fill] and recovered["quotes"] == [tick]
             saved, reread, journal = committed_opening(path)
             assert saved["orders"] == [row] and reread == ledger and journal == postings
@@ -446,6 +450,8 @@ def test_restart_never_resends(tmp_path, monkeypatch, cut):
         with pytest.raises(SystemExit):
             demo.tick()
         assert not demo.state()["fills"]
+        opening = demo.state()["first_frame"]
+        assert opening["action"] == "BUY" and opening["at"] == "2026-03-09T13:30:00.000Z"
         assert sum(a["reserved_minor"] for a in demo.state()["accounts"]) == 10000
         original, = demo._load()["orders"]
         if cut == "ready":
@@ -455,6 +461,7 @@ def test_restart_never_resends(tmp_path, monkeypatch, cut):
         with closing(Engine(path)) as demo:
             demo.tick()
             state = demo.state()
+            assert state["first_frame"] == opening
             if cut in ("ready", "attempt"):
                 assert state["status"] == "REVIEW" and not state["fills"]
                 assert state["orders"][0]["status"] == ("READY" if cut == "ready" else "ATTEMPTED")
@@ -529,6 +536,7 @@ def test_open_model_error_before_submit(tmp_path, monkeypatch, route, qty, at, p
             with pytest.raises(ValueError, match="^MODEL_ERROR$"):
                 demo.tick()
         failed.assert_called_once_with(route, at, previous, price, 101)
+        assert demo.state()["first_frame"] is None
 
 
 @pytest.mark.parametrize("route,qty,part,currency,cash", [

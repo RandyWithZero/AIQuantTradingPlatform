@@ -57,8 +57,18 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.
 ```
 
 - `at` 是首帧报价 UTC（毫秒）。`price_minor` 与合成前收 `reference_minor` 为本币整数分。港股为 `HK-S`、`HKD`、`2026-03-09T05:00:00.000Z`、2000 和 1980。阈值 `min_move_bps` 为当时整数基点，0 至 10000，零有效。两市 101 预期 BUY，102 预期 HOLD。
-- `action` 仅为当次离线模型的 BUY 或 HOLD。HOLD 为观望，无订单。BUY 的执行结果沿用首笔同市场、同报价时点的 BUY 订单和原成交校验，分别显示 REJECTED 及原拒因、FILLED 或未决。未决时可已有订单但尚无 MARK。后续报价、卖出和当前配置都不能替代首帧依据。
+- `action` 仅为当次离线模型的 BUY 或 HOLD。HOLD 为观望，无开仓单，之后仍可能有空仓卖出拒单。BUY 的执行结果沿用首笔同市场、同报价时点的 BUY 订单和原成交校验，分别显示 REJECTED 及原拒因、FILLED 或未决。未决时可已有订单但尚无 MARK。后续报价、卖出和当前配置都不能替代首帧依据。
 - 尚无首帧或旧库缺证时为 `null`，旧服务缺键同样显示未知。不得从订单、事件或新配置补算。畸形或冲突快照按原异常路径撤显。无新增请求或可写字段。
+
+仅在 [固定合成行情](../backtest/personal.md) 的下标 0 取已校验的策略方向，该处与模型输出一一对应。前收取自同一只读行情记录。观望与首笔 MARK 同事务保存，买入判断与原订单在 T1 同事务保存。后续读取、改配置及恢复均不调用模型补写。该约定依赖当前固定行情和开仓策略，若变为动态行情或增加首帧策略过滤，需要从上游直接取得当次模型的输入与输出。
+
+获准后从仓库根分项复核，末项需要本地回环。均 **NOT RUN**。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_first_frame.py -k 'not test_first_frame_http'
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_opening_quote_age tests/personal/test_demo.py::test_restart_never_resends tests/personal/test_demo.py::test_open_model_error_before_submit
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_first_frame.py::test_first_frame_http
+```
 
 ## 首帧报价时效
 
