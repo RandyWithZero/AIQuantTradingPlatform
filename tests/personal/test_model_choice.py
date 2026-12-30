@@ -9,7 +9,7 @@ import pytest
 from backend.backtest import personal as feed
 from backend.personal import broker, engine
 from backend.simulator.markets.gateway import Gateway
-from test_demo import OPENING_CASES, committed_opening, start
+from test_demo import OPENING_CASES, committed_opening, start, tick_opening
 
 
 @contextmanager
@@ -122,12 +122,64 @@ def test_reopen_rejects_misbound_hold(tmp_path, target, field, value, error):
 
 
 def assert_reopen_denied(path, before, error):
-    with no_execution(), patch.object(engine.Engine, "_save", side_effect=AssertionError("save")) as save:
+    with no_execution(), ExitStack() as stack:
+        writes = [stack.enter_context(patch.object(target, name, side_effect=AssertionError(name)))
+                  for target, name in ((engine.Engine, "_book"), (engine.book, "mark"),
+                                       (engine, "record"), (engine.Engine, "_save"))]
         with pytest.raises(ValueError, match=error):
             with closing(engine.Engine(path, db_mode="existing")):
                 pytest.fail("misbound opening was accepted")
-        save.assert_not_called()
+        for write in writes:
+            write.assert_not_called()
     assert committed_opening(path) == before
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])
+@pytest.mark.parametrize("stage", ["HOLD", "REJECTED", "FILLED", "READY", "ATTEMPTED", "CONFIRMED"])
+@pytest.mark.parametrize("field", ["at", "price_minor"])
+def test_opening_quote_mismatch(tmp_path, route, currency, qty, price, at, stage, field):
+    path = tmp_path / "opening.db"
+    quote = dict(route=route, at=at, price_minor=price)
+    cuts = {"READY": (engine.Simulator, "claim"), "ATTEMPTED": (engine.Simulator, "execute"),
+            "CONFIRMED": (engine.Engine, "_book")}
+    wrong_at = at.replace(".000Z", ".001Z")
+    with closing(engine.Engine(path, db_mode="new")) as demo:
+        start(demo, route=route, qty=qty, model="hold_only" if stage == "HOLD" else "offline",
+              max_order_minor=qty * price - int(stage == "REJECTED"))
+        if stage in cuts:
+            with patch.object(*cuts[stage], side_effect=SystemExit), pytest.raises(SystemExit):
+                demo.tick()
+        elif stage == "FILLED":
+            # Even the actual delayed fill time is wrong for the original quote.
+            wrong_at = tick_opening(demo, route, at, 4999)
+        else:
+            demo.tick()
+
+        history, ledger, rows = committed_opening(path)
+        first = history["first_frame"]
+        assert first["currency"] == currency and first["at"] == at and first["price_minor"] == price
+        assert history["quotes"] == ([] if stage in cuts else [quote])
+        assert [r[1] for r in rows if r[0] == "MARK"] == history["quotes"]
+        if stage == "HOLD":
+            assert first["action"] == "HOLD" and not history["orders"]
+        else:
+            order, = history["orders"]
+            assert first["action"] == "BUY" and order["status"] == stage
+            assert all(order[key] == value for key, value in quote.items())
+        if stage == "FILLED":
+            assert ledger["fills"][0]["at"] == wrong_at != at
+        elif stage in cuts:
+            assert ledger["fills"] == rows == []
+        changed = wrong_at if field == "at" else price + (1 if route == "US-S" else 5)
+        assert changed != first[field]
+        with demo._write():
+            state = demo._load()
+            state["first_frame"][field] = changed
+            demo._save(state)
+
+    before = committed_opening(path)
+    assert before == (dict(history, first_frame={**first, field: changed}), ledger, rows)
+    assert_reopen_denied(path, before, "OPENING_QUOTE_MISMATCH")
 
 
 @pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])

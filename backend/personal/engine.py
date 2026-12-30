@@ -153,7 +153,15 @@ class Engine:
             require(opening.get("model") in MODEL_IDS
                     and opening.get("action") == ("BUY" if has_buy_order else "HOLD"),
                     "OPENING_MODEL_MISMATCH")
-            require(has_buy_order or s["quotes"], "CURSOR_MISMATCH")
+            # A BUY records the quote before its first MARK. Its decision and
+            # fill can be later than the observation that produced the signal.
+            sources = s["quotes"][:1]
+            if has_buy_order:
+                sources.append(s["orders"][0])
+            require(sources, "CURSOR_MISMATCH")
+            require(type(opening.get("at")) is str and type(opening.get("price_minor")) is int
+                    and all(opening["at"] == row.get("at") and opening["price_minor"] == row.get("price_minor")
+                            for row in sources), "OPENING_QUOTE_MISMATCH")
         snapshot = book.snapshot(self.db)
         pending, fills = [], []
         exit_ids = set()
