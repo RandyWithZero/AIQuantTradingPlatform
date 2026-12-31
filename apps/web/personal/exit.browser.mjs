@@ -85,10 +85,12 @@ export async function exerciseExit(page,paused,press,writes) {
   // The next quote exceeds this cap for a full sale but allows both smaller orders.
   const cap = us ? 10000 : 400000
   const market = page.locator('select[aria-describedby="market-lock"]')
-  const stopLoss = page.locator('input[aria-describedby="stop-limit"]')
+  const stopLoss = page.locator('input[aria-describedby~="stop-limit"]')
   const orderCap = page.getByRole('spinbutton',{name:/单笔限额|Order cap/})
   const apply = page.getByRole('button',{name:/^(应用配置|Apply settings)$/})
   const settings = page.getByRole('region',{name:/^(策略配置|Strategy settings)$/})
+  const stopValue = settings.locator('#config-stop_loss_bps-converted')
+  const capValue = settings.locator('#config-max_order_minor-converted')
   const discard = settings.getByRole('button',{name:/^(放弃修改，恢复已确认配置|Discard changes and restore confirmed settings)$/})
   const start = page.locator('.actions .primary')
   const stop = page.locator('button.stop')
@@ -111,12 +113,14 @@ export async function exerciseExit(page,paused,press,writes) {
     for (const invalid of wholeLots ? ['1000000000','999999999'] : ['1000000000']) {
       await input.fill(invalid)
       assert.ok(await apply.isDisabled())
+      if (input === orderCap) assert.equal(await capValue.count(),0)
       await input.press('Enter')
       assert.equal(await input.inputValue(),invalid)
       assert.ok(await apply.isDisabled())
       assert.deepEqual(writes,beforeEdit)
       await input.fill(highest)
       assert.equal(await input.inputValue(),highest)
+      if (input === orderCap) assert.equal(await capValue.textContent(),'草稿 · 9999999.99 '+currency)
       assert.ok(await apply.isEnabled())
     }
     await input.fill(String(paused.config[field]))
@@ -139,6 +143,9 @@ export async function exerciseExit(page,paused,press,writes) {
       'Stop loss exceeds the confirmed limit. After a fill, keep or lower the stop loss. Maximum (bps) 500' :
       '止损超过已确认上限。 已有成交，止损只能持平或收紧。上限（基点） 500')
     assert.equal(await stopLoss.inputValue(),'501')
+    assert.equal(await stopValue.count(),0)
+    assert.equal(await stopLoss.getAttribute('aria-describedby'),'stop-limit')
+    assert.equal(await capValue.textContent(),(en ? 'Draft' : '草稿')+' · '+(us ? '100.00 USD' : '4000.00 HKD'))
     assert.equal(await stopLoss.getAttribute('aria-invalid'),'true')
     assert.equal(await orderCap.inputValue(),String(cap))
     assert.equal(await stopLoss.getAttribute('max'),'500')
@@ -150,6 +157,8 @@ export async function exerciseExit(page,paused,press,writes) {
   assert.equal(await discard.getAttribute('type'),'button')
   await discard.click()
   await checkFields(paused.config)
+  assert.equal(await stopValue.textContent(),'已保存 · 5.00%')
+  assert.equal(await capValue.textContent(),'已保存 · 5000.00 '+currency)
   assert.equal(await quantity.inputValue(),excessive)
   assert.ok(await quantity.isEnabled())
   assert.ok(await button.isDisabled())
@@ -158,6 +167,7 @@ export async function exerciseExit(page,paused,press,writes) {
   // A tighter draft does not become the ceiling until acknowledged.
   for (const value of ['400','500']) {
     await stopLoss.fill(value)
+    assert.equal(await stopValue.textContent(),value === '400' ? '草稿 · 4.00%' : '草稿 · 5.00%')
     assert.equal(await stopLoss.getAttribute('max'),'500')
     assert.equal(await stopLoss.getAttribute('aria-invalid'),null)
     assert.ok(await apply.isEnabled())

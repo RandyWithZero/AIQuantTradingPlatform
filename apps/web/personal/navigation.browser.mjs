@@ -619,6 +619,24 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       en:'Use whole shares, in lots of 100 for Hong Kong.',
     }
     assert.equal(data.config.route,'US-S')
+    const converted = ['max_order_minor','stop_loss_bps','min_move_bps']
+    async function checkConversions(lang,dirty,values) {
+      const source = lang === 'en' ? (dirty ? 'Draft' : 'Saved') : (dirty ? '草稿' : '已保存')
+      await page.locator('#config-stop_loss_bps').evaluate(node => node.scrollIntoView({block:'center'}))
+      const shown = await page.evaluate(keys => keys.map(key => {
+        const input = document.getElementById('config-'+key)
+        const id = 'config-'+key+'-converted'
+        const hint = document.getElementById(id)
+        if (!hint) return [null,input.getAttribute('aria-describedby')]
+        const rect = hint.getBoundingClientRect()
+        return [hint.textContent,input.getAttribute('aria-describedby'),rect.width > 0 && rect.height > 0 &&
+          rect.left >= 0 && rect.right <= innerWidth && hint.scrollWidth <= hint.clientWidth &&
+          rect.top >= 0 && rect.bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth &&
+          document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2) === hint]
+      }),converted)
+      assert.deepEqual(shown,values.map((value,i) => value === null ? [null,null] :
+        [source+' · '+value,'config-'+converted[i]+'-converted',true]))
+    }
     async function checkSize(route,qty,invalid,lang = 'en') {
       assert.equal(await page.locator('html').getAttribute('lang'),lang)
       assert.equal(await market.inputValue(),route)
@@ -632,6 +650,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       }
       const dirty = route !== data.config.route || qty !== String(data.config.qty)
+      await checkConversions(lang,dirty,[route === 'US-S' ? '5000.00 USD' : '5000.00 HKD','5.00%','0.00%'])
       assert.equal(await apply.isEnabled(),dirty && !invalid)
       assert.equal(await discard.isEnabled(),dirty)
       assert.equal(await page.locator('.actions .primary').isEnabled(),!dirty)
@@ -658,6 +677,25 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await checkSize('HK-S','10',true)
       await draft.fill('100')
       await checkSize('HK-S','100',false)
+      const values = ['5000.00 HKD','5.00%','1.01%']
+      await page.locator('#config-min_move_bps').fill('101')
+      for (const lang of ['zh-CN','en']) {
+        await page.locator('button[lang="'+lang+'"]').click()
+        await checkConversions(lang,true,values)
+        assert.ok(await apply.isEnabled())
+        assert.ok(await page.locator('.actions .primary').isDisabled())
+      }
+      for (const [i,[invalid,valid]] of [['1000000000','500000'],['0','500'],['10001','101']].entries()) {
+        const input = page.locator('#config-'+converted[i])
+        for (const value of ['',invalid]) {
+          await input.fill(value)
+          await checkConversions('en',true,values.map((v,j) => j === i ? null : v))
+          assert.ok(await apply.isDisabled())
+          assert.ok(await page.locator('.actions .primary').isDisabled())
+        }
+        await input.fill(valid)
+        await checkConversions('en',true,values)
+      }
       await discard.click()
       await checkSize('US-S','10',false)
     }
@@ -673,6 +711,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.intervals,1)
   assert.equal(stats.extra,0)
+  if (!synthetic) assert.equal(stats.fetches,stats.reads)
   if (synthetic) {
     assert.equal(stats.fetches,stats.reads+1) // Only the intercepted sale besides polling.
     const onClose = []

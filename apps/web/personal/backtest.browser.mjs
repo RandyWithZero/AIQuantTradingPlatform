@@ -130,7 +130,9 @@ export async function exerciseBacktest(page,origin,initial) {
   await page.getByRole('link',{name:'离线回测'}).click()
   assert.deepEqual([initial.config.route,initial.config.qty,initial.config.min_move_bps],['US-S',10,0])
   const hint = page.locator('#legacy-threshold')
+  const thresholdValue = page.locator('#config-min_move_bps-converted')
   assert.equal(await hint.count(),0) // Explicit zero is already saved.
+  assert.equal(await thresholdValue.textContent(),'已保存 · 0.00%')
   assert.equal(await table.count(),0)
   async function run(qty,threshold) {
     // Only a deliberate submit may reach the service. Hold that one request
@@ -209,7 +211,11 @@ export async function exerciseBacktest(page,origin,initial) {
     assert.ok(await signal.isEditable())
     assert.equal(await signal.evaluate(node => node.labels[0].textContent),en ? 'Signal threshold (bps)' : '信号阈值（基点）')
     assert.equal(await signal.inputValue(),edited ? '102' : '0')
-    assert.equal(await signal.getAttribute('aria-describedby'),edited ? null : 'legacy-threshold')
+    assert.equal(await signal.getAttribute('aria-describedby'),(edited ? '' : 'legacy-threshold ')+'config-min_move_bps-converted')
+    assert.equal(await thresholdValue.textContent(),edited ?
+      (en ? 'Draft · 1.02%' : '草稿 · 1.02%') :
+      (en ? 'Legacy default · 0.00%' : '旧库默认值 · 0.00%'))
+    assert.ok(await thresholdValue.isVisible())
     assert.equal(await hint.count(),edited ? 0 : 1)
     const message = en ? 'Threshold missing in older settings. Using the default of 0 bps.' : '旧配置缺少涨幅阈值，使用默认值 0 基点。'
     if (!edited) {

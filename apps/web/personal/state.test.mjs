@@ -5,7 +5,7 @@ import {languageNames,messages,translator} from './messages.mjs'
 import {controller,controlNotice,readNotice,readResponse} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,canApplyConfig,configLimits,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
@@ -924,6 +924,9 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     const start = controlSequence(initial,{...initial,status:'RUNNING',allowed_actions:['pause','stop']})
     await start.update()
     assert.equal(confirmedInputs(start.latest).inputs.min_move_bps,0)
+    const conversions = ({data,draft}) => [zh,en].map(t => configConversions(data,draft,t).min_move_bps)
+    const legacy = ['旧库默认值 · 0.00%','Legacy default · 0.00%']
+    assert.deepEqual(conversions(start.latest),legacy)
     assert.equal(start.latest.draft,null)
     assert.deepEqual(start.calls,['GET'])
     await start.update({action:'start',config:start.latest.data.config})
@@ -937,8 +940,10 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
       const desk = controlSequence(initial,{...initial,config:receipt})
       await desk.update()
       desk.edit(initial.config,'min_move_bps',102)
+      assert.deepEqual(conversions(desk.latest),['草稿 · 1.02%','Draft · 1.02%'])
       assert.deepEqual(desk.latest.draft,save)
       desk.edit(initial.config,null)
+      assert.deepEqual(conversions(desk.latest),legacy)
       assert.equal(desk.latest.draft,null)
       assert.deepEqual(desk.latest.data.config,base)
       assert.deepEqual(desk.calls,['GET'])
@@ -946,16 +951,20 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
       await desk.update(desk.latest.draft)
       assert.deepEqual(desk.calls,['GET',save])
       assert.equal(desk.latest.outcome,receipt === config ? 'confirmed' : 'unknown')
+      if (receipt === config) assert.deepEqual(conversions(desk.latest),['已保存 · 1.02%','Saved · 1.02%'])
       assert.equal(desk.latest.data.first_frame.min_move_bps,0)
     }
 
     // An explicit zero from another editor changes the baseline even though both display 0.
     const stale = controlSequence(initial,{...initial,config:zero})
     await stale.update()
+    stale.edit(initial.config,'min_move_bps',0)
+    assert.deepEqual(conversions(stale.latest),['草稿 · 0.00%','Draft · 0.00%'])
     stale.edit(initial.config,'min_move_bps',102)
     const old = stale.latest.draft
     await stale.update()
     checkDraftLost(stale.latest)
+    assert.deepEqual(conversions(stale.latest),['已保存 · 0.00%','Saved · 0.00%'])
     await stale.update(old)
     assert.equal(stale.latest.outcome,'conflict')
     assert.deepEqual(stale.calls,['GET','GET'])
@@ -2136,6 +2145,22 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
   assert.equal(validConfig({...config,max_shares:1_000_000_000}),false)
   assert.equal(validConfig({...config,min_move_bps:-1}),false)
   assert.equal(validConfig({...config,route:'HK-C'}),false)
+
+  const data = pausedExit()
+  const preview = patch => configConversions(data,{config:{...data.config,...patch}},en)
+  assert.deepEqual(configConversions(data,null,zh),{
+    max_order_minor:'已保存 · 5000.00 USD',stop_loss_bps:'已保存 · 5.00%',min_move_bps:'旧库默认值 · 0.00%',
+  })
+  assert.deepEqual(preview({route:'HK-S',min_move_bps:101}),{
+    max_order_minor:'Draft · 5000.00 HKD',stop_loss_bps:'Draft · 5.00%',min_move_bps:'Draft · 1.01%',
+  })
+  assert.equal(preview({max_order_minor:1}).max_order_minor,'Draft · 0.01 USD')
+  assert.equal(preview({min_move_bps:10000}).min_move_bps,'Draft · 100.00%')
+  for (const [key,invalid] of [['max_order_minor',[0,1000000000]],['stop_loss_bps',[0,501]],
+    ['min_move_bps',[-1,10001]]]) {
+    for (const value of ['',null,undefined,1.5,...invalid])
+      assert.equal(preview({[key]:value})[key],null)
+  }
 })
 
 for (const [problem,change] of [

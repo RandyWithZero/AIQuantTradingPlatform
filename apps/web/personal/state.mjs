@@ -122,15 +122,17 @@ export function modelLabel(model,t) {
   throw new Error('invalid model')
 }
 
+const validThreshold = value => natural(value) && value <= 10000
+const validStopLoss = value => positive(value) && value <= 10000
+
 export function validConfig(config) {
   return !!config && config.strategy === 'demo' && builtInModel(config.model) &&
-    (!Object.hasOwn(config,'min_move_bps') ||
-      (natural(config.min_move_bps) && config.min_move_bps <= 10000)) &&
+    (!Object.hasOwn(config,'min_move_bps') || validThreshold(config.min_move_bps)) &&
     Object.keys(config).length === (Object.hasOwn(config,'min_move_bps') ? 8 : 7) &&
     route(config.route) && positiveSetting(config.qty) &&
     (config.route !== 'HK-S' || config.qty % 100 === 0) &&
     positiveSetting(config.max_shares) && positiveSetting(config.max_order_minor) &&
-    positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
+    validStopLoss(config.stop_loss_bps)
 }
 
 // Start and edits bind the exact saved fields. A missing legacy threshold differs from explicit zero.
@@ -145,6 +147,22 @@ export function configLimits(data) {
   return {
     lockedRoute:data.quotes.length ? data.config.route : null,
     stopCap:data.fills.length ? data.config.stop_loss_bps : null,
+  }
+}
+
+// Format each visible input independently. Never materialize a legacy default in the payload.
+export function configConversions(data,draft,t) {
+  const form = draft?.config ?? data.config
+  const {stopCap} = configLimits(data)
+  const source = draft ? t('draftValue') : t('savedValue')
+  const percent = value => source+' · '+hundredths(value)+'%'
+  return {
+    max_order_minor:route(form.route) && positiveSetting(form.max_order_minor) ?
+      source+' · '+hundredths(form.max_order_minor)+' '+currency[form.route] : null,
+    stop_loss_bps:validStopLoss(form.stop_loss_bps) && (stopCap === null || form.stop_loss_bps <= stopCap) ?
+      percent(form.stop_loss_bps) : null,
+    min_move_bps:!Object.hasOwn(form,'min_move_bps') ? t('legacyDefault')+' · '+hundredths(0)+'%' :
+      validThreshold(form.min_move_bps) ? percent(form.min_move_bps) : null,
   }
 }
 

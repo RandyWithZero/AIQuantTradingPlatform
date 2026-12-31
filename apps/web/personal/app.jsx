@@ -8,7 +8,7 @@ import {StrategyReplay} from './strategy-replay.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
-import {MAX_CONFIG_INTEGER,canApplyConfig,configLimits,permitted,currency,hundredths,modelLabel,stoppedLabel} from './state.mjs'
+import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,modelLabel,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
 
@@ -37,6 +37,7 @@ function Configuration({data,t,disabled,draft}) {
   const current = data.config
   const form = draft?.config ?? current
   const legacyThreshold = !Object.hasOwn(form,'min_move_bps')
+  const conversions = configConversions(data,draft,t)
   const {lockedRoute,stopCap} = configLimits(data)
   const aboveLimit = stopCap !== null && form.stop_loss_bps > stopCap
   const canSave = !disabled && !!draft && canApplyConfig(data,form)
@@ -87,12 +88,18 @@ function Configuration({data,t,disabled,draft}) {
             aria-describedby={invalidLot ? 'order-lot-error' : undefined}
             aria-invalid={invalidLot || undefined} {...field('qty')}/>
         </div>
-        {numbers.map(([key,label,max,description]) => <label key={key}>{label}
-          <input type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
-            aria-describedby={description}
-            aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
-            {...field(key)}/>
-        </label>)}
+        {numbers.map(([key,label,max,description]) => {
+          const id = 'config-'+key
+          const hint = conversions[key] && id+'-converted'
+          return <div key={key}>
+            <label htmlFor={id}>{label}</label>
+            {hint && <small id={hint} className="config-value">{conversions[key]}</small>}
+            <input id={id} type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
+              aria-describedby={[description,hint].filter(Boolean).join(' ') || undefined}
+              aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
+              {...field(key)}/>
+          </div>
+        })}
         <button type="submit" disabled={!canSave}>{t('apply')}</button>
         <button type="button" disabled={!draft} onClick={() => desk.edit(current,null)}>{t('discard')}</button>
         {lockedRoute && form.route !== lockedRoute &&

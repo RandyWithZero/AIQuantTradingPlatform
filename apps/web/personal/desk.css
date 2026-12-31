@@ -37,6 +37,7 @@ h3 { font-size:16px }
 h2[id] { scroll-margin-top:28px }
 .desk { display:grid; grid-template-columns:minmax(0,1fr); gap:18px }
 .desk fieldset { grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)); align-items:end }
+.config-value { display:block; color:var(--accent); font-weight:600; font-variant-numeric:tabular-nums }
 .stack { display:flex; flex-direction:column; gap:16px; min-width:0 }
 #opening-rule { margin-bottom:14px }
 #opening-decision { margin-bottom:16px; padding:14px; border-left:3px solid var(--accent); background:#f2f7f7 }
