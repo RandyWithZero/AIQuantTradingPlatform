@@ -86,8 +86,10 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 #option-replay .event p { color:var(--accent); font-weight:700 }
 #option-replay time { display:block; font:13px var(--mono); color:var(--muted); margin:4px 0 }
 #option-replay dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px }
-#option-replay .marks,#option-replay .movement dl { grid-template-columns:repeat(3,minmax(0,1fr)) }
-#option-replay .marks { padding:10px; margin-top:8px; background:#f2f7f7; border-radius:6px }
+#option-replay .movement dl { grid-template-columns:repeat(3,minmax(0,1fr)) }
+#option-replay .marks { grid-template-columns:repeat(4,minmax(0,1fr)); padding:10px; margin:8px 0;
+  background:#f2f7f7; border-radius:6px }
+#option-replay table { border-bottom:1px solid var(--edge) }
 #option-replay dd { font:600 14px var(--mono) }
 #option-replay dt { font-size:13px; margin:4px 0 }
 #backtest form { margin:16px 0 }
@@ -122,6 +124,7 @@ footer { margin:20px 0 32px }
   h2[id] { scroll-margin-top:12px }
 }
 @media(max-width:880px) {
+  #option-replay .marks { grid-template-columns:repeat(2,minmax(0,1fr)) }
   #option-replay li { grid-template-columns:minmax(0,1fr) }
   #option-replay .sample-controls [role=group] { flex-wrap:wrap }
   #backtest form > fieldset { grid-template-columns:1fr }

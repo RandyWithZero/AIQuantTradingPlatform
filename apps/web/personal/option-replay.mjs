@@ -1,18 +1,36 @@
 // Adapted from #39 (6814f885), option_replay/history.mjs. Validate the whole
-// #38 report before selecting a market. Never derive balances or delivery.
+// #38 report and the personal service's stress points before selecting a market.
 const calls = ['POSITION','PENDING','CANCEL','EXERCISE']
 const puts = ['POSITION','PENDING','CANCEL','ASSIGNMENT','REVERSE',
   'ASSIGNMENT','OBSERVE','EXPIRY','LAPSE']
 const layout = [
-  ['US-C','USD',calls,1,100,100], ['US-P','USD',puts,3,37,75],
-  ['HK-C','HKD',calls,2,50,50], ['HK-P','HKD',puts,3,40,60],
+  ['US-C','USD',calls,1,100,100,1000], ['US-P','USD',puts,3,37,75,1200],
+  ['HK-C','HKD',calls,2,50,50,2000], ['HK-P','HKD',puts,3,40,60,1800],
 ]
 const fields = ['qty','remaining','cash_before_minor','cash_delta_minor','cash_minor',
   'shares_before','shares_delta','shares']
 const utc = at => typeof at === 'string' && Number.isFinite(Date.parse(at)) &&
   new Date(at).toISOString() === at
 
-function complete(contract,[id,currency,kinds,count,multiplier,delivery]) {
+function matchesStress({contract_id,currency,contracts,terms,events,status,stress}) {
+  if (stress?.contract_id !== contract_id || stress.currency !== currency || stress.status !== status ||
+      stress.contracts !== contracts || stress.multiplier !== terms.multiplier ||
+      stress.shares_per_contract !== terms.deliverable.qty || !Number.isSafeInteger(stress.net_shares) ||
+      !Array.isArray(stress.points) || stress.points.length !== 2) return false
+
+  // The checked history already includes premiums and reversals. Verify the
+  // service marks against its deltas without publishing calculated values.
+  const net = BigInt(events.at(-1).shares) - BigInt(events[0].shares_before)
+  const cash = BigInt(events.at(-1).cash_minor) - BigInt(events[0].cash_before_minor)
+  return BigInt(stress.net_shares) === net && [9n,11n].every((factor,i) => {
+    const point = stress.points[i]
+    return Number.isSafeInteger(point?.spot_minor) && Number.isSafeInteger(point.pnl_minor) &&
+      BigInt(point.spot_minor) * 10n === BigInt(terms.strike_minor) * factor &&
+      BigInt(point.pnl_minor) === cash + net * BigInt(point.spot_minor)
+  })
+}
+
+function complete(contract,[id,currency,kinds,count,multiplier,delivery,strike]) {
   const market = id.slice(0,2)
   const terms = contract?.terms
   if (contract?.contract_id !== id || contract.market !== market || contract.currency !== currency ||
@@ -21,7 +39,7 @@ function complete(contract,[id,currency,kinds,count,multiplier,delivery]) {
       contract.exercise_style !== 'EXPLICIT_ONLY' || contract.settlement !== 'SHARES_AT_STRIKE' ||
       terms?.right !== (kinds === calls ? 'CALL' : 'PUT') || terms.underlying !== market+'-S' ||
       terms.series !== (kinds === calls ? 'STANDARD' : 'ADJUSTED') ||
-      !Number.isSafeInteger(terms.strike_minor) || terms.strike_minor <= 0 || terms.strike_unit !== 'SHARE' ||
+      terms.strike_minor !== strike || terms.strike_unit !== 'SHARE' ||
       typeof terms.effective_date !== 'string' || !utc(terms.effective_date+'T00:00:00.000Z') ||
       !utc(terms.last_trade_at) || !utc(terms.expires_at) || terms.last_trade_at > terms.expires_at ||
       terms.multiplier !== multiplier || terms.deliverable?.contract_id !== terms.underlying ||
@@ -41,7 +59,7 @@ function complete(contract,[id,currency,kinds,count,multiplier,delivery]) {
       (previous ? row.at > previous.at && row.cash_before_minor === previous.cash_minor &&
         row.shares_before === previous.shares : row.qty === count) &&
       (!target || row.qty === previous.qty)
-  })
+  }) && matchesStress(contract)
 }
 
 export function readContracts(data) {

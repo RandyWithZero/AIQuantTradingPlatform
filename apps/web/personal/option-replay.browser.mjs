@@ -9,6 +9,7 @@ import {readState} from './state.mjs'
 function checkHistory(body) {
   const read = path => readFileSync(new URL('../../../'+path,import.meta.url),'utf8')
   const positions = JSON.parse(read('contracts/market-v2/examples.json'))
+  const {stress} = JSON.parse(read('fixtures/synthetic/option-lifecycle/expected.json'))
   const reference = read('tests/acceptance/simulator/markets/vega.tsv')
     .trimEnd().split('\n').slice(1).map(line => line.split('\t'))
   assert.equal(reference.length,26)
@@ -36,6 +37,21 @@ function checkHistory(body) {
     const rows = reference.filter(row => row[0] === id)
     assert.equal(rows.length,id.endsWith('-C') ? 4 : 9)
     assert.equal(c.events.length,rows.length)
+    assert.deepEqual(c.stress,{
+      contract_id:id,currency:c.currency,contracts:c.contracts,multiplier:c.terms.multiplier,
+      shares_per_contract:c.terms.deliverable.qty,status:'OPTIONS_DISABLED',
+      net_shares:Number(rows.at(-1)[10])-history.initial_shares,
+      points:stress[id].map(([spot_minor,pnl_minor]) => ({spot_minor,pnl_minor})),
+    })
+    for (const change of [
+      s => {s.status = 'ENABLED'}, s => {s.contracts++}, s => {s.multiplier++},
+      s => {s.shares_per_contract++}, s => {s.points.reverse()},
+      s => {s.points[1].pnl_minor = null}, s => {s.points[0].spot_minor = String(s.points[0].spot_minor)},
+    ]) {
+      const broken = structuredClone(body)
+      change(broken.contracts[index].stress)
+      assert.throws(() => readContracts(broken),/invalid replay/,id)
+    }
     for (const [i,row] of rows.entries()) {
       const [,currency,event_id,kind,target,at,dc,ds,left,cash,shares] = row
       assert.equal(currency,c.currency)
@@ -70,10 +86,19 @@ const label = (market,en) => market === 'US' ? (en ? 'US options' : '美国期�
 function expectedCard(item,en) {
   const direction = item.side === 'BUY' ? (en ? 'Buy · Call' : '买入 · 看涨') : (en ? 'Sell · Put' : '卖出 · 看跌')
   const trio = en ? ['Before','Change','After'] : ['变动前','变动','变动后']
+  const money = cents => (cents/100).toFixed(2).replace('-','−')
+  const headers = en ? ['Stock price vs. strike','Price per share ('+item.currency+')','Contract P&L ('+item.currency+')'] :
+    ['股价相对执行价','每股价格（'+item.currency+'）','合约损益（'+item.currency+'）']
   return {
     title:[label(item.market,en),item.contract_id,item.currency,direction].join(' · '),
-    terms:en ? ['Initial contracts','Premium multiplier','Shares per contract'] : ['初始张数','权利金乘数','每张交割股数'],
-    quantities:[item.contracts,item.terms.multiplier,item.terms.deliverable.qty].map(String),
+    terms:en ? ['Initial contracts','Premium multiplier','Shares per contract','Net shares delivered'] :
+      ['初始张数','权利金乘数','每张交割股数','交割净股数'],
+    quantities:[item.contracts,item.terms.multiplier,item.terms.deliverable.qty,item.stress.net_shares].map(String),
+    label:item.contract_id+' · '+(en ? 'Price stress scenarios' : '股价压力试算'),
+    headers,
+    points:item.stress.points.map(({spot_minor,pnl_minor},i) => ({
+      labels:headers,values:[i ? '+10%' : '−10%',money(spot_minor),money(pnl_minor)],
+    })),
     events:item.events.map(row => {
       const links = []
       if (row.reversed_by) links.push(en ? 'Reversed by '+row.reversed_by : '由 '+row.reversed_by+' 冲回')
@@ -95,10 +120,12 @@ async function checkPanel(page,panel,market,en,body) {
   assert.equal(await panel.locator('[aria-pressed=true]').textContent(),label(market,en))
   const title = en ? 'Option event replay · Read only' : '期权事件回放 · 只读'
   const hint = en ?
-    'Synthetic events only. Options trading disabled. Each contract starts separately. Cash in local cents, times in UTC. Excluded from simulator balances and strategy results.' :
-    '仅合成事件，期权交易禁用。各合约独立起算，现金以本币分列示，时间为 UTC。不计入模拟账户或策略绩效。'
+    'Synthetic events only. Options trading disabled. Each contract starts separately. Event cash in local cents, times in UTC. Stress scenarios revalue only the net shares delivered in the historical replay. Results are excluded from simulator balances and strategy P&L.' :
+    '仅合成事件，期权交易禁用。各合约独立起算，事件现金以本币分列示，时间为 UTC。压力试算仅重估历史交割净股，结果不计入模拟账户或策略盈亏。'
   assert.equal(await panel.locator('h2').textContent(),title)
   assert.equal(await panel.locator('.quiet').textContent(),hint)
+  assert.equal(await panel.locator('button').count(),3)
+  assert.equal(await panel.locator('form,input,select').count(),0)
   assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
   if (page.viewportSize().width === 1280) assert.ok(await panel.evaluate(node =>
     node.getBoundingClientRect().left === document.querySelector('#backtest').getBoundingClientRect().left))
@@ -112,12 +139,13 @@ async function checkPanel(page,panel,market,en,body) {
     const error = en ? 'Replay unavailable or invalid. Both markets cleared.' : '回放不可用或数据无效，已清除两市结果。'
     assert.ok(await alert.isVisible())
     assert.equal(await alert.textContent(),error)
-    assert.equal(await panel.locator('article,h3,li,dd,time,.event').count(),0)
+    assert.equal(await panel.locator('article,h3,li,dd,time,.event,table').count(),0)
     assert.equal(await panel.textContent(),[title,hint,en ? 'Load replay' : '读取回放',
       label('US',en),label('HK',en),error].join(''))
     return
   }
   assert.equal(await alert.count(),0)
+  assert.equal(await panel.locator('table').count(),2)
   const cards = await panel.locator('article').evaluateAll(nodes => {
     const texts = (parent,selector) => Array.from(parent.querySelectorAll(selector),node => {
       if (!node.checkVisibility({opacityProperty:true,visibilityProperty:true}) ||
@@ -126,6 +154,11 @@ async function checkPanel(page,panel,market,en,body) {
     })
     return nodes.map(card => ({
       title:texts(card,'h3')[0],terms:texts(card,'.marks dt'),quantities:texts(card,'.marks dd'),
+      label:card.querySelector('table').getAttribute('aria-label'),
+      headers:Array.from(card.querySelectorAll('th'),node => node.textContent),
+      points:Array.from(card.querySelectorAll('tbody tr'),row => ({
+        labels:Array.from(row.cells,cell => cell.dataset.label),values:texts(row,'td span'),
+      })),
       events:Array.from(card.querySelectorAll('li'),row => ({
         event:texts(row,'.event b,.event span').join(' '),links:texts(row,'.event p'),at:texts(row,'time')[0],
         units:texts(row,'.movement b'),fields:texts(row,'dt'),values:texts(row,'dd'),
@@ -133,6 +166,7 @@ async function checkPanel(page,panel,market,en,body) {
     }))
   })
   assert.deepEqual(cards,body.contracts.filter(c => c.market === market).map(c => expectedCard(c,en)))
+  if (market === 'US') assert.deepEqual(cards[0].points[1].values,['+10%','11.00','0.00'])
 }
 
 export async function exerciseOptionReplay(page,origin,market) {
@@ -140,10 +174,14 @@ export async function exerciseOptionReplay(page,origin,market) {
   const endpoint = origin+'/api/option-replay'
   const assets = new Set(['/','/app.js','/app.css'].map(path => origin+path))
   const faults = []
+  const writes = []
   let next = null
   let reads = 0
   let served = 0
   page.on('pageerror',error => faults.push(error.name))
+  page.on('request',request => {
+    if (request.method() !== 'GET') writes.push(request.method()+' '+request.url())
+  })
   await page.addInitScript(observePolling)
   await page.route('**/*',route => {
     const request = route.request()
@@ -213,7 +251,7 @@ export async function exerciseOptionReplay(page,origin,market) {
   // Only this phase substitutes responses. Each edit starts from the one
   // real report. Re-establish a visible pair before each failure.
   const index = id => body.contracts.findIndex(c => c.contract_id === id+'-P')
-  for (const [i,change] of [
+  const changes = [
     data => data.contracts[index(other)].events.splice(4,1),
     data => {data.contracts[index(market)].events[4].target = market+'-P/6'},
     data => {data.contracts[index(other)].events[3].reversed_by = market+'-P/5'},
@@ -228,12 +266,17 @@ export async function exerciseOptionReplay(page,origin,market) {
       assert.deepEqual([row.event_id,row.shares_delta],['HK-P/5',-120])
       row.shares_delta = -119
     },
+    data => {delete data.contracts[index(other)].stress},
+    data => {data.contracts[index(market)].stress.points.pop()},
+    data => {data.contracts[index(other)].stress.contract_id = market+'-P'},
+    data => {data.contracts[index(market)].stress.currency = other+'D'},
+    data => {data.contracts[index(other)].stress.net_shares++},
+    data => {data.contracts[index(market)].stress.points[0].spot_minor++},
+    data => {data.contracts[index(other)].stress.points[1].pnl_minor--},
+    data => {data.contracts[0].stress.points[1].pnl_minor = 1}, // US-C high is exactly zero.
     null,
-  ].entries()) {
-    if (i) {
-      await load({status:200,json:body},true)
-      await checkPanel(page,panel,market,false,body)
-    }
+  ]
+  for (const change of changes) {
     const json = change ? structuredClone(body) : {error:'OPTION_REPLAY_UNAVAILABLE'}
     if (change) change(json)
     await load({status:change ? 200 : 503,json},false)
@@ -246,6 +289,16 @@ export async function exerciseOptionReplay(page,origin,market) {
     await checkPanel(page,panel,other,false)
     await select(market,false)
     await checkPanel(page,panel,market,false)
+
+    await load({status:200,json:body},true)
+    await checkPanel(page,panel,market,false,body)
+    await language('en')
+    await checkPanel(page,panel,market,true,body)
+    await select(other,true)
+    await checkPanel(page,panel,other,true,body)
+    await select(market,true)
+    await language('zh-CN')
+    await checkPanel(page,panel,market,false,body)
   }
   const poll = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
   const response = await poll.response()
@@ -256,5 +309,7 @@ export async function exerciseOptionReplay(page,origin,market) {
   assert.equal(stats.extra,0)
   assert.equal(stats.reads,reads)
   assert.equal(served,1)
+  assert.equal(stats.fetches-stats.reads,1+2*changes.length)
+  assert.deepEqual(writes,[])
   assert.deepEqual(faults,[])
 }

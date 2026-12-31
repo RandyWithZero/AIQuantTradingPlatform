@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
-import {Panel} from './shell.jsx'
+import {Grid,Panel} from './shell.jsx'
+import {hundredths} from './state.mjs'
 import {loadReplay} from './option-replay.mjs'
 
 // Event detail adapted from #39 (6814f885). Keep the original contract and
@@ -38,7 +39,7 @@ function Step({row,t}) {
 }
 
 function Contract({item,t}) {
-  const {contract_id:id,terms} = item
+  const {contract_id:id,terms,stress} = item
   const market = item.market === 'US' ? t('usOptions') : t('hkOptions')
   const side = item.side === 'BUY' ? t('buy') : t('sell')
   const right = terms.right === 'CALL' ? t('call') : t('put')
@@ -48,7 +49,14 @@ function Contract({item,t}) {
       <div><dt>{t('initialContracts')}</dt><dd>{item.contracts}</dd></div>
       <div><dt>{t('premiumMultiplier')}</dt><dd>{terms.multiplier}</dd></div>
       <div><dt>{t('sharesPerContract')}</dt><dd>{terms.deliverable.qty}</dd></div>
+      <div><dt>{t('netDelivery')}</dt><dd>{stress.net_shares}</dd></div>
     </dl>
+    <Grid label={id+' · '+t('stressTest')}
+      headers={[t('vsStrike'),t('stressPrice').replace('{ccy}',item.currency),
+        t('contractPnl').replace('{ccy}',item.currency)]}
+      rows={stress.points.map((point,i) => [
+        i === 0 ? '−10%' : '+10%',hundredths(point.spot_minor),hundredths(point.pnl_minor),
+      ])}/>
     <ol>{item.events.map(row => <Step row={row} key={row.event_id} t={t}/>)}</ol>
   </article>
 }
