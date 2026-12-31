@@ -1790,16 +1790,23 @@ test('start requires the exact displayed fields, including legacy threshold pres
 test('a different receipt model cannot confirm start, completion or a resume stop',async () => {
   const initial = beforeStart('hold_only')
   const start = {action:'start',config:initial.config}
-  for (const status of ['RUNNING','COMPLETE','STOPPED']) {
-    const reply = {...beforeStart('offline'),status,allowed_actions:status === 'RUNNING' ? ['pause','stop'] : [],
+  for (const [status,allowed_actions,restoredActions] of [
+    ['RUNNING',['pause','stop'],['pause','stop']],
+    ['RUNNING',['pause','stop'],['pause']],
+    ['COMPLETE',['stop'],['stop']],
+    ['STOPPED',[],[]],
+  ]) {
+    const reply = {...beforeStart('offline'),status,allowed_actions,
       stop_reason:status === 'STOPPED' ? 'STOP_LOSS' : null}
     assert.equal(confirmed(reply,start),false)
     // Even a matching model on the recovery GET cannot acknowledge the original POST.
-    const restored = {...reply,config:initial.config}
+    const restored = {...reply,config:initial.config,allowed_actions:restoredActions}
+    const canStopBeforeHide = allowed_actions.includes('stop')
+    const canStopOnResume = restoredActions.includes('stop')
     const desk = controlSequence(initial,reply,reply,restored)
-    function checkMismatch(data) {
+    function checkMismatch(data,stopAllowed) {
       assert.equal(desk.latest.data,data)
-      assert.equal(desk.latest.stopAllowed,!!data && status === 'RUNNING')
+      assert.equal(desk.latest.stopAllowed,stopAllowed)
       assert.equal(desk.latest.action,'start')
       assert.equal(desk.latest.outcome,'unknown')
       assert.equal(desk.latest.reason,'CONFIG_CHANGED')
@@ -1808,17 +1815,17 @@ test('a different receipt model cannot confirm start, completion or a resume sto
     }
     await desk.update()
     await desk.update(start)
-    checkMismatch(reply)
+    checkMismatch(reply,canStopBeforeHide)
     await desk.update()
-    checkMismatch(reply)
+    checkMismatch(reply,canStopBeforeHide)
     desk.suspend()
-    checkMismatch(null)
+    checkMismatch(null,false)
     assert.deepEqual(desk.calls,['GET',start,'GET'])
     const read = desk.resume()
     assert.ok(desk.latest.busy)
-    checkMismatch(null)
+    checkMismatch(null,false)
     await read
-    checkMismatch(restored)
+    checkMismatch(restored,canStopOnResume)
     assert.deepEqual(desk.calls,['GET',start,'GET','GET'])
   }
 })
