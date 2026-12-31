@@ -36,6 +36,7 @@ function OpeningDecision({data,t}) {
 function Configuration({data,t,disabled,draft}) {
   const current = data.config
   const form = draft?.config ?? current
+  const legacyThreshold = !Object.hasOwn(form,'min_move_bps')
   const {lockedRoute,stopCap} = configLimits(data)
   const aboveLimit = stopCap !== null && form.stop_loss_bps > stopCap
   const canSave = !disabled && !!draft && canApplyConfig(data,form)
@@ -43,7 +44,9 @@ function Configuration({data,t,disabled,draft}) {
     desk.edit(current,key,value)
   }
   function field(key) {
-    return {name:key,value:form[key],onChange:event => {
+    // Display the engine default without adding a key to the saved settings or draft.
+    const displayed = key === 'min_move_bps' && legacyThreshold ? 0 : form[key]
+    return {name:key,value:displayed,onChange:event => {
       const value = event.target.value
       change(key,event.target.type === 'number' && value ? Number(value) : value)
     }}
@@ -53,10 +56,9 @@ function Configuration({data,t,disabled,draft}) {
   const numbers = [
     ['max_shares',t('positionLimit'),MAX_CONFIG_INTEGER],
     ['max_order_minor',t('orderCap')+' · '+currency[form.route],MAX_CONFIG_INTEGER],
-    ['stop_loss_bps',t('stopLoss'),stopCap ?? 10000],
+    ['stop_loss_bps',t('stopLoss'),stopCap ?? 10000,stopCap !== null ? 'stop-limit' : undefined],
+    ['min_move_bps',t('signalThreshold'),10000,legacyThreshold ? 'legacy-threshold' : undefined],
   ]
-  if (Object.hasOwn(current,'min_move_bps'))
-    numbers.push(['min_move_bps',t('signalThreshold'),10000])
   return <Panel id="strategy" title={t('settings')} icon="market">
     <p className="quiet" id="opening-rule">{t('openingRule')}</p>
     <div id="opening-decision">
@@ -85,9 +87,9 @@ function Configuration({data,t,disabled,draft}) {
             aria-describedby={invalidLot ? 'order-lot-error' : undefined}
             aria-invalid={invalidLot || undefined} {...field('qty')}/>
         </div>
-        {numbers.map(([key,label,max]) => <label key={key}>{label}
+        {numbers.map(([key,label,max,description]) => <label key={key}>{label}
           <input type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
-            aria-describedby={key === 'stop_loss_bps' && stopCap !== null ? 'stop-limit' : undefined}
+            aria-describedby={description}
             aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
             {...field(key)}/>
         </label>)}
@@ -96,6 +98,7 @@ function Configuration({data,t,disabled,draft}) {
         {lockedRoute && form.route !== lockedRoute &&
           <button type="button" onClick={() => change('route',lockedRoute)}>{t('restoreMarket')}</button>}
       </fieldset>
+      {legacyThreshold && <p id="legacy-threshold" className="quiet">{t('legacyThreshold')}</p>}
       {lockedRoute && <p id="market-lock" className="quiet">{t('marketLocked')} {lockedRoute}</p>}
       {stopCap !== null && <p id="stop-limit" className={aboveLimit ? 'position-warning' : 'quiet'} role="status">
         {aboveLimit && t('aboveLimit')+' '}{t('stopLimit')} {stopCap}

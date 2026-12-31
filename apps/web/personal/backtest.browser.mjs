@@ -129,6 +129,8 @@ export async function exerciseBacktest(page,origin,initial) {
   await page.getByRole('button',{name:'页面导航'}).click()
   await page.getByRole('link',{name:'离线回测'}).click()
   assert.deepEqual([initial.config.route,initial.config.qty,initial.config.min_move_bps],['US-S',10,0])
+  const hint = page.locator('#legacy-threshold')
+  assert.equal(await hint.count(),0) // Explicit zero is already saved.
   assert.equal(await table.count(),0)
   async function run(qty,threshold) {
     // Only a deliberate submit may reach the service. Hold that one request
@@ -201,15 +203,45 @@ export async function exerciseBacktest(page,origin,initial) {
   assert.deepEqual(await inputs(),['1','102','200','83'])
   assert.equal(await draft.inputValue(),'400')
   assert.equal(await signal.inputValue(),'91')
-  sample = structuredClone(sample)
-  delete sample.config.min_move_bps
-  const legacy = source.locator('strong')
-  await legacy.waitFor()
-  assert.match(await legacy.textContent(),/旧配置缺少涨幅阈值，使用默认值 0 基点。/)
-  assert.deepEqual(await inputs(),['1','102','200','83'])
+  const apply = page.getByRole('button',{name:/^(应用配置|Apply settings)$/})
+  const discard = page.getByRole('button',{name:/^(放弃修改，恢复已确认配置|Discard changes and restore confirmed settings)$/})
+  async function checkThreshold(en,edited) {
+    assert.ok(await signal.isEditable())
+    assert.equal(await signal.evaluate(node => node.labels[0].textContent),en ? 'Signal threshold (bps)' : '信号阈值（基点）')
+    assert.equal(await signal.inputValue(),edited ? '102' : '0')
+    assert.equal(await signal.getAttribute('aria-describedby'),edited ? null : 'legacy-threshold')
+    assert.equal(await hint.count(),edited ? 0 : 1)
+    const message = en ? 'Threshold missing in older settings. Using the default of 0 bps.' : '旧配置缺少涨幅阈值，使用默认值 0 基点。'
+    if (!edited) {
+      assert.ok(await hint.isVisible())
+      assert.equal(await hint.textContent(),message)
+    }
+    assert.ok((await source.locator('strong').textContent()).includes(message))
+    assert.equal(await apply.isEnabled(),edited)
+    assert.equal(await discard.isEnabled(),edited)
+    assert.equal(await page.locator('.actions .primary').isEnabled(),!edited)
+    await checkLocal()
+  }
+  for (const route of ['HK-S','US-S']) {
+    sample = structuredClone(route === 'HK-S' ? sample : initial)
+    delete sample.config.min_move_bps
+    await source.filter({hasText:route}).locator('strong').waitFor()
+    assert.equal(await page.locator('select[name=route]').inputValue(),route)
+    await checkThreshold(false,false)
+    await language('en')
+    await checkThreshold(true,false)
+    if (route === 'HK-S') {
+      assert.deepEqual(await inputs(),['1','102','200','83'])
+      await copyOnly(true,['1','102','200','0'])
+    }
+    await signal.fill('102')
+    await checkThreshold(true,true)
+    await language('zh-CN')
+    await checkThreshold(false,true)
+    await discard.click()
+    await checkThreshold(false,false)
+  }
   await language('en')
-  assert.ok((await legacy.textContent()).includes('Threshold missing in older settings. Using the default of 0 bps.'))
-  await copyOnly(true,['1','102','200','0'])
   sample = {...initial,status:'REVIEW',allowed_actions:[]}
   await page.locator('.state strong').filter({hasText:'Reconciliation required'}).waitFor()
   assert.equal(await source.textContent(),'Waiting for verified settings')

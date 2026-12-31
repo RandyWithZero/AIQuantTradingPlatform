@@ -803,6 +803,52 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
       config:{...data.config,min_move_bps:101}}
   }
 
+  test(route+' keeps seven saved fields until the legacy threshold is explicitly edited',async () => {
+    const initial = decided()
+    delete initial.config.min_move_bps
+    initial.first_frame.min_move_bps = 0
+    const base = {...initial.config}
+    assert.equal(Object.keys(base).length,7)
+    const start = controlSequence(initial,{...initial,status:'RUNNING',allowed_actions:['pause','stop']})
+    await start.update()
+    assert.equal(confirmedInputs(start.latest).inputs.min_move_bps,0)
+    assert.equal(start.latest.draft,null)
+    assert.deepEqual(start.calls,['GET'])
+    await start.update({action:'start',config:start.latest.data.config})
+    assert.deepEqual(start.calls,['GET',{action:'start',config:base}])
+    assert.equal(start.latest.outcome,'confirmed')
+
+    const config = {...base,min_move_bps:102}
+    const save = {action:'configure',base_config:base,config}
+    const zero = {...base,min_move_bps:0}
+    for (const receipt of [base,zero,config]) {
+      const desk = controlSequence(initial,{...initial,config:receipt})
+      await desk.update()
+      desk.edit(initial.config,'min_move_bps',102)
+      assert.deepEqual(desk.latest.draft,save)
+      desk.edit(initial.config,null)
+      assert.equal(desk.latest.draft,null)
+      assert.deepEqual(desk.latest.data.config,base)
+      assert.deepEqual(desk.calls,['GET'])
+      desk.edit(initial.config,'min_move_bps',102)
+      await desk.update(desk.latest.draft)
+      assert.deepEqual(desk.calls,['GET',save])
+      assert.equal(desk.latest.outcome,receipt === config ? 'confirmed' : 'unknown')
+      assert.equal(desk.latest.data.first_frame.min_move_bps,0)
+    }
+
+    // An explicit zero from another editor changes the baseline even though both display 0.
+    const stale = controlSequence(initial,{...initial,config:zero})
+    await stale.update()
+    stale.edit(initial.config,'min_move_bps',102)
+    const old = stale.latest.draft
+    await stale.update()
+    checkDraftLost(stale.latest)
+    await stale.update(old)
+    assert.equal(stale.latest.outcome,'conflict')
+    assert.deepEqual(stale.calls,['GET','GET'])
+  })
+
   test(route+' saves just the model, preserving the actual first decision on reopen',async () => {
     const initial = decided()
     const changed = structuredClone(initial)
