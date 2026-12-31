@@ -308,23 +308,73 @@ function declinedExit() {
   return denied
 }
 
-test('an exit requires explicit permission, a current decision and whole market lots',() => {
+test('an exit requires explicit permission, a current decision and whole market lots',async () => {
   const data = pausedExit()
   for (const patch of [{allowed_actions:['stop']},{exit_id:''},{quotes:[]},{status:'RUNNING'},
     {status:'STOPPED'},{status:'COMPLETE'},{status:'REVIEW'}])
     assert.equal(permitted({...data,...patch},'exit'),false)
   data.config.route = 'HK-S'
   assert.equal(permitted(data,'exit'),false)
-  data.quotes = [{route:'HK-S',at:'2026-03-09T05:00:00.000Z',price_minor:2000}]
-  data.accounts[1].shares = 200
-  assert.equal(exitProblem(data,99),'QUANTITY_INVALID')
-  assert.equal(exitProblem(data,300),'INSUFFICIENT_SHARES')
-  assert.equal(exitProblem(data,100),'MISSING_FEES') // USD cannot stand in for HKD.
-  data.metrics.push({...data.metrics[0],currency:'HKD'})
-  assert.equal(exitProblem(data,100),null)
-  assert.equal(exitProblem(data,200),null)
-  data.accounts[1].reserved_shares = 100
-  assert.equal(permitted(data,'exit'),false)
+  const hk = readState(pausedExit(hkBought()))
+  assert.equal(exitProblem(hk,99),'QUANTITY_INVALID')
+  assert.equal(exitProblem(hk,300),'INSUFFICIENT_SHARES')
+  assert.equal(exitProblem({...hk,metrics:data.metrics},100),'MISSING_FEES') // USD cannot stand in for HKD.
+  assert.equal(exitProblem(hk,100),null)
+  assert.equal(exitProblem(hk,200),null)
+
+  const first = {...sell,qty:100}
+  const sale = {order_id:'two',strategy:'demo',side:'SELL',route:'HK-S',currency:'HKD',
+    at:'2026-03-09T05:00:01.000Z',qty:100,price_minor:2030}
+  // Isolate the reservation guard before adding REVIEW and the outstanding order.
+  const frozen = structuredClone(hk)
+  frozen.accounts[1].reserved_shares = 100
+  const review = structuredClone(frozen)
+  Object.assign(review,{status:'REVIEW',allowed_actions:[],exit_id:null})
+  review.orders.push({...sale,exit_id:first.exit_id,status:'ATTEMPTED',reason:null})
+  const pending = controlSequence(frozen,review)
+  for (const frame of [frozen,review]) {
+    await pending.update()
+    const current = pending.latest.data
+    assert.equal(current,frame)
+    assert.equal(permitted(current,'exit'),false)
+    assert.deepEqual(current.fills,hk.fills)
+    for (const t of [zh,en])
+      assert.deepEqual(accountView(current.accounts[1],current,t).fields.slice(2,4).map(([,v]) => v),[200,100])
+    await pending.update(first)
+  }
+  assert.deepEqual(pending.calls,['GET','GET'])
+
+  const reduced = structuredClone(hk)
+  reduced.orders.push({...sale,exit_id:first.exit_id,status:'FILLED',reason:null})
+  reduced.fills.push({...sale,execution_id:'second-fill',fee_minor:100})
+  reduced.quotes.push({route:'HK-S',at:sale.at,price_minor:2040})
+  Object.assign(reduced.accounts[1],{cash_minor:802800,shares:100})
+  Object.assign(reduced.metrics[0],{realized_minor:2850,fees_minor:200,net_minor:6800,return_bps:68})
+  reduced.exit_id = 'second'
+  const flat = structuredClone(reduced)
+  const last = {...sale,order_id:'three',at:'2026-03-09T05:00:02.000Z',price_minor:1970}
+  flat.orders.push({...last,exit_id:'second',status:'FILLED',reason:null})
+  flat.fills.push({...last,execution_id:'third-fill',fee_minor:100})
+  flat.quotes.push({route:'HK-S',at:last.at,price_minor:1980})
+  Object.assign(flat.accounts[1],{cash_minor:999700,shares:0})
+  Object.assign(flat.metrics[0],{realized_minor:-300,net_minor:-300,return_bps:-3,fees_minor:300,
+    win_rate_bps:0,closed_trades:1,max_drawdown_bps:71})
+  flat.exit_id = 'third'
+  const desk = controlSequence(hk,reduced,flat)
+  await desk.update()
+  await desk.update(first)
+  assert.equal(desk.latest.outcome,'filled')
+  const rest = desk.latest.data
+  assert.deepEqual([rest.exit_id,rest.accounts[1].shares,rest.accounts[1].reserved_shares],['second',100,0])
+  assert.equal(exitProblem(rest,100),null)
+  assert.equal(exitProblem(rest,200),'INSUFFICIENT_SHARES')
+  await desk.update(first)
+  assert.deepEqual(desk.calls,['GET',first])
+  const second = {...first,exit_id:rest.exit_id}
+  await desk.update(second)
+  assert.deepEqual(desk.calls,['GET',first,second])
+  assert.equal(desk.latest.outcome,'filled')
+  assert.equal(exitProblem(desk.latest.data,100),'NO_POSITION')
 })
 
 test('sell once per explicit paused decision, partial then flat, no sample then zero wins',async () => {
