@@ -110,6 +110,10 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_first_frame.py
 
 两种服务均等就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。下方 pytest 回环专项自行管理服务，勿预先启动。
 
+保存向 `POST /api/control` 发送 `{"action":"configure","base_config":…,"config":…}`。看见已确认配置后首次编辑时，固定整份原值为 `base_config`，`config` 是拟保存的整份新值。旧库七字段原值按读取结果传递，缺阈值与显式零不同。轮询或刷新不得给旧草稿换基线。
+
+服务端在同一写事务中先核权限，再按启动相同规则逐键逐值比对原值，匹配后仍须通过原市场与止损限制。旧页面缺基线、非法基线或无权保存返回 `400 CONTROL_DENIED`。原值已变返回 `409 CONFIG_CHANGED`，不覆盖配置、不改变状态或账本。重新读取、核实并重新编辑后才能另行保存，不重发旧草稿。
+
 启动和继续均向 `POST /api/control` 发送 `{"action":"start","config":…}`。`config` 必须逐字段复制点击时页面展示的已确认配置（上方八字段示例，旧库七字段按原样传递），不得代入草稿或较新的内部快照。服务端在同一写事务内核权限、配置键集及值，再按原止损规则恢复。启动不会保存传入配置。
 
 - 成功回包的配置必须与请求一致。若直接触发 `STOP_LOSS`，仍按停机处理。
@@ -136,7 +140,7 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 
 ## 调用与验收
 
-- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制请求中 pause、stop 只传 action，start、configure 另传 config，exit 另传 exit_id 和 qty。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
+- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制请求中 pause、stop 只传 action，start 另传 config，configure 另传 base_config 和 config，exit 另传 exit_id 和 qty。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
 - [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
 - 两个成功快照均在 `accounts[]` 分列总现金 `cash_minor`、其中预留 `reserved_minor` 和股数 `shares`。未决保留原预留，不重复扣减现金。持仓后遇 `INVALID_QUOTE`，`valuation_invalid=true` 与 REVIEW 同笔保存。`metrics[]` 的 `net_minor`、`return_bps`、`max_drawdown_bps` 均为 `null`，已付 `fees_minor` 保留。零值仍为数值 0。只展示 `quotes[]` 中截至原 `at` 的已核报价，不用日志时间生成 MARK，不推进游标。重启不恢复旧估值。
 - 对没有失效标记的旧版库，持仓且处于 REVIEW 时保守地将估值视为未知。旧 STOPPED 仅在留存日志可辨认时回填停机原因。新记录独立保存原因和失效标记。
