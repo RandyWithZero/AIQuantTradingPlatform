@@ -133,6 +133,13 @@ export function validConfig(config) {
     positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
 }
 
+// Start binds the exact saved fields. A missing legacy threshold differs from explicit zero.
+export function sameConfig(saved,expected) {
+  return validConfig(saved) && validConfig(expected) &&
+    Object.keys(saved).length === Object.keys(expected).length &&
+    Object.keys(saved).every(key => Object.hasOwn(expected,key) && expected[key] === saved[key])
+}
+
 // These limits follow the last accepted snapshot, even after a full exit.
 export function configLimits(data) {
   return {
@@ -271,7 +278,8 @@ export function permitted(data,action) {
 export function confirmed(data,command) {
   switch (command.action) {
     case 'stop': return stopReason(data) === 'STOP' && data.allowed_actions.length === 0
-    case 'start': return data.status === 'RUNNING' || data.status === 'COMPLETE'
+    case 'start': return (data.status === 'RUNNING' || data.status === 'COMPLETE') &&
+      sameConfig(data.config,command.config)
     case 'pause': return data.status === 'PAUSED'
     case 'configure': return data.status === 'PAUSED' &&
       Object.entries(command.config).every(([key,value]) => data.config[key] === value)
