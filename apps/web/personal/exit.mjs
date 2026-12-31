@@ -1,4 +1,4 @@
-import {currency,permitted} from './state.mjs'
+import {currency,feesMatch,permitted} from './state.mjs'
 
 function account(data) {
   return data.accounts.find(a => a.currency === currency[data.config.route])
@@ -31,7 +31,9 @@ export function exitProblem(data,qty) {
   if (!Number.isSafeInteger(qty) || qty <= 0 || qty > 999999999 || (data.config.route === 'HK-S' && qty % 100))
     return 'QUANTITY_INVALID'
   if (qty > shares) return 'INSUFFICIENT_SHARES'
-  return fees(data) === undefined ? 'MISSING_FEES' : null
+  const fees_minor = fees(data)
+  if (fees_minor === undefined) return 'MISSING_FEES'
+  return feesMatch({fees_minor,fills:data.fills.filter(f => inBook(data,f))}) ? null : 'FEE_MISMATCH'
 }
 
 export function exitWarning(exitPending,outcome,t) {
@@ -54,6 +56,7 @@ export function exitNotice({action,outcome,exitPending,exitCheck},t) {
 export function reasonLabel(code,t) {
   switch (code) {
     case 'MISSING_FEES': return t('feesUnknown')
+    case 'FEE_MISMATCH': return t('feeMismatch')
     case 'UNAVAILABLE': return t('pauseToSell')
     case 'QUANTITY_INVALID': return t('wholeShares')
     case 'NO_POSITION': return t('noPosition')
@@ -75,11 +78,6 @@ export function orderLabel(status,t) {
     case 'CONFIRMED': return t('awaitingBooking')
     default: return t('unknown')
   }
-}
-
-function feesMatch(book) {
-  return book.fees_minor !== undefined &&
-    book.fills.reduce((sum,f) => sum + BigInt(f.fee_minor),0n) === BigInt(book.fees_minor)
 }
 
 // readState checks execution IDs for uniqueness and binds a filled SELL to exactly one fill.

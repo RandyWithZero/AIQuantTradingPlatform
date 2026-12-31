@@ -209,6 +209,21 @@ function validFirstFrame(data) {
   return !first || matches(first)
 }
 
+const bookKey = row => JSON.stringify([row.strategy,row.currency])
+
+export function feesMatch({fees_minor,fills}) {
+  return fees_minor !== undefined &&
+    fills.reduce((sum,f) => sum + BigInt(f.fee_minor),0n) === BigInt(fees_minor)
+}
+
+export class FeeMismatch extends Error {
+  constructor(data) {
+    super('unmatched fees')
+    // Only after scope and structural validation. Never retain the faulty ledger.
+    this.canStop = permitted(data,'stop')
+  }
+}
+
 export function readState(data) {
   if (!data || data.environment !== 'SIMULATOR' || data.account_id !== 'A' ||
       data.live_enabled !== false || data.allow_options !== false ||
@@ -233,7 +248,7 @@ export function readState(data) {
       !rows(fills,f => f.execution_id) || !fills.every(f => transaction(f) &&
         (f.side === undefined || f.side === 'BUY' || f.side === 'SELL') &&
         name(f.execution_id) && natural(f.fee_minor)) ||
-      !rows(metrics,m => JSON.stringify([m.strategy,m.currency])) ||
+      !rows(metrics,bookKey) ||
       !metrics.every(m => local(m) && name(m.strategy) && natural(m.fees_minor) &&
         integer(m.realized_minor) && natural(m.closed_trades) &&
         (m.closed_trades === 0 ? m.win_rate_bps === null : natural(m.win_rate_bps) && m.win_rate_bps <= 10000) &&
@@ -264,6 +279,13 @@ export function readState(data) {
   if (accounts.some(a => BigInt(a.shares) !== netShares[a.currency])) throw new Error('unmatched shares')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
+  const books = new Map(metrics.map(m => [bookKey(m),{fees_minor:m.fees_minor,fills:[]}]))
+  for (const fill of fills) {
+    const book = books.get(bookKey(fill))
+    if (!book) throw new FeeMismatch(data)
+    book.fills.push(fill)
+  }
+  for (const book of books.values()) if (!feesMatch(book)) throw new FeeMismatch(data)
   return data
 }
 

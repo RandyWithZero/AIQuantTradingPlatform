@@ -132,7 +132,7 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,draft,draftLost,t,source}) {
+function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPending,exitUsed,exitCheck,draft,draftLost,t,source}) {
   const dirty = !!draft
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
@@ -144,7 +144,7 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
   const receipt = controlNotice({action,outcome,reason},t)
   const readFailure = readNotice(readError,t)
   const run = key => desk.update({action:key})
-  const can = key => permitted(data,key) && (!exitPending || key === 'stop') &&
+  const can = key => (key === 'stop' ? stopAllowed : permitted(data,key)) && (!exitPending || key === 'stop') &&
     (!pending || (key === 'stop' && action !== 'stop'))
   const canPause = can('pause')
   return <>

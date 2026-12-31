@@ -169,6 +169,7 @@ export const messages = {
   saleReceiptMissing:['No valid sale receipt received','未收到有效卖出回执'],
   checkedExit:['Reconciled original exit ID','已核对原退出号'],
   feesUnknown:['Cumulative fees unavailable','缺少累计费用'],
+  feeMismatch:['Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.','累计费用与已入账成交不符，当前无法减仓。请刷新核实。'],
   pauseToSell:['Pause with a valid quote and no pending orders to sell.',
     '须先暂停，有有效报价且无未决订单时方可减仓。'],
   wholeShares:['Use whole shares, in lots of 100 for Hong Kong.','请输入正整数股，港股须为 100 股的整数倍。'],

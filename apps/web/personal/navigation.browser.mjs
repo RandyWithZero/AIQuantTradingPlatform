@@ -46,15 +46,15 @@ function pausedPurchase() {
       min_move_bps:101,reference_minor:990,action:'BUY'},
     orders:[{...buy,side:'BUY',status:'FILLED',reason:null}],
     fills:[{...buy,execution_id:'nav-fill',fee_minor:100}],
-    // Display-only rows exercise repeated strategy / currency keys across distinct pairs.
+    // Only demo/USD has a booked fill. Other display pairs have no fees.
     metrics:[
       {strategy:'demo',currency:'USD',net_minor:-100,fees_minor:100,return_bps:-1,
         win_rate_bps:null,max_drawdown_bps:1,realized_minor:0,closed_trades:0},
-      {strategy:'demo',currency:'HKD',net_minor:6800,fees_minor:200,return_bps:68,
+      {strategy:'demo',currency:'HKD',net_minor:6800,fees_minor:0,return_bps:68,
         win_rate_bps:null,max_drawdown_bps:1,realized_minor:2850,closed_trades:0},
-      {strategy:'rounded',currency:'USD',net_minor:-8,fees_minor:200,return_bps:0,
+      {strategy:'rounded',currency:'USD',net_minor:-8,fees_minor:0,return_bps:0,
         win_rate_bps:null,max_drawdown_bps:1,realized_minor:-68,closed_trades:0},
-      {strategy:'flat',currency:'HKD',net_minor:0,fees_minor:100,return_bps:0,
+      {strategy:'flat',currency:'HKD',net_minor:0,fees_minor:0,return_bps:0,
         win_rate_bps:0,max_drawdown_bps:1,realized_minor:0,closed_trades:1},
     ],
     logs:logCases.map(([code],i) => ({code,at:new Date(Date.UTC(2026,2,9,15,0,i,123)).toISOString()})),
@@ -90,9 +90,9 @@ async function checkPerformance(page,en,invalid = false) {
   const unknown = en ? 'Unknown' : '未知'
   const expected = [
     ['demo','USD','−1.00 '+loss,'−0.01% '+loss,'1.00','—','0.01%','0.00','0'],
-    ['demo','HKD','68.00 '+gain,'0.68% '+gain,'2.00','—','0.01%','28.50','0'],
-    ['rounded','USD','−0.08 '+loss,'0.00% '+flat,'2.00','—','0.01%','−0.68','0'],
-    ['flat','HKD','0.00 '+flat,'0.00% '+flat,'1.00','0.00%','0.01%','0.00','1'],
+    ['demo','HKD','68.00 '+gain,'0.68% '+gain,'0.00','—','0.01%','28.50','0'],
+    ['rounded','USD','−0.08 '+loss,'0.00% '+flat,'0.00','—','0.01%','−0.68','0'],
+    ['flat','HKD','0.00 '+flat,'0.00% '+flat,'0.00','0.00%','0.01%','0.00','1'],
   ]
   assert.equal(await rows.count(),expected.length)
   for (const [i,row] of expected.entries()) {
