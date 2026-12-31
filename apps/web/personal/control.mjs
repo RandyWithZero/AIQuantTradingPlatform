@@ -13,7 +13,7 @@ export function controlNotice({action,outcome,reason},t) {
     rejected:t('rejectedSale')+' · '+reasonLabel(reason,t),
     halted:action === 'exit' ? t('priorityStop') : t('resumeStop'),
     denied:t('requestFailed'),
-    conflict:t('startConflict'),
+    conflict:action === 'configure' ? t('saveConflict') : t('startConflict'),
     unknown:action === 'start' && reason === 'CONFIG_CHANGED' ? t('startMismatch') : t('outcomeUnknown'),
     scope:t('scope'),
   }
@@ -37,7 +37,7 @@ export async function request(command,signal) {
 }
 
 export async function readResponse(command,response) {
-  if (command?.action === 'start' && response.status === 409 &&
+  if (['start','configure'].includes(command?.action) && response.status === 409 &&
       (await response.json())?.error === 'CONFIG_CHANGED') throw new Error('conflict')
   if (response.status !== 200) throw new Error([400,403,409,422].includes(response.status) ? 'denied' : 'unknown')
   return response.json()
@@ -46,6 +46,8 @@ export async function readResponse(command,response) {
 // At most one current read. A newer action supersedes a poll; no action is retried.
 export function controller(send,paint) {
   let data = null
+  let draft = null
+  let draftLost = false
   let readError = null
   let ticket = null
   let action = null
@@ -55,8 +57,22 @@ export function controller(send,paint) {
   let exitCheck = null
   const submitted = new Set()
   let visible = true
-  const render = () => paint({data,readError,action,outcome,reason,exitCheck,busy:!!ticket,
+  const render = () => paint({data,draft,draftLost,readError,action,outcome,reason,exitCheck,busy:!!ticket,
     exitPending:!!unresolved,exitUsed:submitted.has(data?.exit_id)})
+
+  // Capture the displayed fields once. A poll may invalidate an edit, never rebase it.
+  function edit(shown,key,value) {
+    if (!permitted(data,'configure') || unresolved || outcome === 'pending') return
+    if (!sameConfig(shown,data.config)) return
+    draftLost = false
+    if (key === null) draft = null
+    else {
+      const base_config = draft?.base_config ?? {...shown}
+      const config = {...(draft?.config ?? base_config),[key]:value}
+      draft = sameConfig(config,base_config) ? null : {action:'configure',base_config,config}
+    }
+    render()
+  }
   // A poll retires snapshot-specific notices, never decides an earlier POST.
   function clearCompletedReceipt() {
     if (['confirmed','halted','filled','rejected'].includes(outcome)) action = outcome = reason = null
@@ -65,20 +81,24 @@ export function controller(send,paint) {
     if (!visible) return
     if (command) {
       if (!permitted(data,command.action)) return
-      if (command.action === 'configure' && !canApplyConfig(data,command.config)) return
       if (ticket && action && outcome === 'pending' &&
           (command.action !== 'stop' || action === 'stop')) return
       if (unresolved && command.action !== 'stop') return
-      if (command.action === 'start') {
+      if (command.action === 'start' || command.action === 'configure') {
+        const saving = command.action === 'configure'
+        const expected = saving ? command.base_config : command.config
         // Never substitute a newer poll for the settings on the clicked render.
-        if (!sameConfig(data.config,command.config)) {
-          action = 'start'
+        if (!sameConfig(data.config,expected)) {
+          action = command.action
           outcome = 'conflict'
           reason = null
+          draftLost = false
           render()
           return
         }
-        command = {action:'start',config:{...command.config}}
+        if (saving && !canApplyConfig(data,command.config)) return
+        command = saving ? {action:'configure',base_config:{...expected},config:{...command.config}} :
+          {action:'start',config:{...expected}}
       }
       if (command.action === 'exit') {
         const {exit_id,qty} = command
@@ -108,6 +128,10 @@ export function controller(send,paint) {
       // nor different evidence under the same ID inherits an earlier check.
       if (exitCheck && JSON.stringify(data) !== JSON.stringify(next)) exitCheck = null
       data = next
+      if (draft && !sameConfig(data.config,draft.base_config)) {
+        draft = null
+        draftLost = !command
+      }
       const result = unresolved && exitResult(data,unresolved)
       if (result) {
         // A later snapshot can settle the sale without acknowledging its POST
@@ -128,6 +152,8 @@ export function controller(send,paint) {
     } catch (error) {
       if (ticket !== current) return
       data = null
+      draft = null
+      draftLost = false
       exitCheck = null
       const failure = error?.message === 'denied' ? 'denied' :
         error?.message === 'scope' ? 'scope' : 'unknown'
@@ -137,7 +163,7 @@ export function controller(send,paint) {
         return
       }
       if (command.action === 'exit' && failure === 'denied') unresolved = null
-      outcome = command.action === 'start' && error?.message === 'conflict' ? 'conflict' : failure
+      outcome = ['start','configure'].includes(command.action) && error?.message === 'conflict' ? 'conflict' : failure
     } finally {
       clearTimeout(timeout)
       if (ticket === current) {
@@ -149,7 +175,8 @@ export function controller(send,paint) {
   function suspend() {
     visible = false
     ticket?.abort()
-    ticket = data = null
+    ticket = data = draft = null
+    draftLost = false
     readError = null
     exitCheck = null
     reason = null
@@ -157,5 +184,5 @@ export function controller(send,paint) {
     else if (action === 'exit' && !unresolved) action = outcome = null
     render()
   }
-  return {update,suspend,resume() { visible = true; return update() }}
+  return {edit,update,suspend,resume() { visible = true; return update() }}
 }

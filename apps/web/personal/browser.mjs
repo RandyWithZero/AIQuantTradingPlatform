@@ -16,6 +16,7 @@ import {exerciseStrategyReplay} from './strategy-replay.browser.mjs'
 const [route,reason,argument] = process.argv.slice(2)
 const offline = route === 'BACKTEST'
 const startConflict = route === 'START_CONFLICT'
+const saveConflict = route === 'SAVE_CONFLICT'
 const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
 const reports = route === 'BROKER_REPORTS' || synthetic
 const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
@@ -31,7 +32,10 @@ const hold = reason === 'HOLD' || reason === 'HOLD_ONLY'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
 else if (offline || reports || navigation || replay || startConflict) assert.equal(process.argv.length,3)
-else if (strategy) {
+else if (saveConflict) {
+  assert.equal(process.argv.length,4)
+  assert.ok(['POLLED','STALE'].includes(reason))
+} else if (strategy) {
   assert.equal(process.argv.length,5)
   assert.ok(['US-S','HK-S'].includes(route) && ['FILLED','HOLD','HOLD_ONLY','REJECTED'].includes(argument))
 } else if (exitReopen) {
@@ -419,25 +423,17 @@ async function checkDelayedReopen(page,data,reads) {
   }
 }
 
-// B uses the ordinary 200-only driver. A has its own context, the same service,
-// and exactly one control request, whose response must be a real conflict.
-async function checkStartConflict(b,initial,press) {
-  assert.equal(initial.config.model,'offline')
-  assert.deepEqual(initial.allowed_actions,['configure','start','stop'])
-  const model = 'select[name="model"]'
-  async function saveModel(before,value) {
-    const next = await press('应用配置')
-    const {logs,...state} = next
-    const {logs:previous,...prior} = before
-    assert.deepEqual(state,{...prior,config:{...prior.config,model:value}})
-    assert.deepEqual(logs.slice(0,-1),previous)
-    assert.equal(logs.at(-1)?.code,'CONFIGURE')
-    return next
-  }
-  await b.locator(model).selectOption('hold_only')
-  const held = await saveModel(initial,'hold_only')
-  await b.locator('.actions .primary:enabled').waitFor()
+function checkSaved(before,next,config) {
+  const {logs,...state} = next
+  const {logs:previous,...prior} = before
+  assert.deepEqual(state,{...prior,config})
+  assert.deepEqual(logs.slice(0,-1),previous)
+  assert.equal(logs.at(-1)?.code,'CONFIGURE')
+  return next
+}
 
+// B uses the ordinary 200-only driver. A has its own context on the same service.
+async function openEditor() {
   const a = await browser.newPage({viewport:{width:1280,height:900}})
   a.setDefaultTimeout(18000)
   const reads = [], writes = [], faults = []
@@ -455,13 +451,24 @@ async function checkStartConflict(b,initial,press) {
   }
   await a.goto(origin)
   await a.locator('.state strong').filter({hasText:'已暂停'}).waitFor()
+  return {a,reads,writes,faults,checkRead}
+}
+
+async function checkStartConflict(b,initial,press) {
+  assert.equal(initial.config.model,'offline')
+  assert.deepEqual(initial.allowed_actions,['configure','start','stop'])
+  const model = 'select[name="model"]'
+  await b.locator(model).selectOption('hold_only')
+  const held = checkSaved(initial,await press('应用配置'),{...initial.config,model:'hold_only'})
+  await b.locator('.actions .primary:enabled').waitFor()
+  const {a,reads,writes,faults,checkRead} = await openEditor()
   assert.equal(await a.locator(model).inputValue(),'hold_only')
   await b.locator(model).selectOption('offline') // only a draft until A's next scheduled read
   const anchor = await a.waitForRequest(isStateRead)
   await checkRead(anchor,held)
   const count = reads.indexOf(anchor)+1
   assert.ok(count > 0)
-  const saved = await saveModel(held,'offline')
+  const saved = checkSaved(held,await press('应用配置'),{...held.config,model:'offline'})
 
   // Check the read counter and activate the actual button in one browser task.
   // Even an in-flight poll after the anchor invalidates this one-shot window.
@@ -500,19 +507,7 @@ async function checkStartConflict(b,initial,press) {
   await a.locator('button[lang="en"]').click()
   await checkNotice(true)
 
-  // Identify the explicit refresh by its page-side ordinal, not a nearby timer response.
-  const index = await a.getByRole('button',{name:'Refresh',exact:true}).evaluate(button => {
-    const stats = window.navReads
-    const before = stats.reads
-    stats.armed = true
-    button.click()
-    if (stats.extra !== 1 || stats.reads !== before+1) throw Error('Missing explicit refresh')
-    return before
-  })
-  const refresh = reads[index] ?? await a.waitForRequest(isStateRead)
-  assert.equal(reads[index],refresh)
-  await checkRead(refresh,saved)
-  await a.locator('.state strong').filter({hasText:'SIMULATOR / A · Paused'}).waitFor()
+  await refreshEditor(a,reads,checkRead,saved)
   assert.equal(await a.locator(model).inputValue(),'offline')
   await checkNotice(true)
   await a.locator('button[lang="zh-CN"]').click()
@@ -525,6 +520,112 @@ async function checkStartConflict(b,initial,press) {
   assert.equal(writes.length,1)
   assert.deepEqual(faults,[])
   return saved
+}
+
+async function refreshEditor(a,reads,checkRead,saved) {
+  // Identify the explicit refresh by its page-side ordinal, not a nearby timer response.
+  const index = await a.getByRole('button',{name:'Refresh',exact:true}).evaluate(button => {
+    const stats = window.navReads
+    const before = stats.reads
+    stats.armed = true
+    button.click()
+    if (stats.extra !== 1 || stats.reads !== before+1) throw Error('Missing explicit refresh')
+    return before
+  })
+  const refresh = reads[index] ?? await a.waitForRequest(isStateRead)
+  assert.equal(reads[index],refresh)
+  await checkRead(refresh,saved)
+  await a.locator('.actions button:first-child:enabled').waitFor()
+  await a.locator('.state strong').filter({hasText:'SIMULATOR / A · Paused'}).waitFor()
+}
+
+async function checkSaveConflict(b,initial,press) {
+  const {a,reads,writes,faults,checkRead} = await openEditor()
+  const polled = reason === 'POLLED'
+  const qty = a.locator('#order-size')
+  const cap = 'input[name="max_shares"]'
+  const apply = a.getByRole('button',{name:/^(应用配置|Apply settings)$/})
+  const control = r => r.method() === 'POST' && r.url() === origin+'/api/control'
+  assert.deepEqual([initial.config.route,initial.config.qty,initial.config.max_shares],['US-S',10,200])
+  assert.equal(await a.locator(cap).inputValue(),'200')
+  assert.equal(await qty.inputValue(),'10')
+  await qty.fill('11')
+  await b.locator(cap).fill('10')
+  const anchor = await a.waitForRequest(isStateRead)
+  await checkRead(anchor,initial)
+  const count = reads.indexOf(anchor)+1
+  assert.ok(count > 0)
+  assert.equal(await qty.inputValue(),'11')
+  assert.ok(await apply.isEnabled())
+  assert.ok(await a.locator('button.stop').isEnabled())
+  const saved = checkSaved(initial,await press('应用配置'),{...initial.config,max_shares:10})
+  if (polled) {
+    await checkRead(await a.waitForRequest(isStateRead),saved)
+  } else {
+    const [request] = await Promise.all([
+      a.waitForRequest(control),
+      apply.evaluate((button,count) => {
+        if (window.navReads.reads !== count || document.hidden || button.disabled ||
+            document.querySelector('#order-size')?.value !== '11' ||
+            document.querySelector('input[name="max_shares"]')?.value !== '200')
+          throw Error('Missed SAVE_CONFLICT window: A read again or lost the original edit')
+        button.click()
+      },count),
+    ])
+    assert.equal(reads.length,count,'Missed SAVE_CONFLICT window: another state GET on A')
+    assert.equal(writes[0],request)
+    assert.deepEqual(request.postDataJSON(),{action:'configure',base_config:initial.config,
+      config:{...initial.config,qty:11}})
+    const response = await request.response()
+    assert.equal(response?.status(),409)
+    assert.deepEqual(await response.json(),{error:'CONFIG_CHANGED'})
+  }
+  const expectedWrites = polled ? 0 : 1
+  const messages = polled ? [
+    '已保存的配置发生变化，旧草稿已清除。请刷新核实后重新编辑。',
+    'Saved settings changed. The old draft was cleared. Refresh and verify before editing again.',
+  ] : [
+    '应用配置 · 配置已变更，本次修改未保存。请刷新并核实已保存的配置，再重新编辑。',
+    'Apply settings · Settings changed. Changes were not saved. Refresh, verify the saved settings and edit again.',
+  ]
+  async function checkNotice(en,cleared = false) {
+    const panel = a.locator('.state')
+    await panel.getByText(messages[Number(en)],{exact:true}).waitFor()
+    assert.equal(await panel.getByText(/^(Start|自动运行) · /).count(),0)
+    assert.equal(writes.length,expectedWrites)
+    if (cleared) assert.equal(await a.locator('.desk').count(),0)
+    else {
+      assert.equal(await qty.inputValue(),'10')
+      assert.equal(await a.locator(cap).inputValue(),'10')
+      assert.ok(await apply.isDisabled())
+      assert.ok(await a.locator('button.stop').isEnabled())
+    }
+  }
+  await checkNotice(false,!polled)
+  await a.locator('button[lang="en"]').click()
+  await checkNotice(true,!polled)
+  await refreshEditor(a,reads,checkRead,saved)
+  await checkNotice(true)
+  await a.locator('button[lang="zh-CN"]').click()
+  await checkRead(await a.waitForRequest(isStateRead),saved)
+  await a.locator('.actions button:first-child:enabled').waitFor()
+  await checkNotice(false)
+
+  // Only a new edit can use B's lower cap. Check the actual new request and receipt.
+  await qty.fill('9')
+  const [request] = await Promise.all([a.waitForRequest(control),apply.click()])
+  const config = {...saved.config,qty:9}
+  assert.equal(writes[expectedWrites],request)
+  assert.deepEqual(request.postDataJSON(),{action:'configure',base_config:saved.config,config})
+  const response = await request.response()
+  assert.equal(response?.status(),200)
+  const updated = checkSaved(saved,readState(await response.json()),config)
+  await a.getByText('应用配置 · 已确认',{exact:true}).waitFor()
+  await checkRead(await a.waitForRequest(isStateRead),updated)
+  await a.close()
+  assert.equal(writes.length,expectedWrites+1)
+  assert.deepEqual(faults,[])
+  return updated
 }
 
 async function exercise(page) {
@@ -562,6 +663,8 @@ async function exercise(page) {
       if (sent.action === 'start') {
         assert.deepEqual(sent,{action:'start',config:saved})
         assert.deepEqual(next.config,saved)
+      } else if (sent.action === 'configure') {
+        assert.deepEqual(sent,{action:'configure',base_config:saved,config:next.config})
       }
     }
     saved = next.config
@@ -654,11 +757,12 @@ async function exercise(page) {
     assert.equal(data.status,'PAUSED')
     for (const key of ['orders','quotes','fills','metrics','logs']) assert.deepEqual(data[key],[])
     assert.ok(data.accounts.every(a => a.cash_minor === 1000000 && !a.shares && !a.reserved_minor))
-    if (startConflict) {
-      const saved = await checkStartConflict(page,data,press)
+    if (startConflict || saveConflict) {
+      const check = saveConflict ? checkSaveConflict : checkStartConflict
+      const saved = await check(page,data,press)
       await checkNextSnapshot(saved)
       await page.close()
-      assert.deepEqual(writes,['configure','configure'])
+      assert.deepEqual(writes,saveConflict ? ['configure'] : ['configure','configure'])
       assert.deepEqual(faults,[])
       return
     }
@@ -784,6 +888,7 @@ else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted read
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 responses')
 else if (startConflict) console.log('START_CONFLICT · 2 pages, 1 start, 409 CONFIG_CHANGED, paused, no retry')
+else if (saveConflict) console.log('SAVE_CONFLICT',reason,'· lower cap preserved, fresh edit confirmed, no retry')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (hold) console.log(route,reason,'· no orders or fills')

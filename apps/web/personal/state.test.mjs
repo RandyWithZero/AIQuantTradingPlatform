@@ -372,7 +372,7 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
   assert.equal(latest.outcome,'filled')
   assert.equal(exitProblem(latest.data,1),'NO_POSITION')
   await desk.update({...sell,exit_id:'third'})
-  await desk.update({action:'configure',config:{...flat.config,stop_loss_bps:501}})
+  await desk.update({action:'configure',base_config:flat.config,config:{...flat.config,stop_loss_bps:501}})
   assert.deepEqual(posts,[sell,rest])
   for (const t of [zh,en]) {
     const {data} = latest
@@ -597,7 +597,7 @@ function controlSequence(...frames) {
     if (frame instanceof Error) throw frame
     return frame
   },state => {latest=state})
-  return {update:desk.update,calls,get latest() {return latest}}
+  return {edit:desk.edit,update:desk.update,calls,get latest() {return latest}}
 }
 
 async function checkOpeningConflict(valid,invalid,error = /first frame/) {
@@ -611,7 +611,8 @@ async function checkOpeningConflict(valid,invalid,error = /first frame/) {
   assert.equal(desk.latest.data,null)
   assert.equal(desk.latest.readError,'unknown')
   assert.equal(confirmedInputs(desk.latest),null)
-  for (const command of [{action:'configure',config:valid.config},{action:'start',config:valid.config},{action:'pause'},
+  for (const command of [{action:'configure',base_config:valid.config,config:valid.config},
+    {action:'start',config:valid.config},{action:'pause'},
     {action:'exit',exit_id:valid.exit_id,qty:valid.config.qty},{action:'stop'}]) {
     assert.equal(permitted(desk.latest.data,command.action),false)
     await desk.update(command)
@@ -637,19 +638,19 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     const initial = decided()
     const changed = structuredClone(initial)
     changed.config.model = 'hold_only'
-    const configure = {action:'configure',config:changed.config}
+    const configure = {action:'configure',base_config:initial.config,config:changed.config}
     const desk = controlSequence(initial,changed)
     await desk.update()
     for (const model of [null,'','OFFLINE','other',false,0,['offline'],{}]) {
       const config = {...initial.config,model}
       assert.throws(() => readState({...initial,config}),/state/)
-      await desk.update({action:'configure',config})
+      await desk.update({...configure,config})
     }
     const missing = {...initial.config}
     delete missing.model
     // Only the store reader can normalize legacy rows. Wire data must be explicit.
     assert.throws(() => readState({...initial,config:missing}),/state/)
-    await desk.update({action:'configure',config:missing})
+    await desk.update({...configure,config:missing})
     assert.deepEqual(desk.calls,['GET'])
     assert.equal(confirmed(initial,configure),false)
     await desk.update(configure)
@@ -681,7 +682,7 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     reopened.quotes.push({route,at,price_minor:route === 'US-S' ? 1020 : 2040})
     reopened.logs.push({code:'HOLD',at},{code:'RECONCILED',at})
     const reader = controlSequence(initial,changed)
-    const configure = {action:'configure',config:changed.config}
+    const configure = {action:'configure',base_config:initial.config,config:changed.config}
     await reader.update()
     await reader.update(configure)
     assert.equal(reader.latest.outcome,'confirmed')
@@ -1226,7 +1227,7 @@ test('tightened stop at the final mark reports a stop, never a successful resume
   let latest
   const desk = controller(async () => frames.shift(),state => {latest=state})
   await desk.update()
-  await desk.update({action:'configure',config:paused.config})
+  await desk.update({action:'configure',base_config:latest.data.config,config:paused.config})
   assert.equal(latest.outcome,'confirmed')
   await desk.update({action:'start',config:paused.config})
   assert.equal(latest.outcome,'halted')
@@ -1289,7 +1290,8 @@ test('a contradictory STOP receipt stays unverified in both languages and blocks
     assert.equal(stoppedLabel(latest.data,en),'Inconsistent state · emergency stop unverified')
     for (const action of ['start','configure','pause','stop']) {
       assert.equal(permitted(latest.data,action),false)
-      await desk.update({action,config:latest.data.config})
+      const config = latest.data.config
+      await desk.update(action === 'configure' ? {action,base_config:config,config} : {action,config})
     }
     assert.deepEqual(sent,['stop'])
     assert.deepEqual(requests,command ? ['GET','POST stop'] : ['GET','POST stop','GET'])
@@ -1303,6 +1305,116 @@ function beforeStart(model) {
     accounts:data.accounts.map(a => ({...a,shares:0,cash_minor:1000000})),
     config:{...data.config,model,min_move_bps:0}}
 }
+
+for (const polled of [true,false]) {
+  test('a tightened share cap retires the old edit '+(polled ? 'on GET' : 'on POST conflict'),async () => {
+    const original = beforeStart('offline')
+    Object.assign(original.config,{qty:10,max_shares:200,max_order_minor:500000})
+    const saved = {...original,config:{...original.config,max_shares:10}}
+    const fresh = {...saved,config:{...saved.config,qty:9}}
+    const calls = []
+    const frames = [original,structuredClone(original),...(polled ? [saved] : []),saved,fresh]
+    let latest
+    const desk = controller(async command => {
+      calls.push(command ?? 'GET')
+      if (command?.base_config?.max_shares === 200)
+        return readResponse(command,{status:409,json:async () => ({error:'CONFIG_CHANGED'})})
+      return frames.shift()
+    },state => {latest=state})
+    await desk.update()
+    desk.edit(latest.data.config,'qty',11)
+    const old = latest.draft
+    assert.deepEqual(old,{action:'configure',base_config:original.config,config:{...original.config,qty:11}})
+    assert.notEqual(old.base_config,original.config)
+    await desk.update()
+    assert.equal(latest.draft,old)
+    desk.edit(latest.data.config,'qty',12)
+    assert.equal(latest.draft.base_config,old.base_config)
+    desk.edit(latest.data.config,'qty',11)
+    assert.deepEqual(latest.draft,old)
+    assert.ok(permitted(latest.data,'stop'))
+    if (polled) {
+      await desk.update()
+      assert.equal(latest.data,saved)
+      assert.equal(latest.draftLost,true)
+      assert.equal(latest.draft,null)
+      assert.ok(permitted(latest.data,'stop'))
+      desk.edit(original.config,'qty',12)
+      assert.equal(latest.draft,null)
+    }
+    await desk.update(old)
+    const expected = polled ? ['GET','GET','GET'] : ['GET','GET',old]
+    assert.equal(latest.data,polled ? saved : null)
+    for (const refresh of [false,true]) {
+      if (refresh) {
+        await desk.update()
+        expected.push('GET')
+        assert.equal(latest.data,saved)
+        assert.ok(permitted(latest.data,'stop'))
+      }
+      assert.equal(latest.draft,null)
+      assert.equal(latest.outcome,'conflict')
+      assert.equal(controlNotice(latest,zh),'应用配置 · 配置已变更，本次修改未保存。请刷新并核实已保存的配置，再重新编辑。')
+      assert.equal(controlNotice(latest,en),'Apply settings · Settings changed. Changes were not saved. Refresh, verify the saved settings and edit again.')
+      assert.deepEqual(calls,expected)
+    }
+    await desk.update(old) // even a queued old submit cannot acquire B's baseline
+    assert.deepEqual(calls,expected)
+    desk.edit(latest.data.config,'qty',9)
+    await desk.update(latest.draft)
+    assert.deepEqual(calls,[...expected,{action:'configure',base_config:saved.config,config:fresh.config}])
+    assert.equal(latest.outcome,'confirmed')
+    assert.equal(latest.draft,null)
+    assert.equal(latest.data,fresh)
+  })
+}
+
+test('save preserves the legacy baseline, refuses missing or substituted fields and checks the receipt',async () => {
+  const original = snapshot()
+  const config = {...original.config,max_shares:10}
+  const saved = {...original,config:{...config,min_move_bps:0}}
+  const desk = controlSequence(original,saved)
+  await desk.update()
+  const command = {action:'configure',config}
+  await desk.update(command)
+  for (const base_config of [null,{...original.config,min_move_bps:0},{...original.config,qty:false}])
+    await desk.update({...command,base_config})
+  assert.deepEqual(desk.calls,['GET'])
+  desk.edit(original.config,'qty',2)
+  desk.edit(original.config,null)
+  assert.equal(desk.latest.draft,null)
+  desk.edit(original.config,'max_shares',10)
+  const edit = desk.latest.draft
+  assert.equal(confirmed({...saved,config:{...config,min_move_bps:1}},edit),false)
+  await assert.rejects(readResponse(edit,{status:409,json:async () => ({error:'OTHER'})}),/denied/)
+  await desk.update(edit)
+  assert.deepEqual(desk.calls,['GET',{...command,base_config:original.config}])
+  assert.equal(desk.latest.outcome,'confirmed')
+})
+
+test('emergency stop supersedes an in-flight save and its late conflict',async () => {
+  const initial = pausedExit()
+  const calls = []
+  let latest,finish
+  const desk = controller(async command => {
+    calls.push(command ?? 'GET')
+    if (!command) return initial
+    if (command.action === 'configure') return new Promise((_,reject) => {finish=reject})
+    return stopped('STOP')
+  },state => {latest=state})
+  await desk.update()
+  desk.edit(initial.config,'qty',11)
+  const save = latest.draft
+  const pending = desk.update(save)
+  assert.equal(latest.outcome,'pending')
+  await desk.update(save)
+  await desk.update({action:'stop'})
+  finish(new Error('conflict'))
+  await pending
+  assert.deepEqual(calls,['GET',save,{action:'stop'}])
+  assert.equal(latest.action,'stop')
+  assert.equal(latest.outcome,'confirmed')
+})
 
 function checkStartConflict(state) {
   assert.equal(state.outcome,'conflict')
@@ -1326,12 +1438,12 @@ test('a stale click cannot start the newer model from an intervening poll',async
   assert.deepEqual(desk.calls,['GET','GET'])
 })
 
-test('only a start conflict reports changed settings; refresh cannot resend or acknowledge it',async () => {
+test('start conflict is distinct from control denial; refresh cannot resend or acknowledge it',async () => {
   const displayed = beforeStart('hold_only')
   const newer = beforeStart('offline')
   const changed = {status:409,json:async () => ({error:'CONFIG_CHANGED'})}
   const start = {action:'start',config:displayed.config}
-  for (const command of [undefined,{action:'stop'},{action:'configure',config:displayed.config}])
+  for (const command of [undefined,{action:'stop'},{action:'pause'},{action:'exit'}])
     await assert.rejects(readResponse(command,changed),/denied/)
   await assert.rejects(readResponse(start,{status:409,json:async () => ({error:'OTHER'})}),/denied/)
   await assert.rejects(readResponse(start,{status:400}),/denied/)
@@ -1437,6 +1549,7 @@ for (const [action,cn,english] of [
   const command = action === 'start' ? {action,config:before.config} : {action}
   const after = action === 'start' ? bought() : pausedExit()
   if (action === 'configure') {
+    command.base_config = before.config
     command.config = {...before.config,stop_loss_bps:400}
     after.config = {...command.config}
     after.exit_id = 'second'
@@ -1560,7 +1673,7 @@ for (const [problem,change] of [
     restored.config.stop_loss_bps = 400
     restored.exit_id = 'second'
     const desk = controlSequence(before,bad,restored)
-    const loosen = ({config}) => ({action:'configure',config:{...config,stop_loss_bps:config.stop_loss_bps+1}})
+    const loosen = ({config}) => ({action:'configure',base_config:config,config:{...config,stop_loss_bps:config.stop_loss_bps+1}})
     await desk.update()
     assert.equal(desk.latest.data,before)
     assert.equal(desk.latest.readError,null)
@@ -1618,7 +1731,7 @@ test('the first quote locks the market, but a rejected buy does not cap the stop
   const oddLot = {...empty.config,route:'HK-S'}
   assert.equal(oddLot.qty,10)
   assert.equal(canApplyConfig(latest.data,oddLot),false)
-  await desk.update({action:'configure',config:oddLot})
+  await desk.update({action:'configure',base_config:empty.config,config:oddLot})
   assert.deepEqual(calls,[undefined])
   assert.equal(latest.data,empty)
   assert.equal(oddLot.qty,10)
@@ -1628,11 +1741,11 @@ test('the first quote locks the market, but a rejected buy does not cap the stop
   assert.equal(canApplyConfig(quoteOnly,other),false)
   assert.ok(canApplyConfig(quoteOnly,looser))
   await desk.update()
-  await desk.update({action:'configure',config:other})
+  await desk.update({action:'configure',base_config:quoted.config,config:other})
   assert.deepEqual(calls,[undefined,undefined])
   assert.equal(latest.data,quoted)
-  await desk.update({action:'configure',config:looser})
-  assert.deepEqual(calls,[undefined,undefined,{action:'configure',config:looser}])
+  await desk.update({action:'configure',base_config:quoted.config,config:looser})
+  assert.deepEqual(calls,[undefined,undefined,{action:'configure',base_config:quoted.config,config:looser}])
   assert.equal(latest.outcome,'confirmed')
 })
 
@@ -1648,30 +1761,30 @@ test('the last confirmed stop caps drafts and local rejection preserves the paus
     return frames.shift()
   },state => {latest=state})
   await desk.update()
-  const apply = config => desk.update({action:'configure',config})
+  const apply = (base_config,config) => desk.update({action:'configure',base_config,config})
   const draft = {...before.config,max_order_minor:10000}
   assert.ok(canApplyConfig(latest.data,draft))
   for (const field of ['qty','max_shares','max_order_minor']) {
     assert.ok(canApplyConfig(latest.data,{...before.config,[field]:999_999_999}))
     const oversized = {...before.config,[field]:1_000_000_000}
-    await apply(oversized)
+    await apply(before.config,oversized)
     assert.deepEqual(posts,[])
     assert.equal(latest.data,before)
     assert.throws(() => readState({...before,config:oversized}),/state/)
   }
-  await apply({...draft,stop_loss_bps:501})
-  await apply({...draft,route:'HK-S',qty:200})
+  await apply(before.config,{...draft,stop_loss_bps:501})
+  await apply(before.config,{...draft,route:'HK-S',qty:200})
   assert.deepEqual(posts,[])
   assert.equal(latest.data,before)
   assert.equal(latest.outcome,null)
-  await apply(tighter)
+  await apply(before.config,tighter)
   assert.equal(latest.outcome,'confirmed')
-  await apply(draft)
-  assert.deepEqual(posts,[{action:'configure',config:tighter}])
+  await apply(tighter,{...tighter,stop_loss_bps:500})
+  assert.deepEqual(posts,[{action:'configure',base_config:before.config,config:tighter}])
   assert.equal(latest.data.config.stop_loss_bps,400)
   assert.ok(permitted(latest.data,'exit'))
   assert.ok(permitted(latest.data,'stop'))
-  await apply({...draft,stop_loss_bps:400})
+  await apply(tighter,{...tighter,max_order_minor:10000})
   assert.equal(posts.length,2)
   assert.equal(latest.outcome,'denied')
   assert.equal(latest.data,null)
