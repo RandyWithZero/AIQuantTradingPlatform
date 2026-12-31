@@ -115,17 +115,35 @@ def test_zero_net_mark_survives_pause_and_restart(tmp_path):
 
 def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
     path = tmp_path / "demo.db"
-    with closing(Engine(path)) as demo:
+    with desk(tmp_path) as (demo, exchange):
         start(demo, stop_loss_bps=700)
         for _ in range(5):
             demo.tick()
         before = demo.control({"action": "pause"})
         assert len(before["quotes"]) == 5 and before["quotes"][-1]["price_minor"] == 940
         assert before["fills"][0]["price_minor"] == 1000
-        saved = demo.control(dict(action="configure", config=dict(DEFAULT, stop_loss_bps=500)))
+        assert before["config"]["stop_loss_bps"] == 700
+        stale = dict(action="start", config=before["config"])
+        tighter = dict(before["config"], stop_loss_bps=500)
+        saved = demo.control(dict(action="configure", config=tighter))
+        assert saved["status"] == "PAUSED" and saved["config"] == tighter
+        assert "start" in saved["allowed_actions"]
         monkeypatch.setattr(engine, "frame", lambda *args: pytest.fail("read past last mark"))
-        stopped = demo.control({"action": "start", "config": saved["config"]})
-        assert stopped["logs"][-1]["code"] == "STOP_LOSS"
+
+        # The 600 bp loss crosses only the new limit. A stale click must not trigger that stop.
+        paused = committed_opening(path)
+        with patch.object(demo, "_resume", wraps=demo._resume) as resume:
+            assert exchange("POST", "/api/control", stale) == (409, {"error": "CONFIG_CHANGED"})
+            resume.assert_not_called()
+        assert exchange("GET", "/api/state") == (200, saved)
+        assert committed_opening(path) == paused
+
+        code, stopped = exchange("POST", "/api/control", dict(action="start", config=saved["config"]))
+        assert code == 200 and stopped["config"] == tighter and stopped["status"] == "STOPPED"
+        assert stopped["stop_reason"] == stopped["logs"][-1]["code"] == "STOP_LOSS"
+        # The same stale request must now fail authorization before configuration comparison.
+        assert exchange("POST", "/api/control", stale) == (400, {"error": "CONTROL_DENIED"})
+        assert exchange("GET", "/api/state") == (200, stopped)
         demo.tick()
         assert demo.state() == stopped
     with closing(Engine(path)) as demo:
