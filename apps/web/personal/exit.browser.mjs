@@ -203,7 +203,22 @@ export async function exerciseExit(page,paused,press,writes) {
   // Use the latest acknowledged limits, not the initial pause defaults.
   assert.deepEqual(denied.config,limited.config)
   const beforeDiscard = writes.slice()
+  const invalid = us ? '4.0000000000000001' : '100.000000000000001'
+  await quantity.fill(invalid)
+  assert.ok(await button.isDisabled())
+  await quantity.press('Enter')
+  for (const lang of ['en','zh-CN']) {
+    await page.locator('button[lang="'+lang+'"]').click()
+    assert.equal(await quantity.inputValue(),invalid)
+    assert.ok(await quantity.isEditable())
+    assert.equal(await form.getByRole('status').textContent(),lang === 'en' ?
+      'Use whole shares, in lots of 100 for Hong Kong.' : '请输入正整数股，港股须为 100 股的整数倍。')
+    assert.ok(await button.isDisabled())
+    assert.ok(await stop.isEnabled())
+    assert.deepEqual(writes,beforeDiscard)
+  }
   await quantity.fill(String(first))
+  assert.equal(await form.getByRole('status').count(),0)
   assert.ok(await button.isEnabled())
   assert.ok(await discard.isDisabled())
   const edits = {qty:0,max_shares:123,max_order_minor:1,stop_loss_bps:accepted+1}

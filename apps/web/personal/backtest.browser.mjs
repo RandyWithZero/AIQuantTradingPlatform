@@ -159,6 +159,27 @@ export async function exerciseBacktest(page,origin,initial) {
   await checkRows('zh-CN',ten,hk)
   await page.locator('button[lang="en"]').click()
   await checkRows('en',ten,hk)
+  for (const [i,raw,valid] of [[2,'100.000000000000001','100'],[1,'1e-400','0']]) {
+    const input = fields.nth(i)
+    await input.fill(raw)
+    assert.ok(await submit.isDisabled())
+    await input.press('Enter')
+    for (const lang of ['zh-CN','en']) {
+      await language(lang)
+      assert.equal(await table.count(),0)
+      assert.equal(await input.inputValue(),raw)
+      assert.equal(await input.getAttribute('aria-errormessage'),'backtest-integer-error')
+      assert.equal(await panel.locator('#backtest-integer-error').textContent(),lang === 'en' ?
+        'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
+      assert.ok(await submit.isDisabled())
+      assert.ok(await page.locator('button.stop').isEnabled())
+      await checkLocal()
+    }
+    await input.fill(valid)
+    assert.equal(await panel.locator('#backtest-integer-error').count(),0)
+    assert.ok(await submit.isEnabled())
+    await checkLocal()
+  }
   await fields.nth(0).fill('1')
   assert.equal(await table.count(),0)
   await run(1,0)

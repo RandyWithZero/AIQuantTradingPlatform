@@ -664,6 +664,42 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     for (const width of widths) {
       await page.setViewportSize({width,height:900})
       await checkSize('US-S','10',false)
+      // Start each edit from the saved form. A rounded match must not retire the draft.
+      for (const [i,raw] of [[0,'500000.00000000001'],[2,'1e-400']]) {
+        const id = 'config-'+converted[i]
+        const input = page.locator('#'+id)
+        const error = page.locator('#'+id+'-error')
+        const saved = String(data.config[converted[i]])
+        await input.fill(raw)
+        assert.ok(await apply.isDisabled())
+        assert.ok(await discard.isEnabled())
+        assert.ok(await page.locator('.actions .primary').isDisabled())
+        await input.press('Enter')
+        const next = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+        const response = await next.response()
+        assert.equal(response?.status(),200)
+        assert.deepEqual(readState(await response.json()).config,data.config)
+        await page.locator('.actions button:first-child:enabled').waitFor()
+        for (const lang of ['zh-CN','en']) {
+          await page.locator('button[lang="'+lang+'"]').click()
+          assert.equal(await input.inputValue(),raw)
+          assert.equal(await input.getAttribute('aria-errormessage'),id+'-error')
+          assert.equal(await error.textContent(),lang === 'en' ?
+            'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
+          await checkConversions(lang,true,['5000.00 USD','5.00%','0.00%'].map((v,j) => j === i ? null : v))
+          assert.ok(await apply.isDisabled())
+          assert.ok(await discard.isEnabled())
+          assert.ok(await page.locator('.actions .primary').isDisabled())
+          assert.ok(await stop.isEnabled())
+          assert.deepEqual(writes,[])
+          assert.deepEqual(faults,[])
+        }
+        if (i === 0) await discard.click()
+        else await input.fill(saved)
+        assert.equal(await input.inputValue(),saved)
+        assert.equal(await error.count(),0)
+        await checkSize('US-S','10',false)
+      }
       await market.selectOption('HK-S')
       await checkSize('HK-S','10',true)
       await draft.press('Enter')
@@ -675,6 +711,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await checkSize('US-S','10',false)
       await market.selectOption('HK-S')
       await checkSize('HK-S','10',true)
+      await draft.fill('100.000000000000001')
+      await checkSize('HK-S','100.000000000000001',true)
       await draft.fill('100')
       await checkSize('HK-S','100',false)
       const values = ['5000.00 HKD','5.00%','1.01%']

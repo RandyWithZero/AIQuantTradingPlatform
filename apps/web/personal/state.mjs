@@ -1,6 +1,15 @@
 // Relay personal demo. Only formatter conversions happen in the browser.
 export const currency = {'US-S':'USD','HK-S':'HKD'}
 export const MAX_CONFIG_INTEGER = 999_999_999
+
+// All three forms accept at most nine significant decimal digits. Keep invalid
+// edits as text so rounding or underflow cannot turn them into a saved integer.
+export function integerInput(raw) {
+  return /^0*[0-9]{1,9}$/.test(raw) ? Number(raw) : raw
+}
+
+export const invalidIntegerText = value => typeof value === 'string' && value !== ''
+
 export const actions = ['configure','start','pause','stop','exit']
 const integer = Number.isSafeInteger
 const natural = n => integer(n) && n >= 0

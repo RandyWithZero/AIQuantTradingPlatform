@@ -96,6 +96,7 @@ export function controller(send,paint) {
       if (ticket && action && outcome === 'pending' &&
           (command.action !== 'stop' || action === 'stop')) return
       if (unresolved && command.action !== 'stop') return
+      if (draft && command.action === 'start') return
       if (command.action === 'start' || command.action === 'configure') {
         const saving = command.action === 'configure'
         const expected = saving ? command.base_config : command.config

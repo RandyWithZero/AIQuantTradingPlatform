@@ -8,7 +8,8 @@ import {StrategyReplay} from './strategy-replay.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
-import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,modelLabel,stoppedLabel} from './state.mjs'
+import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,
+  integerInput,invalidIntegerText,modelLabel,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
 
@@ -39,7 +40,7 @@ function Configuration({data,t,disabled,draft}) {
   const legacyThreshold = !Object.hasOwn(form,'min_move_bps')
   const conversions = configConversions(data,draft,t)
   const {lockedRoute,stopCap} = configLimits(data)
-  const aboveLimit = stopCap !== null && form.stop_loss_bps > stopCap
+  const aboveLimit = stopCap !== null && Number.isSafeInteger(form.stop_loss_bps) && form.stop_loss_bps > stopCap
   const canSave = !disabled && !!draft && canApplyConfig(data,form)
   function change(key,value) {
     desk.edit(current,key,value)
@@ -47,9 +48,10 @@ function Configuration({data,t,disabled,draft}) {
   function field(key) {
     // Display the engine default without adding a key to the saved settings or draft.
     const displayed = key === 'min_move_bps' && legacyThreshold ? 0 : form[key]
-    return {name:key,value:displayed,onChange:event => {
+    // Compare text on restore, even if the browser would coerce the old edit to the same number.
+    return {name:key,value:String(displayed),onChange:event => {
       const value = event.target.value
-      change(key,event.target.type === 'number' && value ? Number(value) : value)
+      change(key,event.target.type === 'number' ? integerInput(value) : value)
     }}
   }
   const lot = form.route === 'HK-S' ? 100 : 1
@@ -91,12 +93,15 @@ function Configuration({data,t,disabled,draft}) {
         {numbers.map(([key,label,max,description]) => {
           const id = 'config-'+key
           const hint = conversions[key] && id+'-converted'
+          const error = invalidIntegerText(form[key]) && id+'-error'
           return <div key={key}>
             <label htmlFor={id}>{label}</label>
             {hint && <small id={hint} className="config-value">{conversions[key]}</small>}
+            {error && <p id={error} className="position-warning" role="status">{t('integerFormat')}</p>}
             <input id={id} type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
               aria-describedby={[description,hint].filter(Boolean).join(' ') || undefined}
-              aria-invalid={key === 'stop_loss_bps' && aboveLimit ? true : undefined}
+              aria-errormessage={error || undefined}
+              aria-invalid={!!error || (key === 'stop_loss_bps' && aboveLimit) || undefined}
               {...field(key)}/>
           </div>
         })}
@@ -116,7 +121,7 @@ function Configuration({data,t,disabled,draft}) {
 
 function ExitPosition({data,t,disabled}) {
   const [input,setInput] = useState('')
-  const qty = Number(input)
+  const qty = integerInput(input)
   const route = data.config.route
   const lot = route === 'HK-S' ? 100 : 1
   const held = sharesHeld(data)
@@ -132,6 +137,7 @@ function ExitPosition({data,t,disabled}) {
         <strong>{route} · {currency[route]} · {t('remaining')} {held}</strong>
         <label>{t('sellSize')}
           <input type="number" required min={lot} max={held} step={lot} value={input}
+            aria-invalid={(problem === 'QUANTITY_INVALID' && input !== '') || undefined}
             onChange={event => setInput(event.target.value)}/>
         </label>
         {problem && (input || !held) && <p role="status">{reasonLabel(problem,t)}</p>}

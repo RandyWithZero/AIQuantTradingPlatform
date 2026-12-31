@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {resultRows,validInputs} from './backtest.mjs'
+import {integerInput} from './state.mjs'
 import {readReplay} from './strategy-replay.mjs'
 
 const config = {'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0}}
@@ -89,6 +90,12 @@ for (const route of ['US-S','HK-S']) {
 
 test('two local stock inputs only, no account settings or option routes',() => {
   assert.ok(validInputs(config))
+  for (const [key,raw] of [['qty','100.000000000000001'],['min_move_bps','1e-400']]) {
+    const edited = {...config['HK-S'],[key]:integerInput(raw)}
+    assert.equal(validInputs({...config,'HK-S':edited}),false)
+    edited[key] = integerInput(String(config['HK-S'][key]))
+    assert.deepEqual(edited,config['HK-S'])
+  }
   for (const patch of [{qty:99},{qty:0},{qty:1e9},{min_move_bps:10001},{min_move_bps:false},{account_id:'A'}])
     assert.equal(validInputs({...config,'HK-S':{...config['HK-S'],...patch}}),false)
   assert.equal(validInputs({...config,'US-S':{qty:1.5,min_move_bps:0}}),false)

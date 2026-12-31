@@ -5,7 +5,8 @@ import {languageNames,messages,translator} from './messages.mjs'
 import {controller,controlNotice,readNotice,readResponse} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerInput,
+  metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
@@ -478,7 +479,12 @@ test('an exit requires explicit permission, a current decision and whole market 
   flat.exit_id = 'third'
   const desk = controlSequence(hk,reduced,flat)
   await desk.update()
-  await desk.update(first)
+  await desk.update({...first,qty:integerInput('100.000000000000001')})
+  assert.deepEqual(desk.calls,['GET'])
+  assert.equal(desk.latest.exitUsed,false)
+  assert.equal(desk.latest.exitPending,false)
+  assert.ok(desk.latest.stopAllowed)
+  await desk.update({...first,qty:integerInput('100')})
   assert.equal(desk.latest.outcome,'filled')
   const rest = desk.latest.data
   assert.deepEqual([rest.exit_id,rest.accounts[1].shares,rest.accounts[1].reserved_shares],['second',100,0])
@@ -939,7 +945,11 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     for (const receipt of [base,zero,config]) {
       const desk = controlSequence(initial,{...initial,config:receipt})
       await desk.update()
-      desk.edit(initial.config,'min_move_bps',102)
+      desk.edit(initial.config,'min_move_bps',integerInput('1e-400'))
+      assert.deepEqual(conversions(desk.latest),[null,null])
+      await desk.update(desk.latest.draft)
+      assert.deepEqual(desk.calls,['GET'])
+      desk.edit(initial.config,'min_move_bps',integerInput('102'))
       assert.deepEqual(conversions(desk.latest),['草稿 · 1.02%','Draft · 1.02%'])
       assert.deepEqual(desk.latest.draft,save)
       desk.edit(initial.config,null)
@@ -2134,7 +2144,10 @@ test('hide clears values and a late poll cannot restore them',async () => {
   assert.equal(latest.data,null)
 })
 
-test('preserve risk inputs and enforce the configured market lot and threshold',() => {
+test('preserve risk inputs and enforce the configured market lot and threshold',async () => {
+  assert.deepEqual(['0','001','100','999999999'].map(integerInput),[0,1,100,999999999])
+  for (const raw of ['','1.0','1e2','-0','1000000000','9007199254740993'])
+    assert.equal(integerInput(raw),raw)
   const config = {...snapshot().config,route:'HK-S',qty:200,min_move_bps:102}
   assert.equal(validConfig(config),true)
   assert.equal(validConfig({...config,qty:10}),false)
@@ -2160,6 +2173,31 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
     ['min_move_bps',[-1,10001]]]) {
     for (const value of ['',null,undefined,1.5,...invalid])
       assert.equal(preview({[key]:value})[key],null)
+  }
+
+  // Each edit would equal the saved value after a lossy numeric conversion.
+  const initial = beforeStart('offline')
+  Object.assign(initial.config,{route:'HK-S',qty:100,max_shares:200,max_order_minor:500000})
+  for (const [key,raw] of [['max_order_minor','500000.00000000001'],['min_move_bps','1e-400'],
+    ['stop_loss_bps','500.00000000000001'],['qty','100.000000000000001'],['max_shares','200.000000000000001']]) {
+    const desk = controlSequence(initial,structuredClone(initial))
+    await desk.update()
+    desk.edit(initial.config,key,integerInput(raw))
+    const invalid = desk.latest.draft
+    assert.equal(invalid.config[key],raw)
+    assert.equal(canApplyConfig(initial,invalid.config),false)
+    await desk.update()
+    assert.equal(desk.latest.draft,invalid)
+    for (const t of [zh,en]) {
+      const values = configConversions(desk.latest.data,desk.latest.draft,t)
+      if (Object.hasOwn(values,key)) assert.equal(values[key],null)
+    }
+    await desk.update(invalid)
+    await desk.update({action:'start',config:initial.config})
+    assert.deepEqual(desk.calls,['GET','GET'])
+    assert.ok(desk.latest.stopAllowed)
+    desk.edit(initial.config,key,integerInput(String(initial.config[key])))
+    assert.equal(desk.latest.draft,null)
   }
 })
 

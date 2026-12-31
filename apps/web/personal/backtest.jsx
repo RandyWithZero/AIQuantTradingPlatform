@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
+import {integerInput,invalidIntegerText} from './state.mjs'
 import {markets,runBacktest,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy}) {
@@ -18,12 +19,20 @@ export function Backtest({t,source,busy}) {
     setConfig(current => ({...current,[source.route]:source.inputs}))
   }
 
+  const formatError = markets.some(id => Object.values(config[id]).some(invalidIntegerText))
   function field(id,key) {
-    return {value:config[id][key],onChange:event => {
-      const value = event.target.value
-      setResult(null)
-      setConfig({...config,[id]:{...config[id],[key]:value === '' ? '' : Number(value)}})
-    }}
+    const value = config[id][key]
+    const invalid = invalidIntegerText(value)
+    return {
+      value:String(value),
+      'aria-invalid':invalid || undefined,
+      'aria-errormessage':invalid ? 'backtest-integer-error' : undefined,
+      onChange:event => {
+        const next = integerInput(event.target.value)
+        setResult(null)
+        setConfig({...config,[id]:{...config[id],[key]:next}})
+      },
+    }
   }
   async function submit(event) {
     event.preventDefault()
@@ -59,6 +68,7 @@ export function Backtest({t,source,busy}) {
         </span>
       </div>
       <form onSubmit={submit}>
+        {formatError && <p id="backtest-integer-error" className="position-warning" role="status">{t('integerFormat')}</p>}
         <fieldset disabled={!!result?.pending}>
           {markets.map(id => {
             const lot = id === 'US-S' ? 1 : 100

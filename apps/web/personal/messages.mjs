@@ -7,6 +7,7 @@ export const messages = {
   orderSize:['Order size (shares)','每单股数'],
   lot:['Lot','每手'],
   positionLimit:['Position limit (shares)','持仓上限（股）'],
+  integerFormat:['Enter a whole number in range using digits only.','请在允许范围内输入整数，只用数字。'],
   orderCap:['Order cap (local cents)','单笔限额（本币分）'],
   stopLoss:['Stop loss (bps)','止损（基点）'],
   marketLocked:['The first quote locked the market to','首条行情已锁定市场为'],
