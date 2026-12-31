@@ -355,15 +355,27 @@ async function checkLedgerReceipt(before,command,after,fault) {
   assert.deepEqual(desk.calls,['GET',command,'GET','GET'])
 }
 
-async function checkClosingPnl(partial,command,flat) {
-  const fault = {
+async function checkClosingMetrics(partial,command,flat) {
+  const pnl = {
     field:'pnl',cn:'清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。',
     english:'Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify.',
   }
-  for (const field of ['realized_minor','net_minor']) {
+  const trades = {
+    field:'trades',cn:'完整平仓次数或胜率与已入账成交不符，当前无法减仓。请刷新核实。',
+    english:'Closed trade count or win rate does not match booked fills. Exits unavailable. Refresh and verify.',
+  }
+  const [open] = readState(partial).metrics
+  assert.deepEqual([open.closed_trades,open.win_rate_bps],[0,null])
+  const premature = structuredClone(partial)
+  Object.assign(premature.metrics[0],{closed_trades:1,win_rate_bps:0})
+  assert.throws(() => readState(premature),/unmatched trades/)
+  for (const [field,from,to,fault] of [
+    ['realized_minor',-300,300,pnl],['net_minor',-300,300,pnl],
+    ['win_rate_bps',0,10000,trades],['closed_trades',1,2,trades],
+  ]) {
     const bad = structuredClone(flat)
-    assert.equal(bad.metrics[0][field],-300)
-    bad.metrics[0][field] = 300
+    assert.equal(bad.metrics[0][field],from)
+    bad.metrics[0][field] = to
     const restricted = {...bad,allowed_actions:bad.allowed_actions.filter(a => a !== 'stop')}
     const desk = controlSequence(partial,bad,restricted,flat)
     await desk.update()
@@ -395,8 +407,10 @@ async function checkClosingPnl(partial,command,flat) {
   for (const t of [zh,en]) {
     const row = metricRow(metric,t)
     assert.equal(row[2],t === zh ? '未知' : 'Unknown')
-    assert.equal(row[7],'−3.00')
+    assert.deepEqual([row[5],row[7],row[8]],['0.00%','−3.00',1])
   }
+  for (const patch of [{win_rate_bps:10000},{closed_trades:2}])
+    assert.throws(() => readState({...unknown,metrics:[{...metric,...patch}]}),/unmatched trades/)
   unknown.metrics[0].realized_minor = 300
   assert.throws(() => readState(unknown),/unmatched pnl/)
 }
@@ -477,7 +491,7 @@ test('an exit requires explicit permission, a current decision and whole market 
   assert.deepEqual(desk.calls,['GET',first,second])
   assert.equal(desk.latest.outcome,'filled')
   assert.equal(exitProblem(desk.latest.data,100),'NO_POSITION')
-  await checkClosingPnl(reduced,second,flat)
+  await checkClosingMetrics(reduced,second,flat)
 })
 
 test('sell once per explicit paused decision, partial then flat, no sample then zero wins',async () => {
@@ -532,7 +546,42 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
     assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9997.00','0.00',0,0,'9.90'])
     assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−3.00','−0.03%','3.00','0.00%','0.03%','−3.00',1])
   }
-  await checkClosingPnl(partialExit(),rest,flat)
+  await checkClosingMetrics(partialExit(),rest,flat)
+
+  // Extend only the ledger copies. The first round lost 300.
+  // A sale at 1020 exactly covers both fees. 1021 earns 10 despite the cumulative loss.
+  for (const [wins,rate,priorRate] of [[1,312,323],[3,938,968]]) {
+    const book = structuredClone(flat)
+    const [metric] = book.metrics
+    const [account] = book.accounts
+    for (let i = 1; i < 32; i++) {
+      const price = i <= wins ? 1021 : 1020
+      for (const [side,price_minor] of [['BUY',1000],['SELL',price]]) {
+        const order_id = side+i
+        const terms = {...flat.fills[0],order_id,at,price_minor}
+        const order = {...flat.orders[0],order_id,at,price_minor,side}
+        book.orders.push(side === 'SELL' ? {...order,exit_id:order_id} : order)
+        book.fills.push({...terms,execution_id:order_id+'-fill',...(side === 'SELL' ? {side} : {})})
+      }
+    }
+    const net = -300 + wins * 10
+    account.cash_minor = 1000000 + net
+    Object.assign(metric,{closed_trades:32,win_rate_bps:rate,realized_minor:net,net_minor:net,
+      fees_minor:6500,max_drawdown_bps:5})
+    assert.equal(readState(book),book) // Half-even in both directions at 312.5 and 937.5 bp.
+    metric.win_rate_bps = 0
+    assert.throws(() => readState(book),/unmatched trades/)
+
+    // Leave the final purchase open. Only the earlier 31 rounds count.
+    book.orders.pop()
+    book.fills.pop()
+    account.shares = 10
+    account.cash_minor -= 10100
+    Object.assign(metric,{closed_trades:31,win_rate_bps:priorRate,fees_minor:6400,net_minor:net-200,return_bps:-5})
+    assert.equal(readState(book),book)
+    metric.win_rate_bps = rate
+    assert.throws(() => readState(book),/unmatched trades/)
+  }
 })
 
 test('a sale needs net cash and cumulative fees on both the response and original-ID reread',async () => {
@@ -629,6 +678,9 @@ test('the exit baseline copies only the selling strategy and currency',() => {
   data.accounts[0].cash_minor += 10130
   Object.assign(metric,{fees_minor:150,realized_minor:30,net_minor:30,return_bps:0,closed_trades:1,win_rate_bps:10000})
   assert.equal(readState(data),data)
+  metric.win_rate_bps = 0
+  assert.throws(() => readState(data),/unmatched trades/)
+  metric.win_rate_bps = 10000
   metric.realized_minor = -150
   assert.throws(() => readState(data),/unmatched pnl/)
   buy.fee_minor = 0

@@ -219,11 +219,35 @@ export function feesMatch({fees_minor,fills}) {
 const shareChange = fill => fill.side === 'SELL' ? -BigInt(fill.qty) : BigInt(fill.qty)
 const cashChange = fill => -shareChange(fill) * BigInt(fill.price_minor) - BigInt(fill.fee_minor)
 
-// Only a nonempty, fully closed strategy/currency book has no remaining entry cost.
-function closedPnlMatches({fills,realized_minor,net_minor}) {
-  if (!fills.length || fills.reduce((sum,f) => sum + shareChange(f),0n) !== 0n) return true
-  const pnl = fills.reduce((sum,f) => sum + cashChange(f),0n)
-  return BigInt(realized_minor) === pnl && (net_minor === null || BigInt(net_minor) === pnl)
+// Match the ledger's exact Fraction rounding to the nearest even basis point on ties.
+function winRateBps(wins,closed) {
+  if (!closed) return null
+  const scaled = wins * 10000n
+  const whole = scaled / closed
+  const twiceRemainder = 2n * (scaled % closed)
+  const up = twiceRemainder > closed || (twiceRemainder === closed && whole % 2n === 1n)
+  return Number(up ? whole + 1n : whole)
+}
+
+function checkClosedMetrics(data,{fills,realized_minor,net_minor,closed_trades,win_rate_bps}) {
+  if (!fills.length) return
+  // Preserve journal order within each strategy and currency, including same-time fills.
+  let shares = 0n, flow = 0n, lastClose = 0n, closed = 0n, wins = 0n
+  for (const fill of fills) {
+    shares += shareChange(fill)
+    if (shares < 0n) throw new LedgerMismatch(data,'trades')
+    flow += cashChange(fill)
+    if (shares === 0n) {
+      closed++
+      if (flow > lastClose) wins++
+      lastClose = flow
+    }
+  }
+  // An open round still has entry costs but cannot change previous results.
+  if (shares === 0n && (BigInt(realized_minor) !== flow || (net_minor !== null && BigInt(net_minor) !== flow)))
+    throw new LedgerMismatch(data,'pnl')
+  if (BigInt(closed_trades) !== closed || win_rate_bps !== winRateBps(wins,closed))
+    throw new LedgerMismatch(data,'trades')
 }
 
 // Per-currency opening balances in backend/core/personal.py. Reservations
@@ -306,7 +330,7 @@ export function readState(data) {
   }
   for (const book of books.values()) if (!feesMatch(book)) throw new LedgerMismatch(data,'fees')
   if (!cashMatches(data)) throw new LedgerMismatch(data,'cash')
-  for (const book of books.values()) if (!closedPnlMatches(book)) throw new LedgerMismatch(data,'pnl')
+  for (const book of books.values()) checkClosedMetrics(data,book)
   return data
 }
 

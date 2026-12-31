@@ -87,12 +87,15 @@ function checkTerminal(data) {
   return createHash('sha256').update(JSON.stringify({...data,logs})).digest('hex')
 }
 
-function* reversedPnl(data) {
-  for (const field of ['realized_minor','net_minor']) {
+function* closingFaults(data) {
+  for (const [field,from,to,error] of [
+    ['realized_minor',-300,300,'pnl'],['net_minor',-300,300,'pnl'],
+    ['win_rate_bps',0,10000,'trades'],['closed_trades',1,2,'trades'],
+  ]) {
     const bad = structuredClone(data)
-    assert.equal(bad.metrics[0][field],-300)
-    bad.metrics[0][field] = 300
-    yield bad
+    assert.equal(bad.metrics[0][field],from)
+    bad.metrics[0][field] = to
+    yield {bad,error}
   }
 }
 
@@ -114,7 +117,8 @@ function checkFlat(data) {
   })))
   assert.deepEqual(data.metrics,[{strategy:'demo',currency,net_minor:-300,fees_minor:300,
     return_bps:-3,max_drawdown_bps:us ? 3 : 71,realized_minor:-300,closed_trades:1,win_rate_bps:0}])
-  for (const bad of reversedPnl(data)) assert.throws(() => readState(bad),/unmatched pnl/)
+  for (const {bad,error} of closingFaults(data))
+    assert.throws(() => readState(bad),{message:'unmatched '+error})
 
   // Engine._save rotates only the next decision ID on PAUSED recovery.
   // Keep every historical exit ID, including the rejection, in the book digest.
@@ -693,9 +697,9 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
-  let pnlFault
+  let closingFault
   if (exitReopen) await page.route('**/*',intercepted => {
-    if (pnlFault && isStateRead(intercepted.request())) return intercepted.fulfill({json:pnlFault})
+    if (closingFault && isStateRead(intercepted.request())) return intercepted.fulfill({json:closingFault})
     if (intercepted.request().method() === 'GET') return intercepted.continue()
     faults.push('unexpected write on EXIT_REOPEN')
     return intercepted.abort()
@@ -752,26 +756,34 @@ async function exercise(page) {
     // Only after the real reopen checks. Restore from the service between faults.
     const warning = page.locator('.state p[role=status]:not(#verify-run)')
     const stop = page.locator('button.stop')
-    for (const bad of reversedPnl(data)) {
-      pnlFault = bad
+    const notices = {
+      pnl:{
+        en:'Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify.',
+        'zh-CN':'清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。',
+      },
+      trades:{
+        en:'Closed trade count or win rate does not match booked fills. Exits unavailable. Refresh and verify.',
+        'zh-CN':'完整平仓次数或胜率与已入账成交不符，当前无法减仓。请刷新核实。',
+      },
+    }
+    for (const {bad,error} of closingFaults(data)) {
+      closingFault = bad
       await warning.waitFor()
       for (const authorized of [true,false]) {
         if (!authorized) {
-          pnlFault = {...bad,allowed_actions:bad.allowed_actions.filter(a => a !== 'stop')}
+          closingFault = {...bad,allowed_actions:bad.allowed_actions.filter(a => a !== 'stop')}
           await page.locator('button.stop:disabled').waitFor()
         }
         for (const lang of authorized ? ['zh-CN','en'] : ['en','zh-CN']) {
           if (await page.locator('html').getAttribute('lang') !== lang)
             await page.locator('button[lang="'+lang+'"]').click()
           assert.ok(await warning.isVisible())
-          assert.equal(await warning.textContent(),lang === 'en' ?
-            'Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify.' :
-            '清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。')
+          assert.equal(await warning.textContent(),notices[error][lang])
           assert.equal(await page.locator('.desk,.book,table,form,input').count(),0)
           assert.equal(await stop.isEnabled(),authorized)
         }
       }
-      pnlFault = null
+      closingFault = null
       await checkPausedPoll(data)
       await page.locator('#opening-decision time').waitFor()
       assert.equal(await warning.count(),0)

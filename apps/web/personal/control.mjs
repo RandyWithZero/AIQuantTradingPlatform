@@ -24,6 +24,7 @@ export function readNotice(readError,t) {
   if (readError === 'fees') return t('feeMismatch')
   if (readError === 'cash') return t('cashMismatch')
   if (readError === 'pnl') return t('pnlMismatch')
+  if (readError === 'trades') return t('tradeStatsMismatch')
   if (readError === 'denied') return t('readDenied')
   if (readError === 'scope') return t('scope')
   return null

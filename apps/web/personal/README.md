@@ -226,18 +226,21 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 2. 业务拒绝在订单表列出双语原因及原码。网络中断或 503 后，卖出 POST 回执仍未确认。工作台用后续快照按原退出号核账，另列卖出已入账、卖出已拒绝及原因，或已止损停机。只有同号 SELL、成交、持仓、现金与费用核对一致才提示已入账。证据不足时保留未决提示，须核对订单与成交，勿重发。急停回执单独显示。页面内防重不跨浏览器整页重载，服务端负责核销、拒绝旧号及重启对账。
 3. `shares` 已含 `reserved_shares`。按币种分别读取费用、已实现盈亏和完整平仓次数。未完整平仓的胜率为横线，闭合但未盈利为 0.00%。价格失效时保留账本已实现值。拒单行的价格和时间为参考行情，只有成交表表示入账。
 
-**费用、总现金或清仓盈亏不符时如何核实 / Checking fees, total cash and closed position P&L**
+**费用、总现金或平仓指标不符时如何核实 / Checking fees, total cash and closed trades**
 
 | 页面提示 | Message |
 | --- | --- |
 | 累计费用与已入账成交不符，当前无法减仓。请刷新核实。 | Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify. |
 | 总现金与期初余额及已入账成交不符，当前无法减仓。请刷新核实。 | Total cash does not match the opening balance and booked fills. Exits unavailable. Refresh and verify. |
 | 清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。 | Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify. |
+| 完整平仓次数或胜率与已入账成交不符，当前无法减仓。请刷新核实。 | Closed trade count or win rate does not match booked fills. Exits unavailable. Refresh and verify. |
 | 卖出未核实，请核对订单与成交，勿重发。 | Sale unverified. Check orders and fills. Do not resubmit. |
 
 账值不符时，工作台撤下账值和减仓表单。点「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。USD、HKD 总现金各从 1,000,000 分起算，扣买入额、加卖出额、扣成交费，只计已入账成交。预留仍在总现金内。
 
 仅当同一策略和币种有配对成交且买卖股数相抵时，用卖出额减买入额再减逐笔费用，分别核已实现盈亏和有值的净盈亏。估值未知时净盈亏仍显示「未知」。
+
+有配对成交的组按入账顺序核完整平仓次数和胜率。持仓归零计一轮，本轮扣除全部买卖费用后严格盈利才算赢。未平完的部分不新增样本，估值未知仍保留已闭合统计。胜率按基点取整，中点取偶，无样本显示横线。
 
 提交前发现差异不会占用退出号，刷新也不会自动发单。若卖出回执有差异，卖出仍待核。工作台会按原退出号继续核账。请核对订单和成交，即使出现新号也勿重发。
 
@@ -246,6 +249,8 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 On a mismatch, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with booked fees by strategy and currency. USD and HKD each start at 1,000,000 cents. For booked fills only, subtract purchases, add sales and subtract fees. Total cash includes reserves.
 
 For each strategy and currency with matched fills and equal shares bought and sold, compare sales less purchases and all fill fees against realized P&L and, when available, net P&L. Missing valuations keep net P&L marked **Unknown**.
+
+Within each group with matched fills, count one closed trade each time the position returns to zero in booking order. Only positive profit after all fees for that trade counts as a win. Partial sales and missing valuations leave earlier closed trades intact. Win rates round to basis points with ties to even. A dash means no completed trades.
 
 Before submission, a mismatch leaves the exit ID unused. Refresh never submits a sale. If the sale receipt has a mismatch, the sale remains unverified. The desk continues checking the original exit ID. Review orders and fills. Do not resubmit, even if a new ID appears.
 
@@ -281,7 +286,7 @@ node personal/browser.mjs HK-S EXIT
 
 `EXIT_REOPEN` 用原样交接和实际新号作正例，再在内存中模拟旧号未换。混入另一市合成旧号摘要时须报绑定不符，原样交接但沿用旧号时须报未换号。两项反例不改回包、不增请求。摘要用于核对交接一致性，须保留可信的首段原输出。
 
-两段均在快照副本上分别只把已实现盈亏或净盈亏从 −300 分改为 +300 分。重开段完成原服务对照后，再用这两份反例分别拦截页面的自然轮询，核中英提示、账值撤下和急停可用。另撤去当帧急停权限，核两语按钮均禁用。每案结束恢复原服务读取，逐项核对两语账值和急停恢复，仍禁止写请求。反例只验证页面拒显，不作为服务错账证据。
+两段均从原快照分出四份副本，每份只改一项。已实现盈亏或净盈亏从 −300 分改为 +300 分，胜率从 0 改为 10000 基点，完整平仓次数从 1 改为 2。重开段完成原服务对照后，再用各反例分别拦截页面的自然轮询，核中英提示、账值撤下和急停可用。另撤去当帧急停权限，核两语按钮均禁用。每案结束恢复原服务读取，逐项核对两语账值和急停恢复，仍禁止写请求。反例只验证页面拒显，不作为服务错账证据。
 
 回退先停模拟并保全库、日志和未决记录，撤下减仓界面并与服务端配套回退。禁止旧版向含 SELL 的库写入。
 
