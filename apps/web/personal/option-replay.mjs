@@ -30,6 +30,23 @@ function matchesStress({contract_id,currency,contracts,terms,events,status,stres
   })
 }
 
+function matchesDelivery(row,previous,terms) {
+  const {kind,qty,remaining,shares_delta,cash_delta_minor} = row
+  if (kind === 'ASSIGNMENT' || kind === 'EXERCISE') {
+    // Both the short puts and the long calls in this replay receive shares.
+    return qty > 0 && qty <= previous.remaining && remaining === previous.remaining - qty &&
+      shares_delta === qty * terms.deliverable.qty && cash_delta_minor === -shares_delta * terms.strike_minor
+  }
+  if (kind === 'REVERSE') {
+    return remaining === previous.remaining + qty &&
+      shares_delta === -previous.shares_delta && cash_delta_minor === -previous.cash_delta_minor
+  }
+  if (shares_delta !== 0) return false
+  if (kind === 'POSITION') return remaining === qty
+  if (kind === 'LAPSE') return qty === previous.remaining && remaining === 0
+  return remaining === previous.remaining
+}
+
 function complete(contract,[id,currency,kinds,count,multiplier,delivery,strike]) {
   const market = id.slice(0,2)
   const terms = contract?.terms
@@ -58,7 +75,7 @@ function complete(contract,[id,currency,kinds,count,multiplier,delivery,strike])
       row.qty >= 0 && row.remaining >= 0 && (kind !== 'EXPIRY' || row.at === terms.expires_at) &&
       (previous ? row.at > previous.at && row.cash_before_minor === previous.cash_minor &&
         row.shares_before === previous.shares : row.qty === count) &&
-      (!target || row.qty === previous.qty)
+      (!target || row.qty === previous.qty) && matchesDelivery(row,previous,terms)
   }) && matchesStress(contract)
 }
 

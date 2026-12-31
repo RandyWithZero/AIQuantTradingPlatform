@@ -37,6 +37,15 @@ function checkHistory(body) {
     const rows = reference.filter(row => row[0] === id)
     assert.equal(rows.length,id.endsWith('-C') ? 4 : 9)
     assert.equal(c.events.length,rows.length)
+    if (id.endsWith('-P')) {
+      // Keep the reversal and remaining counts consistent, but leave two
+      // contracts' worth of shares on a one-contract assignment.
+      const broken = structuredClone(body)
+      const events = broken.contracts[index].events
+      events[3].qty = events[4].qty = 1
+      events[3].remaining = 2
+      assert.throws(() => readContracts(broken),/invalid replay/,id)
+    }
     assert.deepEqual(c.stress,{
       contract_id:id,currency:c.currency,contracts:c.contracts,multiplier:c.terms.multiplier,
       shares_per_contract:c.terms.deliverable.qty,status:'OPTIONS_DISABLED',
@@ -66,6 +75,11 @@ function checkHistory(body) {
       })
       const broken = structuredClone(body)
       const events = broken.contracts[index].events
+      if (kind === 'ASSIGNMENT' || kind === 'EXERCISE' || kind === 'REVERSE') {
+        events[i].remaining++
+        assert.throws(() => readContracts(broken),/invalid replay/,event_id)
+        events[i].remaining--
+      }
       const [removed] = events.splice(i,1)
       assert.throws(() => readContracts(broken),/invalid replay/,event_id)
       events.splice(i,0,removed,removed)
@@ -255,6 +269,12 @@ export async function exerciseOptionReplay(page,origin,market) {
     data => data.contracts[index(other)].events.splice(4,1),
     data => {data.contracts[index(market)].events[4].target = market+'-P/6'},
     data => {data.contracts[index(other)].events[3].reversed_by = market+'-P/5'},
+    data => {
+      const row = data.contracts[index(other)].events[5]
+      assert.deepEqual([row.event_id,row.kind,row.qty,row.shares_delta,row.remaining],
+        [other+'-P/6','ASSIGNMENT',1,other === 'US' ? 75 : 60,2])
+      row.qty = 2
+    },
     data => {delete data.contracts[index(market)].events[3].shares_delta},
     data => {
       const row = data.contracts[index('US')].events[4]
@@ -296,8 +316,9 @@ export async function exerciseOptionReplay(page,origin,market) {
     await checkPanel(page,panel,market,true,body)
     await select(other,true)
     await checkPanel(page,panel,other,true,body)
-    await select(market,true)
     await language('zh-CN')
+    await checkPanel(page,panel,other,false,body)
+    await select(market,false)
     await checkPanel(page,panel,market,false,body)
   }
   const poll = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
