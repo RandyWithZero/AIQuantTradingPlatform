@@ -248,16 +248,20 @@ export function readState(data) {
   if (sales.some(o => o.status === 'FILLED' && o.reason !== null)) throw new Error('unmatched sale')
   // Each FILLED order in the personal simulator has exactly one full execution.
   const unmatched = new Map(orders.filter(o => o.status === 'FILLED').map(o => [o.order_id,o]))
+  // The simulator starts flat. Reserved shares remain in the total until sold.
+  const netShares = {USD:0n,HKD:0n}
   for (const fill of fills) {
     const order = unmatched.get(fill.order_id)
     // The original nine-field BUY fill has no side. A sale must explicitly say SELL.
     if (!order || order.side !== (fill.side ?? 'BUY') || !matchesFillTime(order,fill,quotes[0]) ||
         !['route','strategy','currency','qty','price_minor'].every(k => fill[k] === order[k]))
       throw new Error('unmatched fill')
+    netShares[order.currency] += order.side === 'BUY' ? BigInt(fill.qty) : -BigInt(fill.qty)
     unmatched.delete(fill.order_id)
   }
   if (unmatched.size) throw new Error('unmatched order')
   if (!validFirstFrame(data)) throw new Error('first frame')
+  if (accounts.some(a => BigInt(a.shares) !== netShares[a.currency])) throw new Error('unmatched shares')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
   return data

@@ -264,8 +264,8 @@ function stopped(reason) {
   return data
 }
 
-function pausedExit() {
-  return {...bought(),status:'PAUSED',exit_id:'first',allowed_actions:['start','configure','exit','stop']}
+function pausedExit(data = bought()) {
+  return {...data,status:'PAUSED',exit_id:'first',allowed_actions:['start','configure','exit','stop']}
 }
 
 function partialExit() {
@@ -491,9 +491,11 @@ for (const lost of [false,true]) {
         const before = pausedExit()
         const reply = make()
         if (change) change(reply,before)
-        // Even the conflicting examples pass structural validation in isolation.
         readState(before)
-        readState(reply)
+        // These two contradictions are now visible even without the pre-sale book.
+        if (name === 'missingShare' || name === 'extraZeroFeeFill')
+          assert.throws(() => readState(reply),/unmatched shares/)
+        else readState(reply)
         const frames = [before,reply]
         const calls = []
         let latest
@@ -600,7 +602,7 @@ function controlSequence(...frames) {
   return {edit:desk.edit,update:desk.update,calls,get latest() {return latest}}
 }
 
-async function checkOpeningConflict(valid,invalid,error = /first frame/) {
+async function checkOpeningConflict(valid,invalid,error = /first frame/,exitQty = valid.config.qty) {
   assert.throws(() => readState(invalid),error)
   const restored = structuredClone(valid)
   const desk = controlSequence(valid,invalid,restored)
@@ -613,7 +615,7 @@ async function checkOpeningConflict(valid,invalid,error = /first frame/) {
   assert.equal(confirmedInputs(desk.latest),null)
   for (const command of [{action:'configure',base_config:valid.config,config:valid.config},
     {action:'start',config:valid.config},{action:'pause'},
-    {action:'exit',exit_id:valid.exit_id,qty:valid.config.qty},{action:'stop'}]) {
+    {action:'exit',exit_id:valid.exit_id,qty:exitQty},{action:'stop'}]) {
     assert.equal(permitted(desk.latest.data,command.action),false)
     await desk.update(command)
     assert.deepEqual(desk.calls,['GET','GET'])
@@ -623,9 +625,32 @@ async function checkOpeningConflict(valid,invalid,error = /first frame/) {
   assert.equal(desk.latest.data,restored)
   assert.equal(desk.latest.readError,null)
   assert.deepEqual(desk.calls,['GET','GET','GET'])
+  return desk.latest.data
 }
 
 for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]]) {
+  test(route+' blocks exits on a share mismatch until a valid poll',async () => {
+    const valid = pausedExit(make())
+    const own = valid.accounts.findIndex(a => a.currency === valid.fills[0].currency)
+    const qty = route === 'US-S' ? 10 : 200
+    const inflated = route === 'US-S' ? 11 : 300
+    assert.equal(Object.hasOwn(valid.fills[0],'side'),false) // legacy BUY
+    assert.equal(exitProblem(readState(valid),qty),null)
+    for (const [index,shares] of [[own,inflated],[1-own,100]]) {
+      const bad = structuredClone(valid)
+      bad.accounts[index].shares = shares
+      const restored = await checkOpeningConflict(valid,bad,/unmatched shares/,index === own ? inflated : qty)
+      assert.equal(restored.accounts[own].shares,qty)
+      assert.equal(exitProblem(restored,qty),null)
+      assert.equal(exitProblem(restored,inflated),'INSUFFICIENT_SHARES')
+    }
+    // The total across both accounts can match even when the currency is wrong.
+    const misplaced = structuredClone(valid)
+    misplaced.accounts[own].shares = 0
+    misplaced.accounts[1-own].shares = qty
+    assert.throws(() => readState(misplaced),/unmatched shares/)
+  })
+
   function decided() {
     const data = make()
     const first_frame = {...data.quotes[0],model:'offline',action:'BUY',currency:data.orders[0].currency,
