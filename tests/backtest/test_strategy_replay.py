@@ -53,7 +53,7 @@ def test_same_input_as_simulator(tmp_path, market, case, outcome, last, end):
 
     # Only this reference arm owns a temporary account and runs the real local simulator.
     with closing(engine.Engine(tmp_path / "reference.db", db_mode="new")) as demo:
-        demo.control(dict(action="configure", config=config.copy()))
+        demo.control(dict(action="configure", base_config=engine.DEFAULT, config=config.copy()))
         state = demo.control(dict(action="start", config=config.copy()))
         for _ in range(6):  # Five quotes plus the EOF tick, unless stopped first.
             if state["status"] != "RUNNING":
@@ -103,7 +103,7 @@ def test_invalid_model_never_opens_a_position(tmp_path, market, monkeypatch):
             with pytest.raises(ValueError, match="INVALID_CONFIG"):
                 strategy_replay.run(config)
             with pytest.raises(ValueError, match="INVALID_CONFIG"):
-                demo.control(dict(action="configure", config=config))
+                demo.control(dict(action="configure", base_config=before["config"], config=config))
             assert demo.state() == before
 
 

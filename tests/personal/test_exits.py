@@ -12,7 +12,7 @@ from backend.simulator.markets.gateway import Gateway
 
 
 def pause(demo, *, frames=1, **settings):
-    saved = demo.control(dict(action="configure", config=dict(DEFAULT, **settings)))
+    saved = demo.control(dict(action="configure", base_config=DEFAULT, config=dict(DEFAULT, **settings)))
     demo.control(dict(action="start", config=saved["config"]))
     for _ in range(frames):
         demo.tick()
@@ -231,7 +231,8 @@ def test_exit_callback_conflict_and_missing_receipt(tmp_path, monkeypatch):
 def test_exit_requires_current_snapshot_and_lot(tmp_path):
     with closing(Engine(tmp_path / "lot.db")) as demo:
         old = pause(demo, route="HK-S", qty=200)
-        current = demo.control(dict(action="configure", config=dict(old["config"], max_shares=100)))
+        current = demo.control(dict(action="configure", base_config=old["config"],
+                                    config=dict(old["config"], max_shares=100)))
         for command in (request(old, 100), request(current, True), request(current, -100),
                         request(current, 1), dict(request(current, 100), price_minor=2050)):
             with pytest.raises(ValueError, match="CONTROL_DENIED"):

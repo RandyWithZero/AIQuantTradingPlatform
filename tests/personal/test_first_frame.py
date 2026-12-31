@@ -44,7 +44,7 @@ def test_first_frame_history(tmp_path, route, currency, qty, price, at, threshol
 
             assert demo.control(dict(action="pause"))["first_frame"] == expected
             changed = dict(first["config"], min_move_bps=0 if threshold == 102 else 102)
-            reply = demo.control(dict(action="configure", config=changed))
+            reply = demo.control(dict(action="configure", base_config=first["config"], config=changed))
             assert reply["config"] == changed and reply["first_frame"] == expected
             # A response is a projection, not a live reference to the saved record.
             reply["first_frame"]["min_move_bps"] = 9999
@@ -97,7 +97,8 @@ def test_legacy_first_frame_unknown(tmp_path, threshold):
             state = reopened.state()
             assert state["quotes"] and bool(state["orders"]) == (threshold == 0)
             assert state["first_frame"] is None
-            reply = reopened.control(dict(action="configure", config=dict(DEFAULT, min_move_bps=101)))
+            reply = reopened.control(dict(action="configure", base_config=state["config"],
+                                          config=dict(DEFAULT, min_move_bps=101)))
             assert reply["first_frame"] is None
             assert "first_frame" not in committed_opening(path)[0]
 
@@ -120,5 +121,6 @@ def test_first_frame_http(tmp_path, monkeypatch):
             assert code == 200 and data["first_frame"] == expected
             assert data["orders"] == data["fills"] == []
         invalid = dict(DEFAULT, first_frame=expected)
-        assert exchange("POST", "/api/control", dict(action="configure", config=invalid))[0] == 400
+        command = dict(action="configure", base_config=data["config"], config=invalid)
+        assert exchange("POST", "/api/control", command)[0] == 400
         assert demo.state()["first_frame"] == expected

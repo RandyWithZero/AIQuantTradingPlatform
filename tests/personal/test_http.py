@@ -90,7 +90,7 @@ def check_fence(stopped):
     assert stopped["status"] == "STOPPED" and stopped["allowed_actions"] == []
     assert exchange() == stopped
     for command in ({"action": "start", "config": stopped["config"]},
-                    {"action": "configure", "config": stopped["config"]},
+                    {"action": "configure", "base_config": stopped["config"], "config": stopped["config"]},
                     {"action": "pause"}, {"action": "stop"}):
         assert exchange(command, expected=400) == {"error": "CONTROL_DENIED"}
     # Cross a full automatic step without relying on the UI to suppress controls.
@@ -199,7 +199,8 @@ def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash,
         assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
         assert initial["live_enabled"] is initial["allow_options"] is False
         config = dict(initial["config"], route=route, qty=qty)
-        assert exchange({"action": "configure", "config": config})["config"] == config
+        setup = {"action": "configure", "base_config": initial["config"], "config": config}
+        assert exchange(setup)["config"] == config
         assert exchange({"action": "start", "config": config})["status"] == "RUNNING"
         paused = wait_for_fill_or_stop("PAUSE")
         assert paused["status"] == "PAUSED" and "exit" in paused["allowed_actions"]
@@ -311,13 +312,14 @@ def test_http_switch_model_restart(tmp_path, route, ccy, qty, minute, prices, or
         config = dict(initial["config"], route=route, qty=qty, model=original,
                       min_move_bps=101, stop_loss_bps=500)
         changed = dict(config, model=selected)
-        assert exchange({"action": "configure", "config": config})["config"] == config
+        setup = {"action": "configure", "base_config": initial["config"], "config": config}
+        assert exchange(setup)["config"] == config
         assert exchange({"action": "start", "config": config})["status"] == "RUNNING"
         observe(1, "RUNNING")  # HOLD has a MARK but no fill to wait for.
         paused = exchange({"action": "pause"})
         assert paused["status"] == "PAUSED" and paused["quotes"] == ticks[:1] and paused["config"] == config
         before = evidence(paused)
-        saved = exchange({"action": "configure", "config": changed})
+        saved = exchange({"action": "configure", "base_config": paused["config"], "config": changed})
         assert saved["config"] == changed and saved["logs"][-1]["code"] == "CONFIGURE"
         assert dict(saved, config=config, logs=saved["logs"][:-1], exit_id=paused["exit_id"]) == paused
         assert evidence(saved) == before

@@ -29,7 +29,7 @@ class ExitUnconfirmed(RuntimeError):
 
 
 class ConfigChanged(ValueError):
-    """The paused account no longer matches the settings shown at Start."""
+    """The saved settings changed since editing began or Start was displayed."""
 
 
 def settings(value, *, stored=False):
@@ -46,6 +46,14 @@ def settings(value, *, stored=False):
     require(type(move) is int and 0 <= move <= 10000 and value["stop_loss_bps"] <= 10000
             and (value["route"] == "US-S" or value["qty"] % 100 == 0), "INVALID_CONFIG")
     return dict(value, min_move_bps=move)
+
+
+def _check_config(expected, saved):
+    # Reject bool/float aliases before comparing. Keep a legacy snapshot's
+    # exact key set: a missing threshold is distinct from an explicit zero.
+    settings(expected)
+    if expected != saved:
+        raise ConfigChanged("CONFIG_CHANGED")
 
 
 def record(state, code):
@@ -309,7 +317,8 @@ class Engine:
             require(all(r.get("side") != "SELL" or r["status"] in ("FILLED", "REJECTED")
                         for r in s["orders"]), "CONTROL_DENIED")
             if action == "configure":
-                require(set(request) == {"action", "config"}, "INVALID_CONTROL")
+                require(set(request) == {"action", "base_config", "config"}, "INVALID_CONTROL")
+                _check_config(request["base_config"], s["config"])
                 config = settings(request["config"])
                 if s["quotes"]:
                     require(config["route"] == s["config"]["route"], "ROUTE_LOCKED")
@@ -318,12 +327,7 @@ class Engine:
                 s["config"] = config
             elif action == "start":
                 require(set(request) == {"action", "config"}, "INVALID_CONTROL")
-                expected = request["config"]
-                # Reject bool/float aliases before comparing. Preserve the exact
-                # key set of a legacy snapshot without defaulting missing input.
-                settings(expected)
-                if expected != s["config"]:
-                    raise ConfigChanged("CONFIG_CHANGED")
+                _check_config(request["config"], s["config"])
                 self._resume(s)
             else:
                 require(set(request) == {"action"}, "INVALID_CONTROL")

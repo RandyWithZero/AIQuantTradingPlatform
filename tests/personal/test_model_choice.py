@@ -35,7 +35,7 @@ def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, orig
     changed = dict(initial, model=selected)
     with closing(engine.Engine(path, db_mode="new")) as demo:
         assert demo.state()["config"]["model"] == "offline"
-        demo.control(dict(action="configure", config=initial))
+        demo.control(dict(action="configure", base_config=engine.DEFAULT, config=initial))
         identity = path.stat()
 
     with closing(engine.Engine(path, db_mode="existing")) as demo:
@@ -57,7 +57,7 @@ def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, orig
             assert history["orders"][0]["status"] == "FILLED"
 
         with no_execution(), patch.object(feed, "predict", wraps=feed.predict) as predict:
-            reply = demo.control(dict(action="configure", config=changed))
+            reply = demo.control(dict(action="configure", base_config=paused["config"], config=changed))
             assert reply["first_frame"] == first and reply["config"] == changed
             assert demo.replay_config() == changed
             predict.assert_not_called()
@@ -102,7 +102,8 @@ def test_reopen_rejects_misbound_hold(tmp_path, target, field, value, error):
         start(demo, route="HK-S", qty=200, model="hold_only", min_move_bps=101)
         demo.tick()
         paused = demo.control(dict(action="pause"))
-        demo.control(dict(action="configure", config=dict(paused["config"], model="offline")))
+        demo.control(dict(action="configure", base_config=paused["config"],
+                          config=dict(paused["config"], model="offline")))
         with demo._write():
             state = demo._load()
             assert state["first_frame"]["action"] == "HOLD"
@@ -234,7 +235,7 @@ def test_legacy_model_only_defaults_on_read(tmp_path):
         missing = dict(engine.DEFAULT)
         del missing["model"]
         with no_execution(), pytest.raises(ValueError, match="INVALID_CONFIG"):
-            demo.control(dict(action="configure", config=missing))
+            demo.control(dict(action="configure", base_config=engine.DEFAULT, config=missing))
         with demo._write():
             old = demo._load()
             del old["config"]["model"], old["config"]["min_move_bps"]
@@ -254,7 +255,7 @@ def test_invalid_model_never_falls_back(tmp_path, bad):
     with no_execution(), closing(engine.Engine(path, db_mode="new")) as demo:
         before = committed_opening(path)
         with pytest.raises(ValueError, match="INVALID_CONFIG"):
-            demo.control(dict(action="configure", config=dict(engine.DEFAULT, model=bad)))
+            demo.control(dict(action="configure", base_config=engine.DEFAULT, config=dict(engine.DEFAULT, model=bad)))
         assert committed_opening(path) == before
         with demo._write():
             state = demo._load()
@@ -273,8 +274,9 @@ def test_reopen_rejects_misattributed_buy(tmp_path, action):
     with closing(engine.Engine(path, db_mode="new")) as demo:
         demo.control(dict(action="start", config=engine.DEFAULT))
         demo.tick()
-        demo.control(dict(action="pause"))
-        demo.control(dict(action="configure", config=dict(engine.DEFAULT, model="hold_only")))
+        paused = demo.control(dict(action="pause"))
+        demo.control(dict(action="configure", base_config=paused["config"],
+                          config=dict(engine.DEFAULT, model="hold_only")))
         with demo._write():
             state = demo._load()
             # Even a sealed HOLD consistent with the new model contradicts the original BUY.

@@ -22,7 +22,7 @@ def start(demo, **changes):
     assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
     assert initial["live_enabled"] is initial["allow_options"] is False
     assert initial["allowed_actions"] == ["configure", "start", "stop"]
-    saved = demo.control(dict(action="configure", config=dict(DEFAULT, **changes)))
+    saved = demo.control(dict(action="configure", base_config=initial["config"], config=dict(DEFAULT, **changes)))
     assert demo.control(dict(action="start", config=saved["config"]))["allowed_actions"] == ["pause", "stop"]
 
 
@@ -125,7 +125,7 @@ def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
         assert before["config"]["stop_loss_bps"] == 700
         stale = dict(action="start", config=before["config"])
         tighter = dict(before["config"], stop_loss_bps=500)
-        saved = demo.control(dict(action="configure", config=tighter))
+        saved = demo.control(dict(action="configure", base_config=before["config"], config=tighter))
         assert saved["status"] == "PAUSED" and saved["config"] == tighter
         assert "start" in saved["allowed_actions"]
         monkeypatch.setattr(engine, "frame", lambda *args: pytest.fail("read past last mark"))
@@ -641,7 +641,7 @@ def test_fixed_scope(tmp_path, change):
     with closing(Engine(tmp_path / "demo.db")) as demo:
         before = demo.state()
         with pytest.raises(ValueError, match="INVALID_CONFIG"):
-            demo.control(dict(action="configure", config=dict(DEFAULT, **change)))
+            demo.control(dict(action="configure", base_config=before["config"], config=dict(DEFAULT, **change)))
         assert demo.state() == before
 
 
@@ -727,6 +727,104 @@ def test_bilingual_desk_contract(tmp_path):
         assert exchange("POST", "/api/control", command)[0] == 400
 
 
+def check_config_conflict(demo, exchange, path, request, saved):
+    # Use the other editor's committed save as the baseline, including the exit ID.
+    before = committed_opening(path)
+    assert before[0]["config"] == saved["config"] and saved["status"] == "PAUSED"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+        version = data_version(reader)
+        rows = [reader.execute(sql).fetchall() for sql in QUERIES.values()]
+        statements = []
+        with ExitStack() as checks:
+            demo.db.set_trace_callback(statements.append)
+            checks.callback(demo.db.set_trace_callback, None)
+            resume = checks.enter_context(patch.object(demo, "_resume", wraps=demo._resume))
+            save = checks.enter_context(patch.object(demo, "_save", wraps=demo._save))
+            assert exchange("POST", "/api/control", request) == (409, {"error": "CONFIG_CHANGED"})
+            resume.assert_not_called()
+            save.assert_not_called()
+        assert statements[0] == "BEGIN IMMEDIATE" and statements[-1] == "ROLLBACK"
+        assert any("FROM demo" in sql for sql in statements[1:-1])
+        assert all(sql.startswith("SELECT ") for sql in statements[1:-1])
+        demo.tick()
+        assert exchange("GET", "/api/state") == (200, saved)
+        assert [reader.execute(sql).fetchall() for sql in QUERIES.values()] == rows
+        assert data_version(reader) == version
+    assert committed_opening(path) == before
+
+
+@pytest.mark.parametrize("holding", [False, True], ids=["fresh", "after-fill"])
+def test_http_configure_edit_base(tmp_path, holding):
+    path = tmp_path / "demo.db"
+    with desk(tmp_path) as (demo, exchange):
+        if holding:
+            start(demo)
+            demo.tick()
+            demo.control({"action": "pause"})
+        code, page_a = exchange("GET", "/api/state")
+        base = page_a["config"]
+        assert code == 200 and base == DEFAULT and (base["qty"], base["max_shares"]) == (10, 200)
+        assert len(page_a["quotes"]) == len(page_a["orders"]) == len(page_a["fills"]) == int(holding)
+        stale = dict(action="configure", base_config=base, config=dict(base, qty=11))
+
+        # B tightens the cap while A edits only quantity. A must not restore 200.
+        tight = dict(base, max_shares=10)
+        command = dict(action="configure", base_config=base, config=tight)
+        code, saved = exchange("POST", "/api/control", command)
+        assert code == 200 and saved["config"] == tight
+        check_config_conflict(demo, exchange, path, stale, saved)
+
+        code, fresh = exchange("GET", "/api/state")
+        assert code == 200 and fresh == saved
+        revised = dict(fresh["config"], qty=9)
+        command = dict(action="configure", base_config=fresh["config"], config=revised)
+        code, edited = exchange("POST", "/api/control", command)
+        assert code == 200 and edited["status"] == "PAUSED" and edited["config"] == dict(tight, qty=9)
+        assert committed_opening(path)[0]["config"] == revised
+        if holding:
+            # A matching baseline cannot override the market or loosen a filled position's stop.
+            for change, error in ((dict(route="HK-S", qty=100), "ROUTE_LOCKED"),
+                                  (dict(stop_loss_bps=501), "STOP_LOCKED")):
+                with pytest.raises(ValueError, match=f"^{error}$"):
+                    demo.control(dict(action="configure", base_config=revised, config=dict(revised, **change)))
+            assert demo.state() == edited
+
+        code, stopped = exchange("POST", "/api/control", {"action": "stop"})
+        assert code == 200 and stopped["stop_reason"] == "STOP"
+        with patch.object(engine, "_check_config", wraps=engine._check_config) as compare:
+            assert exchange("POST", "/api/control", stale) == (400, {"error": "CONTROL_DENIED"})
+            compare.assert_not_called()
+        assert exchange("GET", "/api/state") == (200, stopped)
+
+
+def test_http_configure_requires_exact_base(tmp_path):
+    with desk(tmp_path) as (demo, exchange):
+        initial = demo.state()
+        old_client = dict(action="configure", config=dict(DEFAULT, qty=11))
+        denied = (400, {"error": "CONTROL_DENIED"})
+        assert exchange("POST", "/api/control", old_client) == denied
+        with pytest.raises(ValueError, match="^INVALID_CONTROL$"):
+            demo.control(old_client)
+        for invalid in (None, {}, dict(DEFAULT, min_move_bps=False), dict(DEFAULT, min_move_bps=0.0),
+                        dict(DEFAULT, extra=True)):
+            assert exchange("POST", "/api/control", dict(old_client, base_config=invalid)) == denied
+        legacy = {k: v for k, v in DEFAULT.items() if k != "min_move_bps"}
+        conflict = (409, {"error": "CONFIG_CHANGED"})
+        assert exchange("POST", "/api/control", dict(old_client, base_config=legacy)) == conflict
+        assert demo.state() == initial
+
+        with demo._write():
+            old = demo._load()
+            del old["config"]["min_move_bps"], old["config"]["model"]
+            demo._save(old)
+        code, displayed = exchange("GET", "/api/state")
+        assert code == 200 and displayed["config"] == legacy
+        assert exchange("POST", "/api/control", dict(old_client, base_config=DEFAULT)) == conflict
+        command = dict(action="configure", base_config=displayed["config"], config=dict(legacy, qty=11))
+        code, saved = exchange("POST", "/api/control", command)
+        assert code == 200 and saved["config"] == dict(DEFAULT, qty=11)
+
+
 @pytest.mark.parametrize("holding", [False, True], ids=["fresh", "after-fill"])
 @pytest.mark.parametrize("changed", [True, False], ids=["model-changed", "same-config"])
 def test_http_start_displayed_config(tmp_path, holding, changed):
@@ -737,40 +835,23 @@ def test_http_start_displayed_config(tmp_path, holding, changed):
             demo.tick()
             demo.control({"action": "pause"})
         shown = dict(DEFAULT, model="hold_only")
-        assert exchange("POST", "/api/control", dict(action="configure", config=shown))[0] == 200
+        setup = dict(action="configure", base_config=DEFAULT, config=shown)
+        assert exchange("POST", "/api/control", setup)[0] == 200
         code, page_a = exchange("GET", "/api/state")
         assert code == 200 and page_a["config"] == shown and page_a["status"] == "PAUSED"
         request = dict(action="start", config=page_a["config"])
 
         # Another client saves before A's next poll. A still submits its displayed values.
         current = dict(shown, model="offline") if changed else shown.copy()
-        code, page_b = exchange("POST", "/api/control", dict(action="configure", config=current))
+        command = dict(action="configure", base_config=page_a["config"], config=current)
+        code, page_b = exchange("POST", "/api/control", command)
         assert code == 200 and page_b["config"] == current and page_b["status"] == "PAUSED"
-        before = committed_opening(path)
-        history, ledger, postings = before
+        history, ledger, postings = committed_opening(path)
         assert history["config"] == current and history["quotes"] == page_b["quotes"]
         assert len(history["quotes"]) == len(history["orders"]) == len(ledger["fills"]) == int(holding)
         assert [p[0] for p in postings] == (["BUY", "MARK"] if holding else [])
         if changed:
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
-                version = data_version(reader)
-                rows = [reader.execute(sql).fetchall() for sql in QUERIES.values()]
-                statements = []
-                with ExitStack() as checks:
-                    demo.db.set_trace_callback(statements.append)
-                    checks.callback(demo.db.set_trace_callback, None)
-                    resume = checks.enter_context(patch.object(demo, "_resume", wraps=demo._resume))
-                    assert exchange("POST", "/api/control", request) == (409, {"error": "CONFIG_CHANGED"})
-                    resume.assert_not_called()
-                # A preflight read outside the write transaction cannot guard Start.
-                assert statements[0] == "BEGIN IMMEDIATE" and statements[-1] == "ROLLBACK"
-                assert any("FROM demo" in sql for sql in statements[1:-1])
-                assert all(sql.startswith("SELECT ") for sql in statements[1:-1])
-                demo.tick()
-                assert exchange("GET", "/api/state") == (200, page_b)
-                assert [reader.execute(sql).fetchall() for sql in QUERIES.values()] == rows
-                assert data_version(reader) == version
-            assert committed_opening(path) == before
+            check_config_conflict(demo, exchange, path, request, page_b)
         else:
             code, running = exchange("POST", "/api/control", request)
             assert code == 200 and running["status"] == "RUNNING" and running["config"] == shown

@@ -54,12 +54,15 @@ def test_saved_strategy_replay(tmp_path, route, currency, qty, price, at):
         demo.tick()
         paused = demo.control({"action": "pause"})
         assert len(paused["fills"]) == 1 and paused["first_frame"]["min_move_bps"] == 0
+        base = paused["config"]
         for model, threshold, outcome in (("offline", 101, "FILLED"), ("hold_only", 101, "HOLD"),
                                           ("offline", 102, "HOLD"), ("offline", 101, "REJECTED")):
             limit = qty * price - int(outcome == "REJECTED")
-            config = dict(paused["config"], model=model, min_move_bps=threshold, max_order_minor=limit)
-            code, saved = exchange("POST", "/api/control", dict(action="configure", config=config))
+            config = dict(base, model=model, min_move_bps=threshold, max_order_minor=limit)
+            command = dict(action="configure", base_config=base, config=config)
+            code, saved = exchange("POST", "/api/control", command)
             assert code == 200 and saved["config"] == config
+            base = saved["config"]
             assert saved["first_frame"] == paused["first_frame"]
             assert exchange("GET", "/api/state") == (200, saved)
             with isolated(demo, db) as statements, patch.object(
@@ -93,7 +96,7 @@ def test_replay_request_and_failure_isolation(tmp_path, missing):
         code, state = exchange("GET", "/api/state")
         assert code == 200 and state["config"]["model"] == "offline" and state["first_frame"] is None
         for invalid in (None, "", "unknown", ["offline"]):
-            command = dict(action="configure", config=dict(engine.DEFAULT, model=invalid))
+            command = dict(action="configure", base_config=state["config"], config=dict(engine.DEFAULT, model=invalid))
             assert exchange("POST", "/api/control", command) == (400, {"error": "CONTROL_DENIED"})
         assert exchange("GET", "/api/state") == (200, state)
         with isolated(demo, db) as statements, patch.object(
