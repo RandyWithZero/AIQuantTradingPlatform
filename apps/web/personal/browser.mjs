@@ -441,12 +441,22 @@ async function exercise(page) {
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
       faults.push('unexpected request')
   })
+  let saved
   const read = async (path,action,options) => {
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === origin+path,options),action?.(),
     ])
     assert.equal(response.status(),200)
-    return readState(await response.json())
+    const next = readState(await response.json())
+    if (path === '/api/control') {
+      const sent = response.request().postDataJSON()
+      if (sent.action === 'start') {
+        assert.deepEqual(sent,{action:'start',config:saved})
+        assert.deepEqual(next.config,saved)
+      }
+    }
+    saved = next.config
+    return next
   }
   const poll = (action,options) => read('/api/state',action,options)
   const press = (name,options) => read('/api/control',() => page.getByRole('button',{name,exact:true}).click(options))

@@ -1,4 +1,4 @@
-import {canApplyConfig,confirmed,permitted,readState,stopReason} from './state.mjs'
+import {canApplyConfig,confirmed,permitted,readState,sameConfig,stopReason} from './state.mjs'
 import {exitBasis,exitProblem,exitResult,reasonLabel} from './exit.mjs'
 
 export function controlNotice({action,outcome,reason},t) {
@@ -13,7 +13,8 @@ export function controlNotice({action,outcome,reason},t) {
     rejected:t('rejectedSale')+' · '+reasonLabel(reason,t),
     halted:action === 'exit' ? t('priorityStop') : t('resumeStop'),
     denied:t('requestFailed'),
-    unknown:t('outcomeUnknown'),
+    conflict:t('startConflict'),
+    unknown:action === 'start' && reason === 'CONFIG_CHANGED' ? t('startMismatch') : t('outcomeUnknown'),
     scope:t('scope'),
   }
   return labels[action]+' · '+results[outcome]
@@ -32,6 +33,12 @@ export async function request(command,signal) {
     ...(command ? {method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(command)} : {}),
   })
+  return readResponse(command,response)
+}
+
+export async function readResponse(command,response) {
+  if (command?.action === 'start' && response.status === 409 &&
+      (await response.json())?.error === 'CONFIG_CHANGED') throw new Error('conflict')
   if (response.status !== 200) throw new Error([400,403,409,422].includes(response.status) ? 'denied' : 'unknown')
   return response.json()
 }
@@ -62,6 +69,17 @@ export function controller(send,paint) {
       if (ticket && action && outcome === 'pending' &&
           (command.action !== 'stop' || action === 'stop')) return
       if (unresolved && command.action !== 'stop') return
+      if (command.action === 'start') {
+        // Never substitute a newer poll for the settings on the clicked render.
+        if (!sameConfig(data.config,command.config)) {
+          action = 'start'
+          outcome = 'conflict'
+          reason = null
+          render()
+          return
+        }
+        command = {action:'start',config:{...command.config}}
+      }
       if (command.action === 'exit') {
         const {exit_id,qty} = command
         if (exit_id !== data.exit_id || submitted.has(exit_id) || exitProblem(data,qty)) return
@@ -100,6 +118,10 @@ export function controller(send,paint) {
       if (command?.action === 'exit') {
         outcome = result?.outcome ?? 'unknown'
         reason = result?.reason ?? null
+      } else if (command?.action === 'start' && !sameConfig(data.config,command.config)) {
+        // Keep the verified state and emergency controls, but do not credit this POST.
+        outcome = 'unknown'
+        reason = 'CONFIG_CHANGED'
       } else if (command?.action === 'start' && stopReason(data) === 'STOP_LOSS') outcome = 'halted'
       else if (command) outcome = confirmed(data,command) ? 'confirmed' : 'unknown'
       else clearCompletedReceipt()
@@ -115,7 +137,7 @@ export function controller(send,paint) {
         return
       }
       if (command.action === 'exit' && failure === 'denied') unresolved = null
-      outcome = failure
+      outcome = command.action === 'start' && error?.message === 'conflict' ? 'conflict' : failure
     } finally {
       clearTimeout(timeout)
       if (ticket === current) {

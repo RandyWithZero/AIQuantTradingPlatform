@@ -164,7 +164,8 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
         busy ? t('reading') : t('unavailable')}</strong>
       <div className="actions">
         <button disabled={busy} onClick={() => desk.update()}>{t('refresh')}</button>
-        <button className="primary" disabled={!can('start') || dirty} onClick={() => run('start')}>{t('start')}</button>
+        <button className="primary" disabled={!can('start') || dirty}
+          onClick={() => desk.update({action:'start',config:data.config})}>{t('start')}</button>
         <button disabled={!canPause} onClick={() => run('pause')}>{t('pause')}</button>
       </div>
       {data?.status === 'RUNNING' && <p id="leave-running" role="status">
