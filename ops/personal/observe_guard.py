@@ -87,6 +87,7 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
 
     answer(cid)
     phase = "armed"
+    pulse_ack = None
     root = None
     live = set()
     failed = executed = False
@@ -112,6 +113,8 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
             require(kind == "pulse" or (kind == "release" and msg["root"] == root),
                     "unexpected target start")
             if kind == "release":
+                require(pulse_ack is not None and msg.get("pulse_ack") == pulse_ack,
+                        "unbound release")
                 phase = "tracking"
         else:
             require(phase == "tracking", "unexpected event after drain")
@@ -133,10 +136,14 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
             else:
                 require(kind in ("pulse", "output"), "unknown event")
         persist(log, msg)
-        answer(msg["challenge"])
         if phase == "first_pulse" and kind == "pulse":
+            # Only this observer can supply the fresh suffix after persistence.
+            pulse_ack = msg["challenge"] + "." + secrets.token_hex(16)
+            answer(pulse_ack)
             phase = "release"
             print("Ops observing", cid, "first pulse acknowledged, awaiting Console release", flush=True)
+        else:
+            answer(msg["challenge"])
     require(phase in ("complete", "failed"), "incomplete observation")
     return phase == "failed"
 

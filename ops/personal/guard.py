@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import signal
@@ -77,6 +78,7 @@ class Channel:
         self.sequence = 0
         self.next_beat = 0
         self.deadline = None
+        self.pulse_ack = None
 
     def receive(self, end):
         data = bytearray()
@@ -99,11 +101,21 @@ class Channel:
         end = time.monotonic() + min(ACK_LIMIT, remaining())
         self.sequence += 1
         challenge = secrets.token_hex(16)
+        if kind == "release":
+            require(self.pulse_ack is not None, "missing first pulse ACK")
+            fields["pulse_ack"] = self.pulse_ack
         event = dict(seq=self.sequence, event=kind, time_ns=time.time_ns(),
                      challenge=challenge, **fields)
         wire = (json.dumps(event, separators=(",", ":")) + "\n").encode()
         require(os.write(1, wire) == len(wire), "short event")
-        require(self.receive(end) == challenge, "out of sequence")
+        reply = self.receive(end)
+        if kind == "pulse" and self.pulse_ack is None:
+            echoed, _, nonce = reply.partition(".")
+            require(echoed == challenge, "out of sequence")
+            require(re.fullmatch("[0-9a-f]{32}", nonce), "invalid first pulse ACK")
+            self.pulse_ack = reply
+        else:
+            require(reply == challenge, "out of sequence")
         timely(end)
         self.deadline = end
         now = time.monotonic()

@@ -161,11 +161,13 @@ def test_silent_attach_after_release(monkeypatch):
 
 def test_observer_rejects_early_drain(monkeypatch):
     monkeypatch.setattr(ops, "remaining", lambda: 10)
+    monkeypatch.setattr(ops, "secrets", SimpleNamespace(token_hex=lambda _: "b"*32))
     persisted = Mock()
     monkeypatch.setattr(ops, "persist", persisted)
     events = [
         dict(guard.BINDING, event="armed", cid=CID, root=ROOT, guard="digest"),
-        dict(event="ready"), dict(event="pulse"), dict(event="release", root=ROOT),
+        dict(event="ready"), dict(event="pulse"),
+        dict(event="release", root=ROOT, pulse_ack=f"{3:032x}." + "b"*32),
         dict(event="exec", tid=ROOT),
         dict(event="birth", parent=ROOT, tid=CHILD), dict(event="exit", tid=ROOT, code=0),
         dict(event="drained", failed=False),
@@ -183,6 +185,7 @@ def test_observer_rejects_early_drain(monkeypatch):
 def test_original_release_deadline(monkeypatch, delay):
     now = 0.0
     channel = guard.Channel(hashlib.sha256(bytes(32)).hexdigest())
+    channel.pulse_ack = "b"*32 + "." + "c"*32
     trace = Mock()
 
     def select(fds, _, unused, timeout):
@@ -234,6 +237,7 @@ def test_original_release_deadline(monkeypatch, delay):
     ("queued_before_pulse", "premature release"),
     ("pulse_ack", "premature release"),
     ("wrong_ack", "out of sequence"),
+    ("bare_ack", "invalid first pulse ACK"),
     ("queued_at_ack", "premature release"),
     ("after_ack", None),
 ])
@@ -267,6 +271,8 @@ def test_release_window(monkeypatch, arrival, error):
         reply = sent[-1]["challenge"]
         if kind == "pulse" and arrival == "wrong_ack":
             reply = sent[-2]["challenge"]
+        if kind == "pulse" and arrival != "bare_ack":
+            reply += "." + "b"*32
         return b"0"*64 + b" " + reply.encode() + b"\n"
 
     def select(fds, _, unused, timeout):
@@ -306,13 +312,14 @@ def test_release_window(monkeypatch, arrival, error):
         stop.assert_not_called()
         assert [row["event"] for row in sent] == [
             "armed", "ready", "pulse", "release", "exec", "exit", "drained"]
+        assert sent[3]["pulse_ack"] == sent[2]["challenge"] + "." + "b"*32
     else:
         with pytest.raises(RuntimeError, match=error):
             supervise()
         stream.assert_not_called()
         stop.assert_called_once_with({ROOT})
         expected = ["armed", "ready"]
-        if arrival in ("pulse_ack", "queued_at_ack", "wrong_ack"):
+        if arrival in ("pulse_ack", "queued_at_ack", "wrong_ack", "bare_ack"):
             expected.append("pulse")
         assert [row["event"] for row in sent] == expected
 
@@ -385,16 +392,36 @@ def observation(monkeypatch, tmp_path):
         return pipe
 
     index = 0
+    queued = b""
+
+    def frame(row, seq):
+        return json.dumps(dict(row, seq=seq, challenge=f"{seq:032x}")).encode() + b"\n"
 
     def read(fd, size):
-        nonlocal index
+        nonlocal index, queued
         assert fd == 8
+        if queued:
+            data, queued = queued, b""
+            return data
         if index < len(rows):
             row = rows[index]
             index += 1
             if case.late and row["event"] == "exec":
                 clock[0] = 1.6
-            return json.dumps(dict(row, seq=index, challenge=f"{index:032x}")).encode() + b"\n"
+            if row["event"] == "pulse" and case.fault in ("same", "split", "partial", "legacy"):
+                # Construct the complete release before watch can send the ACK.
+                pulse = frame(row, index)
+                stale = f"{index:032x}." + "f"*32
+                release = rows[index] if case.fault == "legacy" else dict(rows[index], pulse_ack=stale)
+                early = frame(release, index + 1)
+                index += 1
+                cut = {"split": 0, "partial": len(early)//2}.get(case.fault, len(early))
+                queued = early[cut:]
+                return pulse + early[:cut]
+            if row["event"] == "release" and case.fault != "skip":
+                ack = case.pipe.stdin.write.call_args_list[3].args[0].split()[1].decode()
+                row = dict(row, pulse_ack=ack)
+            return frame(row, index)
         if index == len(rows):
             index += 1
             return {"short": b"{", "bad": b"!\n"}.get(case.fault, b"")
@@ -421,7 +448,7 @@ def observation(monkeypatch, tmp_path):
     return case
 
 
-@pytest.mark.parametrize("fault", ["skip", "pulse_epipe", "normal"])
+@pytest.mark.parametrize("fault", ["skip", "pulse_epipe", "same", "split", "partial", "legacy", "normal"])
 def test_watch_requires_first_pulse(observation, fault, capsys):
     case = observation
     case.code = 0
@@ -434,6 +461,9 @@ def test_watch_requires_first_pulse(observation, fault, capsys):
     elif fault == "pulse_epipe":
         with pytest.raises(BrokenPipeError):
             case.watch()
+    elif fault != "normal":
+        with pytest.raises(RuntimeError, match="unbound release"):
+            case.watch()
     else:
         case.watch()
     events = [row["event"] for row in case.log()]
@@ -443,12 +473,18 @@ def test_watch_requires_first_pulse(observation, fault, capsys):
         assert events == ["bind", "armed", "ready", "pulse", "release", "exec",
                           "exit", "drained", "instance_exit"]
         assert case.pipe.stdin.flush.call_count == 8
+        writes = case.pipe.stdin.write.call_args_list
+        assert case.log()[4]["pulse_ack"] == writes[3].args[0].split()[1].decode()
+        assert writes[4].args[0].split()[1] == f"{4:032x}".encode()
         assert "kill" not in case.calls
     else:
-        assert notices == 0
-        assert events == (["bind", "armed", "ready"] + (["pulse"] if fault == "pulse_epipe" else [])
+        assert notices == int(fault not in ("skip", "pulse_epipe"))
+        assert events == (["bind", "armed", "ready"] + ([] if fault == "skip" else ["pulse"])
                           + ["instance_exit", "incomplete_or_failed"])
-        assert case.pipe.stdin.flush.call_count == (4 if fault == "pulse_epipe" else 3)
+        expected = 3 if fault == "skip" else 4
+        assert case.pipe.stdin.write.call_count == case.pipe.stdin.flush.call_count == expected
+        if expected == 4:
+            assert case.pipe.stdin.write.call_args.args[0].split()[1].startswith(f"{3:032x}.".encode())
         assert case.calls.count("kill") == 1
 
 
