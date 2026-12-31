@@ -2,7 +2,7 @@
 
 from contextlib import ExitStack, closing, contextmanager
 from os.path import samestat
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -283,17 +283,27 @@ def test_http_legacy_threshold_restart(tmp_path, route, currency, qty, price, at
         code, resumed = exchange("POST", "/api/control", dict(action="start", config=restored["config"]))
         assert code == 200 and resumed["status"] == "RUNNING" and resumed["quotes"] == [quote]
         predict.assert_not_called()
-        reopened.tick()
-        predict.assert_called_once_with(route, 1, dict(model="offline", min_move_bps=102))
-        reopened.tick()
-        reopened.tick()
-        after, book, rows = committed_opening(path)
-        assert after["config"] == changed and after["first_frame"] == first and after["orders"] == [order]
-        assert (after["status"], after["stop_reason"]) == ("STOPPED", "STOP_LOSS")
-        assert len(after["quotes"]) == 4 and after["quotes"][0] == quote
-        assert rows == entries + [("MARK", tick, 0, 0, 0) for tick in after["quotes"][1:]]
-        assert book["fills"] == [fill] and book["accounts"] == ledger["accounts"]
-        assert book["metrics"][0]["fees_minor"] == 100
+
+        # A skipped slot can still trigger the stop and leave a self-consistent journal.
+        minute, prices = {
+            "US-S": ("13:30", (1020, 990, 950)),
+            "HK-S": ("05:00", (2040, 1980, 1900)),
+        }[route]
+        quotes, marks, predictions = [quote], [], []
+        for index, expected_price in enumerate(prices, start=1):
+            tick = dict(route=route, at=f"2026-03-09T{minute}:{index:02d}.000Z", price_minor=expected_price)
+            quotes.append(tick)
+            marks.append(("MARK", tick, 0, 0, 0))
+            predictions.append(call(route, index, dict(model="offline", min_move_bps=102)))
+            reopened.tick()
+            assert predict.call_args_list == predictions
+            after, book, rows = committed_opening(path)
+            assert after["quotes"] == quotes and rows == entries + marks
+            expected = ("STOPPED", "STOP_LOSS") if index == 3 else ("RUNNING", None)
+            assert (after["status"], after["stop_reason"]) == expected
+            assert after["config"] == changed and after["first_frame"] == first and after["orders"] == [order]
+            assert book["fills"] == [fill] and book["accounts"] == ledger["accounts"]
+            assert book["metrics"][0]["fees_minor"] == 100
 
 
 def test_legacy_model_only_defaults_on_read(tmp_path):
