@@ -116,7 +116,8 @@ class Channel:
             timely(self.deadline)
         require(not select.select([0], [], [], 0)[0], "observer disconnected or unsolicited input")
         if time.monotonic() >= self.next_beat:
-            self.record("pulse")
+            return self.record("pulse")
+        return None
 
     def resume(self, tid, deliver=0):
         timely(self.deadline)
@@ -294,9 +295,13 @@ def early_release(*_):
 def await_release(channel, wake):
     signal.signal(signal.SIGUSR1, early_release)
     channel.record("ready")
-    # Until the ready ACK has been validated, USR1 is fatal. Even a queued
-    # wakeup byte from the preceding phase must never serve as consent.
+    # Keep the rejecting handler through the first scheduled pulse and its
+    # authenticated ACK. Never carry a pending wakeup across this boundary.
+    while (deadline := channel.check()) is None:
+        timeout = max(0, channel.next_beat - time.monotonic())
+        require(not select.select([wake, 0], [], [], timeout)[0], "premature release or input")
     require(not select.select([wake], [], [], 0)[0], "premature release")
+    timely(deadline)
     signal.signal(signal.SIGUSR1, lambda *_: None)
     while True:
         channel.check()

@@ -105,7 +105,9 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
             phase = "ready"
         elif phase == "ready":
             require(kind == "ready", "missing takeover")
-            phase = "release"
+            phase = "first_pulse"
+        elif phase == "first_pulse":
+            require(kind == "pulse", "missing first pulse")
         elif phase == "release":
             require(kind == "pulse" or (kind == "release" and msg["root"] == root),
                     "unexpected target start")
@@ -131,10 +133,10 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
             else:
                 require(kind in ("pulse", "output"), "unknown event")
         persist(log, msg)
-        if kind == "ready":
-            # Publication precedes the ACK that enables the signal handler.
-            print("Ops observing", cid, "awaiting Console release", flush=True)
         answer(msg["challenge"])
+        if phase == "first_pulse" and kind == "pulse":
+            phase = "release"
+            print("Ops observing", cid, "first pulse acknowledged, awaiting Console release", flush=True)
     require(phase in ("complete", "failed"), "incomplete observation")
     return phase == "failed"
 

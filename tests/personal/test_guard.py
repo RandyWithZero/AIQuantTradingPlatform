@@ -165,7 +165,8 @@ def test_observer_rejects_early_drain(monkeypatch):
     monkeypatch.setattr(ops, "persist", persisted)
     events = [
         dict(guard.BINDING, event="armed", cid=CID, root=ROOT, guard="digest"),
-        dict(event="ready"), dict(event="release", root=ROOT), dict(event="exec", tid=ROOT),
+        dict(event="ready"), dict(event="pulse"), dict(event="release", root=ROOT),
+        dict(event="exec", tid=ROOT),
         dict(event="birth", parent=ROOT, tid=CHILD), dict(event="exit", tid=ROOT, code=0),
         dict(event="drained", failed=False),
     ]
@@ -174,8 +175,8 @@ def test_observer_rejects_early_drain(monkeypatch):
     pipe = SimpleNamespace(stdin=BytesIO(), stdout=rows)
     with pytest.raises(RuntimeError, match="incomplete tree"):
         ops.collect(pipe, None, CID, bytes(32), "digest", pipe.stdout)
-    assert persisted.call_count == 6
-    assert pipe.stdin.getvalue().count(b"\n") == 7  # hello plus ACKs through parent exit
+    assert persisted.call_count == 7
+    assert pipe.stdin.getvalue().count(b"\n") == 8  # hello plus ACKs through parent exit
 
 
 @pytest.mark.parametrize("delay", ["select", "read", "before_resume", "renewed", "none"])
@@ -227,43 +228,93 @@ def test_original_release_deadline(monkeypatch, delay):
             assert channel.sequence == 2 and channel.deadline == 1.5
 
 
-@pytest.mark.parametrize("arrival", ["before_ack", "queued", "after_ack"])
-def test_release_window(monkeypatch, arrival):
+@pytest.mark.parametrize("arrival,error", [
+    ("ready_ack", "premature release"),
+    ("before_pulse", "premature release"),
+    ("queued_before_pulse", "premature release"),
+    ("pulse_ack", "premature release"),
+    ("wrong_ack", "out of sequence"),
+    ("queued_at_ack", "premature release"),
+    ("after_ack", None),
+])
+def test_release_window(monkeypatch, arrival, error):
+    # Keep the production heartbeat clock, challenge validation and release
+    # path. Only the descriptors, signal delivery and target are synthetic.
     handler = None
-    channel = Journal()
-    calls = []
+    now = 0.0
+    channel = guard.Channel(hashlib.sha256(bytes(32)).hexdigest())
+    sent = []
+    stream = Mock(return_value=[("exec", dict(tid=ROOT)), ("exit", dict(tid=ROOT, code=0))])
+    stop = Mock()
 
     def install(sig, callback):
         nonlocal handler
         assert sig == signal.SIGUSR1
         handler = callback
 
-    def ready(kind):
-        assert kind == "ready"
-        if arrival == "before_ack":
-            handler(signal.SIGUSR1, None)
-        calls.append("ack")
+    def write(fd, data):
+        assert fd == 1
+        sent.append(json.loads(data))
+        return len(data)
 
-    def select(fds, *args):
-        if len(fds) == 1:
-            return ([8] if arrival == "queued" else [], [], [])
-        assert calls == ["ack"]
+    def read(fd, size):
+        if fd == 8:
+            return bytes([signal.SIGUSR1])
+        assert fd == 0
+        kind = sent[-1]["event"]
+        if (kind, arrival) in (("ready", "ready_ack"), ("pulse", "pulse_ack")):
+            handler(signal.SIGUSR1, None)
+        reply = sent[-1]["challenge"]
+        if kind == "pulse" and arrival == "wrong_ack":
+            reply = sent[-2]["challenge"]
+        return b"0"*64 + b" " + reply.encode() + b"\n"
+
+    def select(fds, _, unused, timeout):
+        nonlocal now
+        if fds == [0]:
+            return ([0] if timeout else [], [], [])
+        if fds == [8]:
+            return ([8] if arrival == "queued_at_ack" else [], [], [])
+        assert fds == [8, 0]
+        if sent[-1]["event"] == "ready":
+            if arrival == "before_pulse":
+                handler(signal.SIGUSR1, None)
+            if arrival == "queued_before_pulse":
+                return ([8], [], [])
+            assert timeout == guard.HEARTBEAT
+            now += timeout
+            return ([], [], [])
+        assert sent[-1]["event"] == "pulse" and now == guard.HEARTBEAT
         handler(signal.SIGUSR1, None)
         return ([8], [], [])
 
+    monkeypatch.setattr(guard, "remaining", lambda: 10)
+    monkeypatch.setattr(guard, "time", SimpleNamespace(monotonic=lambda: now, time_ns=lambda: 0))
+    monkeypatch.setattr(guard, "secrets", SimpleNamespace(token_hex=lambda _: f"{len(sent):032x}"))
     monkeypatch.setattr(guard, "signal", SimpleNamespace(SIGUSR1=signal.SIGUSR1, signal=install))
     monkeypatch.setattr(guard, "select", SimpleNamespace(select=select))
-    monkeypatch.setattr(guard, "os", SimpleNamespace(read=lambda *_: bytes([signal.SIGUSR1])))
-    channel.record = ready
-    channel.check = Mock()
-    if arrival == "after_ack":
-        guard.await_release(channel, 8)
+    monkeypatch.setattr(guard, "os", SimpleNamespace(read=read, write=write))
+
+    def supervise():
+        return guard.supervise(channel, CID, ROOT, lambda: guard.await_release(channel, 8),
+                               stream, stop)
+
+    if error is None:
+        assert supervise() == 0
         assert handler is guard.early_release
-        channel.check.assert_called_once()
+        stream.assert_called_once()
+        stop.assert_not_called()
+        assert [row["event"] for row in sent] == [
+            "armed", "ready", "pulse", "release", "exec", "exit", "drained"]
     else:
-        with pytest.raises(RuntimeError, match="premature release"):
-            guard.await_release(channel, 8)
-        channel.check.assert_not_called()
+        with pytest.raises(RuntimeError, match=error):
+            supervise()
+        stream.assert_not_called()
+        stop.assert_called_once_with({ROOT})
+        expected = ["armed", "ready"]
+        if arrival in ("pulse_ack", "queued_at_ack", "wrong_ack"):
+            expected.append("pulse")
+        assert [row["event"] for row in sent] == expected
 
 
 @pytest.fixture
@@ -286,7 +337,8 @@ def observation(monkeypatch, tmp_path):
         Mounts=[dict(Destination=path, RW=False, Type="bind") for path in ("/src", "/guard.py")])
     calls = []
     rows = [dict(guard.BINDING, event="armed", cid=CID, root=ROOT, guard=source),
-            dict(event="ready"), dict(event="release", root=ROOT), dict(event="exec", tid=ROOT)]
+            dict(event="ready"), dict(event="pulse"), dict(event="release", root=ROOT),
+            dict(event="exec", tid=ROOT)]
     case = SimpleNamespace(calls=calls, rows=rows, fault="eof", switch=None, code=137,
                            attach=0, wait_error=False, deny_stop=False, late=False)
     clock = [0.0]
@@ -323,11 +375,13 @@ def observation(monkeypatch, tmp_path):
         assert cmd == ops.DOCKER + ["attach", "--sig-proxy=false", CID]
         calls.append("attach")
         pipe = Mock()
+        case.pipe = pipe
         pipe.wait.return_value = pipe.poll.return_value = case.attach
         pipe.stdout.fileno.return_value = 8
-        if case.fault == "epipe":
-            # hello, armed, ready and release succeed. The exec ACK fails.
-            pipe.stdin.flush.side_effect = [None]*4 + [BrokenPipeError("lost ACK pipe")]
+        if case.fault in ("epipe", "pulse_epipe"):
+            # The initial hello precedes the event acknowledgements.
+            before = 3 if case.fault == "pulse_epipe" else 5
+            pipe.stdin.flush.side_effect = [None]*before + [BrokenPipeError("lost ACK pipe")]
         return pipe
 
     index = 0
@@ -338,7 +392,7 @@ def observation(monkeypatch, tmp_path):
         if index < len(rows):
             row = rows[index]
             index += 1
-            if case.late and index == 4:
+            if case.late and row["event"] == "exec":
                 clock[0] = 1.6
             return json.dumps(dict(row, seq=index, challenge=f"{index:032x}")).encode() + b"\n"
         if index == len(rows):
@@ -351,7 +405,7 @@ def observation(monkeypatch, tmp_path):
         return ([] if silent else fds, [], [])
 
     def sync(_):
-        if case.fault == "disk" and index == 4:
+        if case.fault == "disk" and index and rows[index-1]["event"] == "exec":
             raise OSError("journal unavailable")
 
     monkeypatch.setattr(ops, "os", SimpleNamespace(environ={}, getenv=lambda k, d: d,
@@ -365,6 +419,37 @@ def observation(monkeypatch, tmp_path):
     case.watch = lambda: ops.watch(tmp_path, CID, image, "console-run", "ops-run")
     case.log = lambda: [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
     return case
+
+
+@pytest.mark.parametrize("fault", ["skip", "pulse_epipe", "normal"])
+def test_watch_requires_first_pulse(observation, fault, capsys):
+    case = observation
+    case.code = 0
+    case.fault = fault
+    case.rows.extend([dict(event="exit", tid=ROOT, code=0), dict(event="drained", failed=False)])
+    if fault == "skip":
+        del case.rows[2]
+        with pytest.raises(RuntimeError, match="missing first pulse"):
+            case.watch()
+    elif fault == "pulse_epipe":
+        with pytest.raises(BrokenPipeError):
+            case.watch()
+    else:
+        case.watch()
+    events = [row["event"] for row in case.log()]
+    notices = capsys.readouterr().out.count("awaiting Console release")
+    if fault == "normal":
+        assert notices == 1
+        assert events == ["bind", "armed", "ready", "pulse", "release", "exec",
+                          "exit", "drained", "instance_exit"]
+        assert case.pipe.stdin.flush.call_count == 8
+        assert "kill" not in case.calls
+    else:
+        assert notices == 0
+        assert events == (["bind", "armed", "ready"] + (["pulse"] if fault == "pulse_epipe" else [])
+                          + ["instance_exit", "incomplete_or_failed"])
+        assert case.pipe.stdin.flush.call_count == (4 if fault == "pulse_epipe" else 3)
+        assert case.calls.count("kill") == 1
 
 
 @pytest.mark.parametrize("fault,error", [
@@ -410,7 +495,10 @@ def test_watch_keeps_first_error_on_denied_stop(observation):
 
 
 @pytest.mark.parametrize("failed,code,attach,lost_wait", [
-    (False, 0, 0, False), (True, 1, 1, False), (True, 0, 0, False),
+    pytest.param(False, 0, 0, False, id="clean"),
+    pytest.param(False, 0, 0, True, id="only-wait-missing"),
+    pytest.param(False, 0, 1, False, id="only-attach-nonzero"),
+    (True, 1, 1, False), (True, 0, 0, False),
     (False, 125, 0, False), (True, 1, 0, True),
 ])
 def test_watch_captures_terminal_before_verdict(observation, failed, code, attach, lost_wait):
@@ -418,14 +506,17 @@ def test_watch_captures_terminal_before_verdict(observation, failed, code, attac
     case.code, case.attach, case.wait_error = code, attach, lost_wait
     case.rows.extend([dict(event="exit", tid=ROOT, code=int(failed)),
                       dict(event="drained", failed=failed)])
-    if failed or code:
+    if failed or code or attach or lost_wait:
         with pytest.raises(RuntimeError, match="failed observation"):
             case.watch()
         assert case.log()[-1]["failed_drain"] is failed
         assert case.log()[-1]["attach_code"] == attach
+        assert case.log()[-1]["clean_exit"] is (code == 0 and not lost_wait)
     else:
         case.watch()
     assert case.calls == ["inspect", "attach", "wait", "inspect"]
+    assert [r["event"] for r in case.log()[:9]] == [
+        "bind", "armed", "ready", "pulse", "release", "exec", "exit", "drained", "instance_exit"]
     end, = [r for r in case.log() if r["event"] == "instance_exit"]
     assert end == dict(event="instance_exit", cid=CID, started="original", finished="done",
                        code=code, wait_code=None if lost_wait else code, oom=False, error=False)
