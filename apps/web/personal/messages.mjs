@@ -166,6 +166,8 @@ export const messages = {
   unknownStop:['Stopped · reason unknown','已停机 · 原因未知'],
   saleUnverified:['Sale unverified. Check orders and fills. Do not resubmit.',
     '卖出未核实，请核对订单与成交，勿重发。'],
+  saleAlreadySubmitted:['This exit ID was already submitted. Check orders and fills. Do not resubmit.',
+    '当前退出号已提交，请核对订单与成交，勿重发。'],
   saleReceiptMissing:['No valid sale receipt received','未收到有效卖出回执'],
   checkedExit:['Reconciled original exit ID','已核对原退出号'],
   feesUnknown:['Cumulative fees unavailable','缺少累计费用'],

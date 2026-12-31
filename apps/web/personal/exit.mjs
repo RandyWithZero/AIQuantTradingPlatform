@@ -42,8 +42,11 @@ export function exitWarning(exitPending,outcome,t) {
   return t('saleUnverified')
 }
 
-export function exitNotice({action,outcome,exitPending,exitCheck},t) {
-  if (!exitCheck) return exitPending && action === 'exit' && outcome === 'unknown' ? t('saleReceiptMissing') : null
+export function exitNotice({data,action,outcome,exitPending,exitUsed,exitCheck},t) {
+  if (!exitCheck) {
+    if (!exitPending && exitUsed && permitted(data,'exit') && sharesHeld(data) > 0) return t('saleAlreadySubmitted')
+    return exitPending && action === 'exit' && outcome === 'unknown' ? t('saleReceiptMissing') : null
+  }
   const {exit_id,reason} = exitCheck
   const prefix = [t('saleReceiptMissing'),t('checkedExit')+' '+exit_id]
   switch (exitCheck.outcome) {

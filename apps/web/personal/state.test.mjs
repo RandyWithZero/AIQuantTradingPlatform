@@ -1189,10 +1189,47 @@ test('a recovered sale stays on its original ID and cannot settle a later sale',
   await desk.update()
   const {latest} = desk
   checkMissingReceipt(latest)
+  assert.equal(latest.exitUsed,true)
   assert.equal(latest.exitPending,true)
   for (const t of [zh,en]) assert.equal(exitWarning(latest.exitPending,latest.outcome,t),warningText(t))
   await desk.update(second)
   assert.deepEqual(desk.calls,['GET',sell,'GET','GET',second,'GET'])
+})
+
+test('a denied sale stays blocked on resume only for the submitted exit ID',async () => {
+  const same = {...pausedExit(),allowed_actions:['exit']}
+  const next = {...pausedExit(),exit_id:'second'}
+  await assert.rejects(readResponse(sell,{status:403}),/denied/)
+  const desk = controlSequence(pausedExit(),new Error('denied'),same,next)
+  await desk.update()
+  checkNotice(desk.latest,null,null)
+  await desk.update(sell)
+  assert.equal(desk.latest.outcome,'denied')
+  assert.equal(desk.latest.exitPending,false)
+  desk.suspend()
+  assert.equal(desk.latest.data,null)
+  assert.equal(desk.latest.outcome,null)
+  checkNotice(desk.latest,null,null)
+
+  await desk.resume()
+  assert.equal(desk.latest.data,same)
+  assert.equal(exitProblem(same,sell.qty),null)
+  assert.equal(desk.latest.exitUsed,true)
+  assert.equal(desk.latest.exitPending,false)
+  assert.equal(desk.latest.stopAllowed,false)
+  checkNotice(desk.latest,'当前退出号已提交，请核对订单与成交，勿重发。',
+    'This exit ID was already submitted. Check orders and fills. Do not resubmit.')
+  await desk.update(sell)
+  assert.deepEqual(desk.calls,['GET',sell,'GET'])
+
+  await desk.update()
+  assert.equal(desk.latest.data,next)
+  assert.equal(exitProblem(next,sell.qty),null)
+  assert.equal(desk.latest.exitUsed,false)
+  assert.equal(desk.latest.exitPending,false)
+  assert.equal(desk.latest.stopAllowed,true)
+  checkNotice(desk.latest,null,null)
+  assert.deepEqual(desk.calls,['GET',sell,'GET','GET'])
 })
 
 test('a denied GET cannot reject a lost sale and changing either ID clears the notice',async () => {

@@ -139,7 +139,7 @@ function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPe
   const dirty = !!draft
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
-  const notice = exitNotice({action,outcome,exitPending,exitCheck},t)
+  const notice = exitNotice({data,action,outcome,exitPending,exitUsed,exitCheck},t)
   const state = {
     PAUSED:t('paused'), RUNNING:t('running'), STOPPED:stoppedLabel(data,t),
     COMPLETE:t('complete'), REVIEW:t('review'),
