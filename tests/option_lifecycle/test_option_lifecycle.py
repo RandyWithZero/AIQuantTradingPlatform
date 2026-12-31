@@ -1,6 +1,7 @@
 """Static evidence for the two independent option rows of the simulator matrix."""
 
 import json
+import sqlite3
 import sys
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -11,6 +12,7 @@ import pytest
 
 from backend.options import lifecycle
 from backend.options.chain import Context, Rejected
+from backend.options.lifecycle.stress import terminal_stress
 from backend.options.market import preview_market
 
 
@@ -276,3 +278,42 @@ def test_cannot_substitute_another_valid_early_event(route):
     data = history(route)
     data["events"][3]["at"] = data["events"][3]["at"].replace(".000Z", ".001Z")
     reject("PLAN_MISMATCH", route, data)
+
+
+@pytest.mark.parametrize("route,currency,contracts,multiplier,per_contract,net", [
+    ("US-C", "USD", 1, 100, 100, 100),
+    ("US-P", "USD", 3, 37, 75, 75),
+    ("HK-C", "HKD", 2, 50, 50, 100),
+    ("HK-P", "HKD", 3, 40, 60, 60),
+])
+def test_terminal_stress(route, currency, contracts, multiplier, per_contract, net, monkeypatch):
+    # The offline fixture also rejects calls to other backend modules.
+    def no_database(*args, **kwargs):
+        pytest.fail("terminal stress opened a database")
+
+    monkeypatch.setattr(sqlite3, "connect", no_database)
+    result = terminal_stress(route=route, context=CONTEXT)
+    assert result == terminal_stress(route=route, context=CONTEXT)
+    # Only descriptive fields may leave the module. No submission payload.
+    assert asdict(result) == {
+        "contract_id": route, "currency": currency, "status": "OPTIONS_DISABLED",
+        "contracts": contracts, "multiplier": multiplier,
+        "shares_per_contract": per_contract, "net_shares": net,
+        "points": tuple({"spot_minor": spot, "pnl_minor": pnl}
+                        for spot, pnl in EXPECTED["stress"][route]),
+    }
+    for key in ("live_enabled", "allow_options"):
+        with pytest.raises(Rejected) as caught:
+            terminal_stress(route=route, context=replace(CONTEXT, **{key: True}))
+        assert caught.value.reasons == ("CONFIG_UNSAFE",)
+
+    read = Path.read_bytes
+
+    def missing_history(path):
+        if path == HISTORIES / f"{route}.json":
+            raise FileNotFoundError(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", missing_history)
+    with pytest.raises(Rejected, match="ORIGINAL_MISSING"):
+        terminal_stress(route=route, context=CONTEXT)
