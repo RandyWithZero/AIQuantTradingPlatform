@@ -1197,10 +1197,11 @@ test('a recovered sale stays on its original ID and cannot settle a later sale',
 })
 
 test('a denied sale stays blocked on resume only for the submitted exit ID',async () => {
-  const same = {...pausedExit(),allowed_actions:['exit']}
-  const next = {...pausedExit(),exit_id:'second'}
+  const same = pausedExit()
+  const restricted = {...same,allowed_actions:['exit']}
+  const next = {...same,exit_id:'second'}
   await assert.rejects(readResponse(sell,{status:403}),/denied/)
-  const desk = controlSequence(pausedExit(),new Error('denied'),same,next)
+  const desk = controlSequence(pausedExit(),new Error('denied'),restricted,same,next)
   await desk.update()
   checkNotice(desk.latest,null,null)
   await desk.update(sell)
@@ -1211,25 +1212,36 @@ test('a denied sale stays blocked on resume only for the submitted exit ID',asyn
   assert.equal(desk.latest.outcome,null)
   checkNotice(desk.latest,null,null)
 
+  async function checkBlocked(frame,stopAllowed) {
+    assert.equal(desk.latest.data,frame)
+    assert.equal(exitProblem(frame,sell.qty),null)
+    assert.equal(desk.latest.draft,null)
+    assert.equal(desk.latest.outcome,null)
+    assert.equal(desk.latest.exitUsed,true)
+    assert.equal(desk.latest.exitPending,false)
+    assert.equal(desk.latest.stopAllowed,stopAllowed)
+    checkNotice(desk.latest,'当前退出号已提交，请核对订单与成交，勿重发。',
+      'This exit ID was already submitted. Check orders and fills. Do not resubmit.')
+    await desk.update(sell)
+  }
   await desk.resume()
-  assert.equal(desk.latest.data,same)
-  assert.equal(exitProblem(same,sell.qty),null)
-  assert.equal(desk.latest.exitUsed,true)
-  assert.equal(desk.latest.exitPending,false)
-  assert.equal(desk.latest.stopAllowed,false)
-  checkNotice(desk.latest,'当前退出号已提交，请核对订单与成交，勿重发。',
-    'This exit ID was already submitted. Check orders and fills. Do not resubmit.')
-  await desk.update(sell)
+  await checkBlocked(restricted,false)
   assert.deepEqual(desk.calls,['GET',sell,'GET'])
+
+  await desk.update()
+  await checkBlocked(same,true)
+  assert.deepEqual(desk.calls,['GET',sell,'GET','GET'])
 
   await desk.update()
   assert.equal(desk.latest.data,next)
   assert.equal(exitProblem(next,sell.qty),null)
+  assert.equal(desk.latest.draft,null)
+  assert.equal(desk.latest.outcome,null)
   assert.equal(desk.latest.exitUsed,false)
   assert.equal(desk.latest.exitPending,false)
   assert.equal(desk.latest.stopAllowed,true)
   checkNotice(desk.latest,null,null)
-  assert.deepEqual(desk.calls,['GET',sell,'GET','GET'])
+  assert.deepEqual(desk.calls,['GET',sell,'GET','GET','GET'])
 })
 
 test('a denied GET cannot reject a lost sale and changing either ID clears the notice',async () => {
