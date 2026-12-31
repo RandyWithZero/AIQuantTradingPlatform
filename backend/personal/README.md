@@ -110,7 +110,13 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_first_frame.py
 
 两种服务均等就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。下方 pytest 回环专项自行管理服务，勿预先启动。
 
-1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。`POST /api/control` 发 `{"action":"start"}` 一次。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
+启动和继续均向 `POST /api/control` 发送 `{"action":"start","config":…}`。`config` 必须逐字段复制点击时页面展示的已确认配置（上方八字段示例，旧库七字段按原样传递），不得代入草稿或较新的内部快照。服务端在同一写事务内核权限、配置键集及值，再按原止损规则恢复。启动不会保存传入配置。
+
+- 成功回包的配置必须与请求一致。若直接触发 `STOP_LOSS`，仍按停机处理。
+- 配置已变更返回 HTTP 409 `{"error":"CONFIG_CHANGED"}`，保持暂停，不推进或记账。刷新核实后由用户重新决定，不自动重发。
+- 旧版仅发 `action` 的启动请求、非法配置或无权操作返回 HTTP 400 `{"error":"CONTROL_DENIED"}`。页面与服务须同版投送。
+
+1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。按上方约定发送一次启动请求。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
 2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。
 3. 跨过下一步进周期，后读须与停机快照一致。停机后 start 和 configure 应返回 400、`{"error":"CONTROL_DENIED"}`。原进程退出后再开同库，仅对账日志可新增 RECONCILED。复核原订单、成交键、标价序列、费用、持仓、现金、指标与停机原因，不以日志时间代行情时间。
 
@@ -130,7 +136,7 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 
 ## 调用与验收
 
-- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop，configure 加完整 config，或 exit 加 exit_id 和 qty。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
+- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制请求中 pause、stop 只传 action，start、configure 另传 config，exit 另传 exit_id 和 qty。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
 - [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
 - 两个成功快照均在 `accounts[]` 分列总现金 `cash_minor`、其中预留 `reserved_minor` 和股数 `shares`。未决保留原预留，不重复扣减现金。持仓后遇 `INVALID_QUOTE`，`valuation_invalid=true` 与 REVIEW 同笔保存。`metrics[]` 的 `net_minor`、`return_bps`、`max_drawdown_bps` 均为 `null`，已付 `fees_minor` 保留。零值仍为数值 0。只展示 `quotes[]` 中截至原 `at` 的已核报价，不用日志时间生成 MARK，不推进游标。重启不恢复旧估值。
 - 对没有失效标记的旧版库，持仓且处于 REVIEW 时保守地将估值视为未知。旧 STOPPED 仅在留存日志可辨认时回填停机原因。新记录独立保存原因和失效标记。
