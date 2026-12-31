@@ -133,7 +133,7 @@ export function validConfig(config) {
     positive(config.stop_loss_bps) && config.stop_loss_bps <= 10000
 }
 
-// Start binds the exact saved fields. A missing legacy threshold differs from explicit zero.
+// Start and edits bind the exact saved fields. A missing legacy threshold differs from explicit zero.
 export function sameConfig(saved,expected) {
   return validConfig(saved) && validConfig(expected) &&
     Object.keys(saved).length === Object.keys(expected).length &&
@@ -281,8 +281,12 @@ export function confirmed(data,command) {
     case 'start': return (data.status === 'RUNNING' || data.status === 'COMPLETE') &&
       sameConfig(data.config,command.config)
     case 'pause': return data.status === 'PAUSED'
-    case 'configure': return data.status === 'PAUSED' &&
-      Object.entries(command.config).every(([key,value]) => data.config[key] === value)
+    case 'configure': {
+      if (data.status !== 'PAUSED' || !validConfig(command.base_config) || !validConfig(command.config)) return false
+      // A legacy seven-field edit may acquire the server's default threshold on save.
+      return sameConfig(data.config,command.config) ||
+        (!Object.hasOwn(command.config,'min_move_bps') && sameConfig(data.config,{...command.config,min_move_bps:0}))
+    }
     default: return false
   }
 }

@@ -33,21 +33,14 @@ function OpeningDecision({data,t}) {
     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
 }
 
-function Configuration({data,t,disabled,save,dirty,setDirty}) {
+function Configuration({data,t,disabled,draft}) {
   const current = data.config
-  const [form,setForm] = useState(current)
+  const form = draft?.config ?? current
   const {lockedRoute,stopCap} = configLimits(data)
   const aboveLimit = stopCap !== null && form.stop_loss_bps > stopCap
-  const canSave = !disabled && dirty && canApplyConfig(data,form)
+  const canSave = !disabled && !!draft && canApplyConfig(data,form)
   function change(key,value) {
-    const next = {...form,[key]:value}
-    setForm(next)
-    setDirty(Object.keys(next).some(k => next[k] !== current[k]))
-  }
-  function discard() {
-    if (disabled || !dirty) return
-    setForm(current)
-    setDirty(false)
+    desk.edit(current,key,value)
   }
   function field(key) {
     return {name:key,value:form[key],onChange:event => {
@@ -72,7 +65,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
     </div>
     <form onSubmit={e => {
       e.preventDefault()
-      if (canSave) save(form)
+      if (canSave) desk.update(draft)
     }}>
       <fieldset disabled={disabled}>
         <label>{t('strategy')}<input name="strategy" value={form.strategy} readOnly/></label>
@@ -99,7 +92,7 @@ function Configuration({data,t,disabled,save,dirty,setDirty}) {
             {...field(key)}/>
         </label>)}
         <button type="submit" disabled={!canSave}>{t('apply')}</button>
-        <button type="button" disabled={!dirty} onClick={discard}>{t('discard')}</button>
+        <button type="button" disabled={!draft} onClick={() => desk.edit(current,null)}>{t('discard')}</button>
         {lockedRoute && form.route !== lockedRoute &&
           <button type="button" onClick={() => change('route',lockedRoute)}>{t('restoreMarket')}</button>}
       </fieldset>
@@ -139,8 +132,8 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,t,source}) {
-  const [dirty,setDirty] = useState(false)
+function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUsed,exitCheck,draft,draftLost,t,source}) {
+  const dirty = !!draft
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
   const notice = exitNotice({action,outcome,exitPending,exitCheck},t)
@@ -175,14 +168,14 @@ function Workspace({data,readError,action,outcome,reason,busy,exitPending,exitUs
         <p id="verify-run" role="status">{data ? t('verifyAfterAction') : t('verifyOnReturn')}</p>}
       {readFailure && <p role="status">{readFailure}</p>}
       {receipt && <p role="status">{receipt}</p>}
+      {draftLost && <p role="status">{t('draftLost')}</p>}
       {notice && <p role="status">{notice}</p>}
       {warning && <p className="position-warning" role="alert">{warning}</p>}
       {dirty && <p className="quiet">{t('dirty')}</p>}
     </div>
     {data && <div className="desk">
       <div className="stack">
-        <Configuration data={data} t={t} dirty={dirty} setDirty={setDirty}
-          save={config => desk.update({action:'configure',config})} disabled={!can('configure')}/>
+        <Configuration data={data} t={t} draft={draft} disabled={!can('configure')}/>
         <p className="quiet">{t('editHint')}</p>
         {permitted(data,'exit') && <ExitPosition key={data.exit_id} data={data} t={t}
           disabled={dirty || exitUsed || !can('exit')}/>}
