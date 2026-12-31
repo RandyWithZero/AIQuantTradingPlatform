@@ -43,6 +43,7 @@ function matchesDelivery(row,previous,terms) {
   }
   if (shares_delta !== 0) return false
   if (kind === 'POSITION') return remaining === qty
+  if (cash_delta_minor !== 0) return false
   if (kind === 'LAPSE') return qty === previous.remaining && remaining === 0
   return remaining === previous.remaining
 }
@@ -76,7 +77,7 @@ function complete(contract,[id,currency,kinds,count,multiplier,delivery,strike])
       (previous ? row.at > previous.at && row.cash_before_minor === previous.cash_minor &&
         row.shares_before === previous.shares : row.qty === count) &&
       (!target || row.qty === previous.qty) && matchesDelivery(row,previous,terms)
-  }) && matchesStress(contract)
+  }) && contract.events.at(-1).remaining === 0 && matchesStress(contract)
 }
 
 export function readContracts(data) {

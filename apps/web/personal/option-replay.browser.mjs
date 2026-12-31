@@ -79,6 +79,18 @@ function checkHistory(body) {
         events[i].remaining++
         assert.throws(() => readContracts(broken),/invalid replay/,event_id)
         events[i].remaining--
+
+        // Keep every cash balance and both marks consistent with a wrong settlement.
+        const shifted = structuredClone(body)
+        const contract = shifted.contracts[index]
+        contract.events[i].cash_delta_minor++
+        contract.events[i].cash_minor++
+        for (const later of contract.events.slice(i+1)) {
+          later.cash_before_minor++
+          later.cash_minor++
+        }
+        for (const point of contract.stress.points) point.pnl_minor++
+        assert.throws(() => readContracts(shifted),/invalid replay/,event_id)
       }
       const [removed] = events.splice(i,1)
       assert.throws(() => readContracts(broken),/invalid replay/,event_id)
@@ -264,7 +276,7 @@ export async function exerciseOptionReplay(page,origin,market) {
 
   // Only this phase substitutes responses. Each edit starts from the one
   // real report. Re-establish a visible pair before each failure.
-  const index = id => body.contracts.findIndex(c => c.contract_id === id+'-P')
+  const index = (id,right = 'P') => body.contracts.findIndex(c => c.contract_id === id+'-'+right)
   const changes = [
     data => data.contracts[index(other)].events.splice(4,1),
     data => {data.contracts[index(market)].events[4].target = market+'-P/6'},
@@ -274,6 +286,19 @@ export async function exerciseOptionReplay(page,origin,market) {
       assert.deepEqual([row.event_id,row.kind,row.qty,row.shares_delta,row.remaining],
         [other+'-P/6','ASSIGNMENT',1,other === 'US' ? 75 : 60,2])
       row.qty = 2
+    },
+    data => {
+      const row = data.contracts[index(other,'C')].events[3]
+      assert.deepEqual([row.event_id,row.kind,row.qty],[other+'-C/4','EXERCISE',other === 'US' ? 1 : 2])
+      row.qty++
+    },
+    data => {
+      const {events,stress} = data.contracts[index(other,'C')]
+      const row = events[3]
+      assert.deepEqual([row.event_id,row.shares_delta,row.shares,stress.net_shares],[other+'-C/4',100,100,100])
+      row.shares_delta = row.shares = stress.net_shares = 101
+      for (const point of stress.points) point.pnl_minor += point.spot_minor
+      assert.deepEqual(stress.points.map(p => p.pnl_minor),other === 'US' ? [-19100,1100] : [-26200,14200])
     },
     data => {delete data.contracts[index(market)].events[3].shares_delta},
     data => {
