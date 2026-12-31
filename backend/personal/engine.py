@@ -28,6 +28,10 @@ class ExitUnconfirmed(RuntimeError):
     """An accepted control failed. Do not advertise a definitive rejection."""
 
 
+class ConfigChanged(ValueError):
+    """The paused account no longer matches the settings shown at Start."""
+
+
 def settings(value, *, stored=False):
     # Only a missing key in a legacy record has a default. Never patch a
     # historical order in place: its original configuration binds the grant.
@@ -312,11 +316,18 @@ class Engine:
                     if book.snapshot(self.db)["fills"]:
                         require(config["stop_loss_bps"] <= s["config"]["stop_loss_bps"], "STOP_LOCKED")
                 s["config"] = config
+            elif action == "start":
+                require(set(request) == {"action", "config"}, "INVALID_CONTROL")
+                expected = request["config"]
+                # Reject bool/float aliases before comparing. Preserve the exact
+                # key set of a legacy snapshot without defaulting missing input.
+                settings(expected)
+                if expected != s["config"]:
+                    raise ConfigChanged("CONFIG_CHANGED")
+                self._resume(s)
             else:
                 require(set(request) == {"action"}, "INVALID_CONTROL")
-                if action == "start":
-                    self._resume(s)
-                elif action == "stop":
+                if action == "stop":
                     s.update(status="STOPPED", stop_reason="STOP")
                 else:
                     s["status"] = "PAUSED"

@@ -7,7 +7,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from .engine import Engine, ExitUnconfirmed
+from .engine import ConfigChanged, Engine, ExitUnconfirmed
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -112,6 +112,8 @@ class Desk(BaseHTTPRequestHandler):
                 result = run(command)
             else:
                 result = self.server.engine.control(command)
+        except ConfigChanged:
+            return self._send(409, {"error": "CONFIG_CHANGED"})
         except ExitUnconfirmed:
             return self._send(503, {"error": "EXIT_UNCONFIRMED"})
         except (ValueError, RecursionError):

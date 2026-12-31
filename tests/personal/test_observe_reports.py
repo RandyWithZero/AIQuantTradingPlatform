@@ -12,7 +12,7 @@ import pytest
 
 import observe_reports as reports
 import personal_evidence
-from backend.personal.engine import Engine
+from backend.personal.engine import DEFAULT, Engine
 
 
 @pytest.mark.parametrize("case, browser, commits, rows, verdict", [
@@ -44,11 +44,11 @@ def test_report_observer(tmp_path, monkeypatch, capsys, case, browser, commits, 
         if case == "restored":
             # Separate commits returning to the exact starting bytes still change data_version.
             initial = writer._load()
-            writer.control({"action": "start"})
+            writer.control({"action": "start", "config": DEFAULT})
             with writer._write():
                 writer._save(initial)
         elif case in ("both", "changed_then_lost"):
-            writer.control({"action": "start"})
+            writer.control({"action": "start", "config": DEFAULT})
             writer.tick()
         elif case == "lost_path":
             monkeypatch.setattr(reports, "identity", Mock(side_effect=FileNotFoundError()))
@@ -107,7 +107,7 @@ def test_no_browser_without_fresh_pause(tmp_path, monkeypatch):
     missing = reports.observe(path)
     assert not path.exists()
     with closing(Engine(path, db_mode="new")) as writer:
-        writer.control({"action": "start"})
+        writer.control({"action": "start", "config": DEFAULT})
         writer.control({"action": "pause"})
         reused = reports.observe(path)
     for result in (missing, reused):

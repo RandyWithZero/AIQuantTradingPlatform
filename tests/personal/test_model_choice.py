@@ -40,7 +40,7 @@ def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, orig
 
     with closing(engine.Engine(path, db_mode="existing")) as demo:
         assert samestat(identity, path.stat())
-        saved = demo.control(dict(action="start"))
+        saved = demo.control(dict(action="start", config=initial))
         assert saved["config"] == initial and saved["first_frame"] is None
         demo.tick()
         paused = demo.control(dict(action="pause"))
@@ -73,7 +73,7 @@ def test_switch_model_and_reopen(tmp_path, route, currency, qty, price, at, orig
             assert restored["config"] == changed and restored["first_frame"] == first
             assert restored["orders"] == history["orders"] and (reread, rows) == (ledger, postings)
             predict.assert_not_called()
-            reopened.control(dict(action="start"))
+            reopened.control(dict(action="start", config=changed))
             reopened.tick()
             predict.assert_called_once_with(route, 1, dict(model=selected, min_move_bps=101))
             later = reopened.state()
@@ -242,7 +242,7 @@ def test_legacy_model_only_defaults_on_read(tmp_path):
     with closing(engine.Engine(path, db_mode="existing")) as demo:
         assert demo.state()["config"]["model"] == "offline"
         assert demo.replay_config() == engine.DEFAULT
-        demo.control(dict(action="start"))
+        demo.control(dict(action="start", config=demo.state()["config"]))
         demo.tick()
         first = demo.state()["first_frame"]
         assert (first["model"], first["min_move_bps"], first["action"]) == ("offline", 0, "BUY")
@@ -271,7 +271,7 @@ def test_invalid_model_never_falls_back(tmp_path, bad):
 def test_reopen_rejects_misattributed_buy(tmp_path, action):
     path = tmp_path / "history.db"
     with closing(engine.Engine(path, db_mode="new")) as demo:
-        demo.control(dict(action="start"))
+        demo.control(dict(action="start", config=engine.DEFAULT))
         demo.tick()
         demo.control(dict(action="pause"))
         demo.control(dict(action="configure", config=dict(engine.DEFAULT, model="hold_only")))

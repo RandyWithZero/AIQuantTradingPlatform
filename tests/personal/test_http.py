@@ -89,7 +89,8 @@ def wait_for_fill_or_stop(reason):
 def check_fence(stopped):
     assert stopped["status"] == "STOPPED" and stopped["allowed_actions"] == []
     assert exchange() == stopped
-    for command in ({"action": "start"}, {"action": "configure", "config": stopped["config"]},
+    for command in ({"action": "start", "config": stopped["config"]},
+                    {"action": "configure", "config": stopped["config"]},
                     {"action": "pause"}, {"action": "stop"}):
         assert exchange(command, expected=400) == {"error": "CONTROL_DENIED"}
     # Cross a full automatic step without relying on the UI to suppress controls.
@@ -199,7 +200,7 @@ def test_http_partial_exit_restart(tmp_path, route, ccy, qty, part, price, cash,
         assert initial["live_enabled"] is initial["allow_options"] is False
         config = dict(initial["config"], route=route, qty=qty)
         assert exchange({"action": "configure", "config": config})["config"] == config
-        assert exchange({"action": "start"})["status"] == "RUNNING"
+        assert exchange({"action": "start", "config": config})["status"] == "RUNNING"
         paused = wait_for_fill_or_stop("PAUSE")
         assert paused["status"] == "PAUSED" and "exit" in paused["allowed_actions"]
         opening, = paused["fills"]
@@ -311,7 +312,7 @@ def test_http_switch_model_restart(tmp_path, route, ccy, qty, minute, prices, or
                       min_move_bps=101, stop_loss_bps=500)
         changed = dict(config, model=selected)
         assert exchange({"action": "configure", "config": config})["config"] == config
-        assert exchange({"action": "start"})["status"] == "RUNNING"
+        assert exchange({"action": "start", "config": config})["status"] == "RUNNING"
         observe(1, "RUNNING")  # HOLD has a MARK but no fill to wait for.
         paused = exchange({"action": "pause"})
         assert paused["status"] == "PAUSED" and paused["quotes"] == ticks[:1] and paused["config"] == config
@@ -332,7 +333,7 @@ def test_http_switch_model_restart(tmp_path, route, ccy, qty, minute, prices, or
             version = data_version(observer)
             time.sleep(2.1)  # Cross one automatic step before explicitly resuming.
             assert exchange() == reopened and data_version(observer) == version
-        resumed = exchange({"action": "start"})
+        resumed = exchange({"action": "start", "config": reopened["config"]})
         assert resumed["status"] == "RUNNING" and resumed["quotes"] == ticks[:1]
         second = observe(2, "RUNNING")
         final = observe(4, "STOPPED") if buy else observe(5, "COMPLETE")
@@ -356,7 +357,7 @@ def test_http_stop_and_restart(tmp_path, reason):
         assert initial["status"] == "PAUSED" and not initial["orders"]
         assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
         assert initial["live_enabled"] is initial["allow_options"] is False
-        assert exchange({"action": "start"})["status"] == "RUNNING"
+        assert exchange({"action": "start", "config": initial["config"]})["status"] == "RUNNING"
         stopped = wait_for_fill_or_stop(reason)
         assert stopped["stop_reason"] == stopped["logs"][-1]["code"] == reason
         assert stopped["valuation_invalid"] is False
@@ -395,7 +396,8 @@ def test_http_stop_before_opening(tmp_path):
     # The one-order cap cannot explain zero orders when the first BUY is still due.
     path = tmp_path / "before.sqlite3"
     with service(path, "new"):
-        assert exchange({"action": "start"})["status"] == "RUNNING"
+        initial = exchange()
+        assert exchange({"action": "start", "config": initial["config"]})["status"] == "RUNNING"
         stopped = exchange({"action": "stop"})
         assert stopped["stop_reason"] == "STOP"
         assert not any(stopped[k] for k in ("orders", "fills", "quotes", "metrics"))

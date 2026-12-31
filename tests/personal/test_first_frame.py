@@ -60,7 +60,7 @@ def test_first_frame_history(tmp_path, route, currency, qty, price, at, threshol
             assert restored["first_frame"] == expected
             assert restored["orders"] == saved["orders"] and (reread, postings) == (ledger, entries)
             model.assert_called_once_with(route, at, previous, price, threshold)
-            reopened.control(dict(action="start"))
+            reopened.control(dict(action="start", config=changed))
             reopened.tick()
             later = reopened.state()
             assert model.call_count == 2 and len(later["quotes"]) == 2

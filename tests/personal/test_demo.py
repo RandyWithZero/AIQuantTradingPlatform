@@ -13,6 +13,7 @@ from backend.backtest import personal as feed
 from backend.personal import broker, engine
 from backend.personal.engine import DEFAULT, Engine
 from backend.simulator.markets.gateway import Gateway
+from personal_evidence import QUERIES, data_version
 
 
 def start(demo, **changes):
@@ -21,8 +22,8 @@ def start(demo, **changes):
     assert (initial["environment"], initial["account_id"]) == ("SIMULATOR", "A")
     assert initial["live_enabled"] is initial["allow_options"] is False
     assert initial["allowed_actions"] == ["configure", "start", "stop"]
-    demo.control(dict(action="configure", config=dict(DEFAULT, **changes)))
-    assert demo.control(dict(action="start"))["allowed_actions"] == ["pause", "stop"]
+    saved = demo.control(dict(action="configure", config=dict(DEFAULT, **changes)))
+    assert demo.control(dict(action="start", config=saved["config"]))["allowed_actions"] == ["pause", "stop"]
 
 
 @pytest.mark.parametrize("route,qty,currency,cash,net,rate,drawdown", [
@@ -90,7 +91,7 @@ def test_bad_quote_after_buy_survives_restart(tmp_path, monkeypatch, route, qty,
     with closing(Engine(path)) as demo:
         demo.tick()
         with pytest.raises(ValueError, match="CONTROL_DENIED"):
-            demo.control(dict(action="start"))
+            demo.control(dict(action="start", config=before["config"]))
         check_invalid(demo)
 
 
@@ -107,7 +108,7 @@ def test_zero_net_mark_survives_pause_and_restart(tmp_path):
         assert metric["net_minor"] == metric["return_bps"] == 0
         assert metric["win_rate_bps"] is None
     with closing(Engine(path)) as demo:
-        resumed = demo.control({"action": "start"})
+        resumed = demo.control({"action": "start", "config": paused["config"]})
         assert resumed["status"] == "RUNNING" and resumed["valuation_invalid"] is False
         assert resumed["metrics"] == paused["metrics"] and resumed["quotes"] == paused["quotes"]
 
@@ -121,9 +122,9 @@ def test_tighter_stop_precedes_eof(tmp_path, monkeypatch):
         before = demo.control({"action": "pause"})
         assert len(before["quotes"]) == 5 and before["quotes"][-1]["price_minor"] == 940
         assert before["fills"][0]["price_minor"] == 1000
-        demo.control(dict(action="configure", config=dict(DEFAULT, stop_loss_bps=500)))
+        saved = demo.control(dict(action="configure", config=dict(DEFAULT, stop_loss_bps=500)))
         monkeypatch.setattr(engine, "frame", lambda *args: pytest.fail("read past last mark"))
-        stopped = demo.control({"action": "start"})
+        stopped = demo.control({"action": "start", "config": saved["config"]})
         assert stopped["logs"][-1]["code"] == "STOP_LOSS"
         demo.tick()
         assert demo.state() == stopped
@@ -330,7 +331,7 @@ def test_opening_quote_age(tmp_path, route, currency, qty, price, at, age_ms):
             saved, reread, journal = committed_opening(path)
             assert saved["orders"] == [row] and reread == ledger and journal == postings
             # This one-second tape's next event now predates the fill.
-            resumed = restarted.control({"action": "start"})
+            resumed = restarted.control({"action": "start", "config": recovered["config"]})
             assert resumed["orders"] == state["orders"] and resumed["fills"] == [fill]
             with pytest.raises(ValueError, match="^CLOCK_REGRESSED$"):
                 restarted.tick()
@@ -387,7 +388,7 @@ def test_pause_and_latched_stop(tmp_path):
         demo.control({"action": "pause"})
         demo.tick()
         assert not demo.state()["orders"]
-        demo.control({"action": "start"})
+        demo.control({"action": "start", "config": DEFAULT})
         demo.control({"action": "stop"})
         demo.tick()
         assert not demo.state()["orders"]
@@ -395,7 +396,7 @@ def test_pause_and_latched_stop(tmp_path):
         assert demo.state()["allowed_actions"] == []
         assert demo.state()["stop_reason"] == "STOP"
         with pytest.raises(ValueError, match="CONTROL_DENIED"):
-            demo.control({"action": "start"})
+            demo.control({"action": "start", "config": DEFAULT})
         demo.tick()
         assert not demo.state()["orders"]
 
@@ -416,7 +417,7 @@ def test_lost_ack_duplicate_and_restart(tmp_path, monkeypatch):
         demo.redeliver(row["order_id"], row["callback"].encode())
         for key in ("fills", "accounts", "orders", "quotes", "metrics"):
             assert demo.state()[key] == before[key]
-        demo.control({"action": "start"})
+        demo.control({"action": "start", "config": before["config"]})
         demo.tick()
         second = demo.state()
         assert second["fills"] == before["fills"] and len(second["quotes"]) == 2
@@ -695,16 +696,97 @@ def desk(tmp_path):
 def test_bilingual_desk_contract(tmp_path):
     with desk(tmp_path) as (demo, exchange):
         assert exchange("GET", "/api/state") == (200, demo.state())
-        assert exchange("POST", "/api/control", dict(action="start"), "null")[0] == 403
+        command = dict(action="start", config=DEFAULT)
+        assert exchange("POST", "/api/control", command, "null")[0] == 403
         assert demo.state()["status"] == "PAUSED"
-        code, state = exchange("POST", "/api/control", dict(action="start"))
+        code, state = exchange("POST", "/api/control", command)
         assert code == 200 and state == demo.state() and state["allowed_actions"] == ["pause", "stop"]
         demo.tick()
         code, state = exchange("GET", "/api/state")
         assert code == 200 and state == demo.state() and len(state["fills"]) == 1
         assert "opening_quote" not in state and "issued" not in state["orders"][0]
         assert exchange("POST", "/api/control", dict(action="stop"))[1]["status"] == "STOPPED"
-        assert exchange("POST", "/api/control", dict(action="start"))[0] == 400
+        assert exchange("POST", "/api/control", command)[0] == 400
+
+
+@pytest.mark.parametrize("holding", [False, True], ids=["fresh", "after-fill"])
+@pytest.mark.parametrize("changed", [True, False], ids=["model-changed", "same-config"])
+def test_http_start_displayed_config(tmp_path, holding, changed):
+    path = tmp_path / "demo.db"
+    with desk(tmp_path) as (demo, exchange):
+        if holding:
+            start(demo)
+            demo.tick()
+            demo.control({"action": "pause"})
+        shown = dict(DEFAULT, model="hold_only")
+        assert exchange("POST", "/api/control", dict(action="configure", config=shown))[0] == 200
+        code, page_a = exchange("GET", "/api/state")
+        assert code == 200 and page_a["config"] == shown and page_a["status"] == "PAUSED"
+        request = dict(action="start", config=page_a["config"])
+
+        # Another client saves before A's next poll. A still submits its displayed values.
+        current = dict(shown, model="offline") if changed else shown.copy()
+        code, page_b = exchange("POST", "/api/control", dict(action="configure", config=current))
+        assert code == 200 and page_b["config"] == current and page_b["status"] == "PAUSED"
+        before = committed_opening(path)
+        history, ledger, postings = before
+        assert history["config"] == current and history["quotes"] == page_b["quotes"]
+        assert len(history["quotes"]) == len(history["orders"]) == len(ledger["fills"]) == int(holding)
+        assert [p[0] for p in postings] == (["BUY", "MARK"] if holding else [])
+        if changed:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                version = data_version(reader)
+                rows = [reader.execute(sql).fetchall() for sql in QUERIES.values()]
+                statements = []
+                with ExitStack() as checks:
+                    demo.db.set_trace_callback(statements.append)
+                    checks.callback(demo.db.set_trace_callback, None)
+                    resume = checks.enter_context(patch.object(demo, "_resume", wraps=demo._resume))
+                    assert exchange("POST", "/api/control", request) == (409, {"error": "CONFIG_CHANGED"})
+                    resume.assert_not_called()
+                # A preflight read outside the write transaction cannot guard Start.
+                assert statements[0] == "BEGIN IMMEDIATE" and statements[-1] == "ROLLBACK"
+                assert any("FROM demo" in sql for sql in statements[1:-1])
+                assert all(sql.startswith("SELECT ") for sql in statements[1:-1])
+                demo.tick()
+                assert exchange("GET", "/api/state") == (200, page_b)
+                assert [reader.execute(sql).fetchall() for sql in QUERIES.values()] == rows
+                assert data_version(reader) == version
+            assert committed_opening(path) == before
+        else:
+            code, running = exchange("POST", "/api/control", request)
+            assert code == 200 and running["status"] == "RUNNING" and running["config"] == shown
+            assert running["quotes"] == page_b["quotes"]
+            demo.tick()
+            after, book, journal = committed_opening(path)
+            assert after["config"] == shown and after["orders"] == history["orders"]
+            assert len(after["quotes"]) == int(holding) + 1
+            assert book["fills"] == ledger["fills"] and book["accounts"] == ledger["accounts"]
+            assert journal == postings + [("MARK", after["quotes"][-1], 0, 0, 0)]
+
+
+def test_http_start_requires_exact_config(tmp_path):
+    with desk(tmp_path) as (demo, exchange):
+        initial = demo.state()
+        # False and 0.0 compare equal to the default integer threshold in Python.
+        for command in (dict(action="start"), dict(action="start", config=None),
+                        dict(action="start", config=DEFAULT, extra=True),
+                        dict(action="start", config=dict(DEFAULT, min_move_bps=False)),
+                        dict(action="start", config=dict(DEFAULT, min_move_bps=0.0))):
+            assert exchange("POST", "/api/control", command) == (400, {"error": "CONTROL_DENIED"})
+        legacy = {k: v for k, v in DEFAULT.items() if k != "min_move_bps"}
+        for config in (legacy, dict(DEFAULT, qty=11), dict(DEFAULT, stop_loss_bps=501)):
+            assert exchange("POST", "/api/control", dict(action="start", config=config)) == (
+                409, {"error": "CONFIG_CHANGED"})
+        assert demo.state() == initial
+        with demo._write():
+            old = demo._load()
+            old["config"] = legacy
+            demo._save(old)
+        code, displayed = exchange("GET", "/api/state")
+        assert code == 200 and displayed["config"] == legacy
+        code, running = exchange("POST", "/api/control", dict(action="start", config=displayed["config"]))
+        assert code == 200 and running["config"] == legacy and running["status"] == "RUNNING"
 
 
 def test_broker_reports_plan_before_packets(monkeypatch):
@@ -838,7 +920,7 @@ def test_http_explicit_exit(tmp_path, monkeypatch):
         def control(action, **params):
             return exchange("POST", "/api/control", dict(action=action, **params))
 
-        assert control("start")[0] == 200
+        assert control("start", config=DEFAULT)[0] == 200
         demo.tick()
         code, paused = control("pause")
         assert code == 200 and "exit" in paused["allowed_actions"]
@@ -867,7 +949,7 @@ def test_http_explicit_exit(tmp_path, monkeypatch):
 
 
 def paused_exit(demo, exchange):
-    assert exchange("POST", "/api/control", {"action": "start"})[0] == 200
+    assert exchange("POST", "/api/control", {"action": "start", "config": DEFAULT})[0] == 200
     demo.tick()
     code, s = exchange("POST", "/api/control", {"action": "pause"})
     assert code == 200 and s["status"] == "PAUSED" and "exit" in s["allowed_actions"]

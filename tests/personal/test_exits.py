@@ -12,8 +12,8 @@ from backend.simulator.markets.gateway import Gateway
 
 
 def pause(demo, *, frames=1, **settings):
-    demo.control(dict(action="configure", config=dict(DEFAULT, **settings)))
-    demo.control(dict(action="start"))
+    saved = demo.control(dict(action="configure", config=dict(DEFAULT, **settings)))
+    demo.control(dict(action="start", config=saved["config"]))
     for _ in range(frames):
         demo.tick()
     result = demo.control(dict(action="pause"))
@@ -129,7 +129,7 @@ def test_full_exit(tmp_path, route, qty, profit):
         metric, = closed["metrics"]
         assert metric["net_minor"] == metric["realized_minor"] == profit
         assert (metric["fees_minor"], metric["closed_trades"], metric["win_rate_bps"]) == (200, 1, 10000)
-        demo.control(dict(action="start"))
+        demo.control(dict(action="start", config=closed["config"]))
         for _ in range(4):
             demo.tick()
         assert demo.state()["status"] == "COMPLETE"
@@ -194,7 +194,7 @@ def test_exit_restart(tmp_path, monkeypatch, cut):
 def test_stop_keeps_remainder(tmp_path, reason):
     with closing(Engine(tmp_path / "stop.db")) as demo:
         partial = demo.control(request(pause(demo), 4))
-        demo.control({"action": "start"})
+        demo.control({"action": "start", "config": partial["config"]})
         demo.tick()
         assert demo.state()["status"] == "RUNNING"
         paused = demo.control({"action": "pause"})
