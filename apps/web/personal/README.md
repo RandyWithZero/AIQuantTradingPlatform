@@ -220,20 +220,25 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 2. 业务拒绝在订单表列出双语原因及原码。网络中断或 503 后，卖出 POST 回执仍未确认。工作台用后续快照按原退出号核账，另列卖出已入账、卖出已拒绝及原因，或已止损停机。只有同号 SELL、成交、持仓、现金与费用核对一致才提示已入账。证据不足时保留未决提示，须核对订单与成交，勿重发。急停回执单独显示。页面内防重不跨浏览器整页重载，服务端负责核销、拒绝旧号及重启对账。
 3. `shares` 已含 `reserved_shares`。按币种分别读取费用、已实现盈亏和完整平仓次数。未完整平仓的胜率为横线，闭合但未盈利为 0.00%。价格失效时保留账本已实现值。拒单行的价格和时间为参考行情，只有成交表表示入账。
 
-**费用不符时如何核实 / Checking a fee mismatch**
+**费用或总现金不符时如何核实 / Checking a fee or cash mismatch**
 
 | 页面提示 | Message |
 | --- | --- |
 | 累计费用与已入账成交不符，当前无法减仓。请刷新核实。 | Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify. |
+| 总现金与期初余额及已入账成交不符，当前无法减仓。请刷新核实。 | Total cash does not match the opening balance and booked fills. Exits unavailable. Refresh and verify. |
 | 卖出未核实，请核对订单与成交，勿重发。 | Sale unverified. Check orders and fills. Do not resubmit. |
 
-错费时账值和减仓表单会撤下。点工作台「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。提交前发现错费不会占用退出号，刷新也不会自动发单。若卖出回执费用不符，卖出仍待核。工作台会按原退出号继续核账。请核对订单和成交，即使出现新号也勿重发。
+费用或总现金不符时，账值和减仓表单会撤下。点工作台「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。USD、HKD 总现金各从 1,000,000 分起算，扣买入额、加卖出额、扣成交费，只计已入账成交。预留仍在总现金内。
 
-错费期间，只有当次快照通过其余检查并明确允许 `stop` 时，才能使用「紧急停止」。处于 `REVIEW`、`STOPPED` 或急停请求处理中时，按钮禁用。卖出未决本身不阻止急停。
+提交前发现差异不会占用退出号，刷新也不会自动发单。若卖出回执有差异，卖出仍待核。工作台会按原退出号继续核账。请核对订单和成交，即使出现新号也勿重发。
 
-When fees disagree, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with the sum of booked fill fees for the same strategy and currency. Before submission, a mismatch leaves the exit ID unused. Refresh never submits a sale. If the sale receipt has a fee mismatch, the sale remains unverified. The desk continues checking the original exit ID. Review orders and fills. Do not resubmit, even if a new ID appears.
+只有当次快照通过其余检查并明确允许 `stop` 时，才能使用「紧急停止」。处于 `REVIEW`、`STOPPED` 或急停请求处理中时，按钮禁用。卖出未决本身不阻止急停。
 
-During a fee mismatch, **Emergency stop** requires a current snapshot that passes the other checks and explicitly allows `stop`. The button is disabled in `REVIEW` or `STOPPED` and while a stop request is in flight. A pending sale alone does not block an emergency stop.
+If fees or total cash disagree, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with booked fees by strategy and currency. USD and HKD each start at 1,000,000 cents. For booked fills only, subtract purchases, add sales and subtract fees. Total cash includes reserves.
+
+Before submission, a mismatch leaves the exit ID unused. Refresh never submits a sale. If the sale receipt has a mismatch, the sale remains unverified. The desk continues checking the original exit ID. Review orders and fills. Do not resubmit, even if a new ID appears.
+
+**Emergency stop** requires a current snapshot that passes the other checks and explicitly allows `stop`. The button is disabled in `REVIEW` or `STOPPED` and while a stop request is in flight. A pending sale alone does not block an emergency stop.
 
 下列为获准后在 `apps/web` 的独立入口。浏览器两案分别用新库启动同版完整服务，沿用上文隔离条件。首帧买入后必须在第二帧前暂停，错过即停，不重试。先检查超量禁提交，再收紧单笔限额，整仓卖出预期被拒，双语核拒因及账不变。之后美股卖 4、6 股，港股各卖 100 股。首卖后分别余 6、100 股，已实现 −0.68 USD、28.50 HKD。最终各币费用 3.00、已实现 −3.00、完整平仓一次、胜率 0.00%。以上仅为合成预期。
 

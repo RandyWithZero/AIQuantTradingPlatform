@@ -1,4 +1,4 @@
-import {canApplyConfig,confirmed,FeeMismatch,permitted,readState,sameConfig,stopReason} from './state.mjs'
+import {canApplyConfig,confirmed,LedgerMismatch,permitted,readState,sameConfig,stopReason} from './state.mjs'
 import {exitBasis,exitProblem,exitResult,reasonLabel} from './exit.mjs'
 
 export function controlNotice({action,outcome,reason},t) {
@@ -22,6 +22,7 @@ export function controlNotice({action,outcome,reason},t) {
 
 export function readNotice(readError,t) {
   if (readError === 'fees') return t('feeMismatch')
+  if (readError === 'cash') return t('cashMismatch')
   if (readError === 'denied') return t('readDenied')
   if (readError === 'scope') return t('scope')
   return null
@@ -50,7 +51,7 @@ export function controller(send,paint) {
   let draft = null
   let draftLost = false
   let readError = null
-  let feeFault = null
+  let ledgerFault = null
   let ticket = null
   let action = null
   let outcome = null
@@ -59,9 +60,9 @@ export function controller(send,paint) {
   let exitCheck = null
   const submitted = new Set()
   let visible = true
-  const canStop = () => permitted(data,'stop') || feeFault?.canStop === true
+  const canStop = () => permitted(data,'stop') || ledgerFault?.canStop === true
   const render = () => paint({data,draft,draftLost,action,outcome,reason,exitCheck,busy:!!ticket,
-    readError:feeFault ? 'fees' : readError,stopAllowed:canStop(),
+    readError:ledgerFault?.field ?? readError,stopAllowed:canStop(),
     exitPending:!!unresolved,exitUsed:submitted.has(data?.exit_id)})
 
   function retireConflict() {
@@ -133,7 +134,7 @@ export function controller(send,paint) {
       if (ticket !== current) return
       current.signal.throwIfAborted()
       const next = readState(raw)
-      feeFault = null
+      ledgerFault = null
       // Keep the notice across identical polls only. Neither a new decision ID
       // nor different evidence under the same ID inherits an earlier check.
       if (exitCheck && JSON.stringify(data) !== JSON.stringify(next)) exitCheck = null
@@ -163,7 +164,7 @@ export function controller(send,paint) {
       else clearCompletedReceipt()
     } catch (error) {
       if (ticket !== current) return
-      feeFault = error instanceof FeeMismatch ? error : null
+      ledgerFault = error instanceof LedgerMismatch ? error : null
       data = null
       draft = null
       draftLost = false
@@ -189,7 +190,7 @@ export function controller(send,paint) {
     visible = false
     ticket?.abort()
     ticket = data = draft = null
-    feeFault = null
+    ledgerFault = null
     draftLost = false
     readError = null
     exitCheck = null

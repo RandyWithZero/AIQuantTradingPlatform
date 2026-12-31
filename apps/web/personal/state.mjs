@@ -216,9 +216,21 @@ export function feesMatch({fees_minor,fills}) {
     fills.reduce((sum,f) => sum + BigInt(f.fee_minor),0n) === BigInt(fees_minor)
 }
 
-export class FeeMismatch extends Error {
-  constructor(data) {
-    super('unmatched fees')
+// Per-currency opening balances in backend/core/personal.py. Reservations
+// remain part of total cash. Only paired fills move cash, across all strategies.
+export function cashMatches({accounts,fills}) {
+  const cash = {USD:1_000_000n,HKD:1_000_000n}
+  for (const fill of fills) {
+    const gross = BigInt(fill.qty) * BigInt(fill.price_minor)
+    cash[fill.currency] += (fill.side === 'SELL' ? gross : -gross) - BigInt(fill.fee_minor)
+  }
+  return accounts.every(a => BigInt(a.cash_minor) === cash[a.currency])
+}
+
+export class LedgerMismatch extends Error {
+  constructor(data,field) {
+    super('unmatched '+field)
+    this.field = field
     // Only after scope and structural validation. Never retain the faulty ledger.
     this.canStop = permitted(data,'stop')
   }
@@ -282,10 +294,11 @@ export function readState(data) {
   const books = new Map(metrics.map(m => [bookKey(m),{fees_minor:m.fees_minor,fills:[]}]))
   for (const fill of fills) {
     const book = books.get(bookKey(fill))
-    if (!book) throw new FeeMismatch(data)
+    if (!book) throw new LedgerMismatch(data,'fees')
     book.fills.push(fill)
   }
-  for (const book of books.values()) if (!feesMatch(book)) throw new FeeMismatch(data)
+  for (const book of books.values()) if (!feesMatch(book)) throw new LedgerMismatch(data,'fees')
+  if (!cashMatches(data)) throw new LedgerMismatch(data,'cash')
   return data
 }
 

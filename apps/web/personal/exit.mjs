@@ -1,4 +1,4 @@
-import {currency,feesMatch,permitted} from './state.mjs'
+import {cashMatches,currency,feesMatch,permitted} from './state.mjs'
 
 function account(data) {
   return data.accounts.find(a => a.currency === currency[data.config.route])
@@ -33,7 +33,8 @@ export function exitProblem(data,qty) {
   if (qty > shares) return 'INSUFFICIENT_SHARES'
   const fees_minor = fees(data)
   if (fees_minor === undefined) return 'MISSING_FEES'
-  return feesMatch({fees_minor,fills:data.fills.filter(f => inBook(data,f))}) ? null : 'FEE_MISMATCH'
+  if (!feesMatch({fees_minor,fills:data.fills.filter(f => inBook(data,f))})) return 'FEE_MISMATCH'
+  return cashMatches(data) ? null : 'CASH_MISMATCH'
 }
 
 export function exitWarning(exitPending,outcome,t) {
@@ -57,6 +58,7 @@ export function reasonLabel(code,t) {
   switch (code) {
     case 'MISSING_FEES': return t('feesUnknown')
     case 'FEE_MISMATCH': return t('feeMismatch')
+    case 'CASH_MISMATCH': return t('cashMismatch')
     case 'UNAVAILABLE': return t('pauseToSell')
     case 'QUANTITY_INVALID': return t('wholeShares')
     case 'NO_POSITION': return t('noPosition')

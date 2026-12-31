@@ -300,23 +300,46 @@ function checkRecoveredFill(state) {
     'No valid sale receipt received · Reconciled original exit ID first · Sale booked')
 }
 
-function checkFeeFault(state) {
+const ledgerFaults = [
+  {
+    field:'fees',problem:'FEE_MISMATCH',
+    change:d => {d.metrics[0].fees_minor++},
+    cn:'累计费用与已入账成交不符，当前无法减仓。请刷新核实。',
+    english:'Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.',
+  },
+  {
+    field:'cash',problem:'CASH_MISMATCH',
+    change:d => {d.accounts.find(a => a.currency === d.fills[0].currency).cash_minor++},
+    cn:'总现金与期初余额及已入账成交不符，当前无法减仓。请刷新核实。',
+    english:'Total cash does not match the opening balance and booked fills. Exits unavailable. Refresh and verify.',
+  },
+]
+
+function checkLedgerFault(state,fault) {
   assert.equal(state.data,null)
   assert.equal(confirmedInputs(state),null)
-  assert.equal(readNotice(state.readError,zh),'累计费用与已入账成交不符，当前无法减仓。请刷新核实。')
-  assert.equal(readNotice(state.readError,en),'Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.')
+  assert.equal(state.readError,fault.field)
+  assert.equal(readNotice(state.readError,zh),fault.cn)
+  assert.equal(readNotice(state.readError,en),fault.english)
 }
 
-async function checkFeeReceipt(before,command,after) {
+async function checkLedgerReceipt(before,command,after,fault) {
   const bad = structuredClone(after)
-  bad.metrics[0].fees_minor++
+  fault.change(bad)
+  // Adding one cent to both snapshots leaves the sale delta unchanged.
+  // Each must fail independently. Submit only against the original valid book.
+  const shifted = structuredClone(before)
+  fault.change(shifted)
+  for (const frame of [shifted,bad])
+    assert.throws(() => readState(frame),{message:'unmatched '+fault.field})
   const unrelated = structuredClone(after)
   unrelated.orders.at(-1).exit_id = 'other'
   const desk = controlSequence(before,bad,unrelated,after)
   await desk.update()
+  assert.equal(desk.latest.data,before)
   await desk.update(command)
   assert.deepEqual(desk.calls,['GET',command])
-  checkFeeFault(desk.latest)
+  checkLedgerFault(desk.latest,fault)
   checkMissingReceipt(desk.latest)
   assert.equal(desk.latest.exitPending,true)
   assert.equal(desk.latest.stopAllowed,true)
@@ -383,7 +406,7 @@ test('an exit requires explicit permission, a current decision and whole market 
   Object.assign(reduced.accounts[1],{cash_minor:802800,shares:100})
   Object.assign(reduced.metrics[0],{realized_minor:2850,fees_minor:200,net_minor:6800,return_bps:68})
   reduced.exit_id = 'second'
-  await checkFeeReceipt(hk,first,reduced)
+  for (const fault of ledgerFaults) await checkLedgerReceipt(hk,first,reduced,fault)
   const flat = structuredClone(reduced)
   const last = {...sale,order_id:'three',at:'2026-03-09T05:00:02.000Z',price_minor:1970}
   flat.orders.push({...last,exit_id:'second',status:'FILLED',reason:null})
@@ -465,9 +488,9 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
 })
 
 test('a sale needs net cash and cumulative fees on both the response and original-ID reread',async () => {
-  await checkFeeReceipt(pausedExit(),sell,partialExit())
+  for (const fault of ledgerFaults) await checkLedgerReceipt(pausedExit(),sell,partialExit(),fault)
   for (const lost of [false,true]) for (const change of [
-    (_,before) => {before.accounts[0].cash_minor++},
+    d => {d.accounts[0].cash_minor++},
     d => {d.accounts[0].cash_minor = 989900}, // stale pre-sale cash
     d => {d.accounts[0].cash_minor = 993972}, // gross proceeds without the fee
     d => {d.metrics[0].fees_minor = 100},
@@ -477,7 +500,7 @@ test('a sale needs net cash and cumulative fees on both the response and origina
   ]) {
     const before = pausedExit()
     const bad = partialExit()
-    change(bad,before)
+    change(bad)
     const frames = [before,bad]
     const calls = []
     let latest
@@ -506,13 +529,6 @@ test('a sale needs net cash and cumulative fees on both the response and origina
     frames.push(partialExit())
     await desk.update()
     assert.deepEqual(calls,lost ? ['GET',sell,'GET','GET'] : ['GET',sell,'GET'])
-    // A wrong initial balance cannot be repaired by trusting the same receipt again.
-    if (before.accounts[0].cash_minor !== 989900) {
-      assert.equal(latest.exitPending,true)
-      assert.equal(latest.data,null)
-      checkMissingReceipt(latest)
-      continue
-    }
     assert.equal(latest.exitPending,false)
     assert.equal(latest.outcome,'unknown') // A read does not acknowledge the original POST.
     checkRecoveredFill(latest)
@@ -536,7 +552,9 @@ test('the exit baseline copies only the selling strategy and currency',() => {
     const order_id = strategy+'-'+route
     const entry = route === 'HK-S' ? hkBought() : bought()
     data.orders.push({...entry.orders[0],strategy,order_id})
-    data.accounts.find(a => a.currency === currency).shares += entry.fills[0].qty
+    const account = data.accounts.find(a => a.currency === currency)
+    account.shares += entry.fills[0].qty
+    account.cash_minor -= currency === 'USD' ? 10050 : 400050
     data.fills.unshift({...entry.fills[0],strategy,order_id,execution_id:order_id+'-fill',fee_minor:50})
     data.metrics.unshift({...metric,strategy,currency,fees_minor:50})
     const shifted = structuredClone(data)
@@ -545,6 +563,12 @@ test('the exit baseline copies only the selling strategy and currency',() => {
     assert.throws(() => readState(shifted),/unmatched fees/)
   }
   const basis = exitBasis(readState(data))
+  assert.equal(exitProblem(data,sell.qty),null)
+  const shifted = structuredClone(data)
+  shifted.accounts[1].cash_minor--
+  assert.equal(exitProblem(shifted,sell.qty),'CASH_MISMATCH')
+  shifted.accounts[0].cash_minor++
+  assert.throws(() => readState(shifted),/unmatched cash/)
   assert.deepEqual(basis.fills,[buy])
   assert.equal(basis.fees_minor,100)
   buy.fee_minor = 0
@@ -561,6 +585,7 @@ for (const lost of [false,true]) {
       changedBuyPrice:d => {
         d.fills[0].price_minor++
         d.orders[0].price_minor++
+        d.accounts[0].cash_minor -= d.fills[0].qty // Keep the receipt internally consistent.
       },
       extraZeroFeeFill:d => {
         d.orders.push({...d.orders[0],order_id:'extra'})
@@ -569,6 +594,7 @@ for (const lost of [false,true]) {
       changedBuyFeeAndTotal:d => {
         d.fills[0].fee_minor++
         d.metrics[0].fees_minor++
+        d.accounts[0].cash_minor--
       },
       missingCent:d => {d.accounts[0].cash_minor--},
       extraFee:d => {d.metrics[0].fees_minor += 100},
@@ -588,6 +614,7 @@ for (const lost of [false,true]) {
           assert.throws(() => readState(reply),/unmatched shares/)
         else if (name === 'erasedBuyFee' || name === 'extraFee')
           assert.throws(() => readState(reply),/unmatched fees/)
+        else if (name === 'missingCent') assert.throws(() => readState(reply),/unmatched cash/)
         else readState(reply)
         const frames = [before,reply]
         const calls = []
@@ -722,18 +749,19 @@ async function checkOpeningConflict(valid,invalid,error = /first frame/,exitQty 
 }
 
 for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]]) {
-  test(route+' blocks a bad fee baseline without consuming the exit ID or retrying',async () => {
+  for (const fault of ledgerFaults) test(route+' blocks bad '+fault.field+' without using the exit ID or retrying',async () => {
     const before = pausedExit(make())
     const bad = structuredClone(before)
-    bad.metrics[0].fees_minor++
+    fault.change(bad)
     const command = {...sell,qty:route === 'US-S' ? 4 : 100}
-    assert.equal(exitProblem(bad,command.qty),'FEE_MISMATCH')
+    assert.equal(exitProblem(bad,command.qty),fault.problem)
     const desk = controlSequence(before,bad,structuredClone(before))
     await desk.update()
     assert.equal(desk.latest.data,before)
     await desk.update()
-    checkFeeFault(desk.latest)
+    checkLedgerFault(desk.latest,fault)
     assert.equal(desk.latest.exitPending,false)
+    assert.equal(desk.latest.stopAllowed,true)
     await desk.update(command)
     assert.deepEqual(desk.calls,['GET','GET'])
     await desk.update()
@@ -879,6 +907,9 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
       const own = data.accounts.findIndex(a => a.currency === order.currency)
       const amount = route === 'US-S' ? 10000 : 400000
       data.accounts[own].reserved_minor = amount
+      const doubleDeduction = structuredClone(data)
+      doubleDeduction.accounts[own].cash_minor -= amount
+      assert.throws(() => readState(doubleDeduction),/unmatched cash/)
       for (const [index,value] of [[own,0],[own,amount-1],[own,amount+100],[1-own,1]]) {
         const bad = structuredClone(data)
         bad.accounts[index].reserved_minor = value
@@ -1281,15 +1312,15 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
   }
 })
 
-test('a fee fault retains only the emergency permission of that snapshot',async () => {
+for (const fault of ledgerFaults) test(fault.field+' mismatch retains only the current emergency permission',async () => {
   const bad = pausedExit()
-  bad.metrics[0].fees_minor++
+  fault.change(bad)
   const stop = {action:'stop'}
   const desk = controlSequence(bad,{...bad,allowed_actions:['exit']},bad,stopped('STOP'))
   await desk.update()
   assert.equal(desk.latest.stopAllowed,true)
   await desk.update()
-  checkFeeFault(desk.latest)
+  checkLedgerFault(desk.latest,fault)
   assert.equal(desk.latest.stopAllowed,false)
   await desk.update(stop)
   assert.deepEqual(desk.calls,['GET','GET'])
