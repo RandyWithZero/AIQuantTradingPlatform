@@ -57,10 +57,15 @@ def remaining():
 
 
 def hello(channel):
-    cid = channel.receive(90)
+    cid = channel.receive(time.monotonic() + min(90, remaining()))
     require(len(cid) == 64 and cid == bytes.fromhex(cid).hex()
             and os.uname().nodename == cid[:12], "wrong instance")
     return cid
+
+
+def timely(end):
+    remaining()
+    require(time.monotonic() < end, "observer timeout")
 
 
 class Channel:
@@ -71,37 +76,51 @@ class Channel:
         self.pairing = pairing
         self.sequence = 0
         self.next_beat = 0
+        self.deadline = None
 
-    def receive(self, timeout):
-        end = time.monotonic() + min(timeout, remaining())
+    def receive(self, end):
         data = bytearray()
         while not data.endswith(b"\n"):
             left = end - time.monotonic()
             require(left > 0 and select.select([0], [], [], left)[0], "observer timeout")
+            timely(end)
             chunk = os.read(0, 512)
             require(chunk and len(data) + len(chunk) <= 512, "observer lost")
             data.extend(chunk)
         token, answer = data.decode("ascii").strip().split()
         require(len(token) == 64 and hashlib.sha256(bytes.fromhex(token)).hexdigest() == self.pairing,
                 "wrong observer")
+        timely(end)
         return answer
 
     def record(self, kind, **fields):
-        remaining()
+        if self.deadline is not None:
+            timely(self.deadline)
+        end = time.monotonic() + min(ACK_LIMIT, remaining())
         self.sequence += 1
         challenge = secrets.token_hex(16)
         event = dict(seq=self.sequence, event=kind, time_ns=time.time_ns(),
                      challenge=challenge, **fields)
         wire = (json.dumps(event, separators=(",", ":")) + "\n").encode()
         require(os.write(1, wire) == len(wire), "short event")
-        require(self.receive(ACK_LIMIT) == challenge, "out of sequence")
-        self.next_beat = time.monotonic() + HEARTBEAT
+        require(self.receive(end) == challenge, "out of sequence")
+        timely(end)
+        self.deadline = end
+        now = time.monotonic()
+        self.next_beat = now + min(HEARTBEAT, (end - now) / 2)
+        return end
 
     def check(self):
         remaining()
+        if self.deadline is not None:
+            timely(self.deadline)
         require(not select.select([0], [], [], 0)[0], "observer disconnected or unsolicited input")
         if time.monotonic() >= self.next_beat:
             self.record("pulse")
+
+    def resume(self, tid, deliver=0):
+        timely(self.deadline)
+        trace(SYSCALL, tid, 0, deliver)
 
 
 # ptrace is restricted to our own stopped child and its kernel-reported descendants.
@@ -200,7 +219,7 @@ def events(channel, output, wake, live, stopping):
             if new.value in early:
                 early.remove(new.value)
                 if not stopping():
-                    trace(SYSCALL, new.value)
+                    channel.resume(new.value)
             else:
                 newborn.add(new.value)
         elif event == 4:
@@ -217,7 +236,7 @@ def events(channel, output, wake, live, stopping):
         else:
             deliver = sig
         if not stopping():
-            trace(SYSCALL, tid, 0, deliver)
+            channel.resume(tid, deliver)
 
 
 def kill_tasks(live):
@@ -237,8 +256,8 @@ def supervise(channel, cid, root, release, stream, terminate):
         channel.record("armed", cid=cid, root=root, **BINDING,
                        guard=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
         release()
-        channel.record("release", root=root)
-        for kind, fields in stream(live, lambda: failed):
+        deadline = channel.record("release", root=root)
+        for kind, fields in stream(live, lambda: failed, deadline):
             tid = fields.get("tid")
             fault = kind in ("network", "unsupported")
             if kind == "birth":
@@ -268,9 +287,38 @@ def supervise(channel, cid, root, release, stream, terminate):
         raise
 
 
+def early_release(*_):
+    raise RuntimeError("premature release")
+
+
+def await_release(channel, wake):
+    signal.signal(signal.SIGUSR1, early_release)
+    channel.record("ready")
+    # Until the ready ACK has been validated, USR1 is fatal. Even a queued
+    # wakeup byte from the preceding phase must never serve as consent.
+    require(not select.select([wake], [], [], 0)[0], "premature release")
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    while True:
+        channel.check()
+        timeout = max(0, channel.next_beat - time.monotonic())
+        if wake in select.select([wake, 0], [], [], timeout)[0]:
+            require(os.read(wake, 4096) == bytes([signal.SIGUSR1]), "unexpected release")
+            signal.signal(signal.SIGUSR1, early_release)
+            return
+
+
+def start_target(channel, pid, deadline):
+    channel.check()
+    # A later pulse cannot extend the original release challenge.
+    signal.setitimer(signal.ITIMER_REAL, remaining())
+    timely(deadline)
+    trace(SYSCALL, pid)
+
+
 def guard():
     require(os.getpid() == 1 and os.getuid() != 0 and os.uname().machine == "x86_64",
             "private non-root Linux amd64 init required")
+    signal.signal(signal.SIGUSR1, early_release)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM):
         signal.signal(sig, lambda *_: os._exit(125))
     signal.setitimer(signal.ITIMER_REAL, min(120, remaining()))
@@ -294,23 +342,11 @@ def guard():
     signal.signal(signal.SIGCHLD, lambda *_: None)
     signal.set_wakeup_fd(notify)
 
-    def release():
-        # A signal before the observer's durable armed ACK cannot be banked.
-        signal.signal(signal.SIGUSR1, lambda *_: None)
-        channel.record("ready")
-        while True:
-            channel.check()
-            if wake in select.select([wake, 0], [], [], HEARTBEAT)[0]:
-                require(os.read(wake, 4096) == bytes([signal.SIGUSR1]), "unexpected release")
-                break
-        signal.setitimer(signal.ITIMER_REAL, remaining())
-
-    def stream(live, stopping):
-        channel.check()
-        trace(SYSCALL, pid)
+    def stream(live, stopping, deadline):
+        start_target(channel, pid, deadline)
         yield from events(channel, output, wake, live, stopping)
 
-    return supervise(channel, cid, pid, release, stream, kill_tasks)
+    return supervise(channel, cid, pid, lambda: await_release(channel, wake), stream, kill_tasks)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Ops-side foreground custody for one local, already gated instance."""
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -66,6 +67,8 @@ def records(pipe):
         if left <= 0 or not select.select([pipe.stdout], [], [], left)[0]:
             raise TimeoutError("silent gate")
         block = os.read(pipe.stdout.fileno(), 8192)
+        if time.monotonic() >= expires:
+            raise TimeoutError("late gate frame")
         if not block:
             require(not pending, "short final event")
             return
@@ -123,24 +126,47 @@ def collect(pipe, log, cid, secret, guard_digest, rows):
                 failed = True
             elif kind == "drained":
                 require(not live and executed, "incomplete tree")
+                require(type(msg["failed"]) is bool, "invalid drain")
                 phase = "failed" if failed or msg["failed"] else "complete"
             else:
                 require(kind in ("pulse", "output"), "unknown event")
         persist(log, msg)
-        answer(msg["challenge"])
         if kind == "ready":
+            # Publication precedes the ACK that enables the signal handler.
             print("Ops observing", cid, "awaiting Console release", flush=True)
-    require(phase == "complete", "failed or incomplete observation")
+        answer(msg["challenge"])
+    require(phase in ("complete", "failed"), "incomplete observation")
+    return phase == "failed"
 
 
-def stop_silent(cid, started):
-    # Only the already verified single-use instance. No host PID access.
+def bound_state(cid, started):
     current = inspect(cid)
-    if (current["State"]["Status"] == "running"
-            and current["State"]["StartedAt"] == started
-            and current["RestartCount"] == 0):
+    require(current["Id"] == cid and current["State"]["StartedAt"] == started
+            and current["RestartCount"] == 0, "instance changed")
+    return current["State"]
+
+
+def stop_bound(cid, started):
+    if bound_state(cid, started)["Status"] == "running":
         subprocess.run(DOCKER + ["container", "kill", "--signal=KILL", cid],
                        check=True, timeout=5, stdout=subprocess.DEVNULL)
+        return "kill_sent"
+    return "not_running"
+
+
+def record_exit(log, cid, started):
+    # Attach EOF can precede exit publication. Keep inspect evidence even
+    # when wait is unavailable or returns a nonzero container exit code.
+    waited = None
+    with suppress(subprocess.SubprocessError, OSError, ValueError):
+        waited = int(subprocess.check_output(DOCKER + ["container", "wait", cid], timeout=5))
+    state = bound_state(cid, started)
+    require(state["Status"] == "exited" and state["FinishedAt"]
+            and type(state["ExitCode"]) is int, "no terminal state")
+    persist(log, dict(event="instance_exit", cid=cid, started=started,
+                      finished=state["FinishedAt"], code=state["ExitCode"],
+                      wait_code=waited, oom=state["OOMKilled"], error=bool(state["Error"])))
+    return waited == state["ExitCode"] == 0 and not state["OOMKilled"] and not state["Error"]
 
 
 def watch(directory, cid, image, console_run, ops_run):
@@ -152,40 +178,48 @@ def watch(directory, cid, image, console_run, ops_run):
     item = inspect(cid)
     validate(item, cid, image, hashlib.sha256(secret).hexdigest())
     guard_digest = hashlib.sha256(Path(__file__).with_name("guard.py").read_bytes()).hexdigest()
+    started = item["State"]["StartedAt"]
+    require(started, "missing instance start")
     with (directory / "events.jsonl").open("x") as log:
-        persist(log, dict(event="bind", cid=cid, image=image, time_ns=time.time_ns(),
-                          started=item["State"]["StartedAt"], console_run=console_run,
-                          ops_run=ops_run, guard=guard_digest, **BINDING))
-        pipe = subprocess.Popen(DOCKER + ["attach", "--sig-proxy=false", cid],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        pipe = None
         try:
+            persist(log, dict(event="bind", cid=cid, image=image, time_ns=time.time_ns(),
+                              started=started, console_run=console_run, ops_run=ops_run,
+                              guard=guard_digest, **BINDING))
+            pipe = subprocess.Popen(DOCKER + ["attach", "--sig-proxy=false", cid],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            failed = collect(pipe, log, cid, secret, guard_digest, records(pipe))
+            attach = pipe.wait(timeout=5)
+            clean = record_exit(log, cid, started)
+        except BaseException as fault:
+            # Every failed custody path, including EOF, EPIPE, storage failure
+            # and malformed events, enters the same instance-bound stop.
+            stop = terminal = "UNKNOWN"
             try:
-                collect(pipe, log, cid, secret, guard_digest, records(pipe))
-            except TimeoutError:
-                stop_silent(cid, item["State"]["StartedAt"])
-                raise
-            require(pipe.wait(timeout=5) == 0, "attach error")
-            # Docker can close the attach stream before publishing the exit status.
-            status = subprocess.check_output(DOCKER + ["container", "wait", cid], timeout=5)
-            require(status.strip() == b"0", "gate failed")
-            end = inspect(cid)
-            state = end["State"]
-            persist(log, dict(event="instance_exit", code=state["ExitCode"],
-                              oom=state["OOMKilled"], finished=state["FinishedAt"]))
-            require(state["Status"] == "exited" and not state["OOMKilled"]
-                    and state["ExitCode"] == 0 and not state["Error"]
-                    and state["StartedAt"] == item["State"]["StartedAt"]
-                    and end["RestartCount"] == 0, "unclean instance exit")
-        except BaseException:
-            # End only our attach client. The gate kills its own tree on loss.
-            if pipe.poll() is None:
-                pipe.kill()
-                pipe.wait(timeout=5)
-            persist(log, dict(event="incomplete_or_failed", time_ns=time.time_ns()))
+                stop = stop_bound(cid, started)
+            except Exception as error:
+                stop = type(error).__name__
+            with suppress(Exception):
+                record_exit(log, cid, started)
+                terminal = "recorded"
+            with suppress(Exception):
+                persist(log, dict(event="incomplete_or_failed", time_ns=time.time_ns(),
+                                  cause=type(fault).__name__, stop=stop, terminal=terminal,
+                                  network="UNKNOWN", last_child="UNKNOWN"))
             raise
         finally:
-            pipe.stdin.close()
-            pipe.stdout.close()
+            if pipe is not None:
+                with suppress(Exception):
+                    if pipe.poll() is None:
+                        pipe.kill()
+                        pipe.wait(timeout=5)
+                for handle in (pipe.stdin, pipe.stdout):
+                    with suppress(OSError):
+                        handle.close()
+        if failed or attach != 0 or not clean:
+            persist(log, dict(event="failed", time_ns=time.time_ns(), failed_drain=failed,
+                              attach_code=attach, clean_exit=clean))
+            raise RuntimeError("failed observation")
 
 
 if __name__ == "__main__":
