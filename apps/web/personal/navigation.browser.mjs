@@ -281,16 +281,67 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       assert.ok(await stop.isEnabled())
       await checkStop()
     }
+    const input = sellQuantity(false)
+    const feeWarning = page.locator('.state p[role=status]').filter({hasText:/累计费用与已入账成交|Cumulative fees do not match/})
+    async function checkFeeBaseline() {
+      assert.equal(await feeWarning.count(),0)
+      assert.equal(await alert.count(),0)
+      assert.equal(await page.locator('.book dd').first().textContent(),'9899.00')
+      assert.equal(await page.getByText('nav-fill',{exact:true}).count(),1)
+      await checkPerformance(page,false)
+      assert.ok(await input.isEnabled())
+      assert.ok(await stop.isEnabled())
+    }
+    async function checkFeeFault(en,authorized) {
+      assert.equal(await page.locator('.desk,.book,table,form,input').count(),0)
+      assert.doesNotMatch(await page.locator('main').textContent(),/9899\.00|nav-fill|nav-buy|1\.0[01]|提交模拟卖出|Submit simulated sale/)
+      assert.equal(await alert.count(),0)
+      assert.ok(await feeWarning.isVisible())
+      assert.equal(await feeWarning.textContent(),en ?
+        'Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.' :
+        '累计费用与已入账成交不符，当前无法减仓。请刷新核实。')
+      await checkVerification(en,false)
+      assert.equal(await stop.isEnabled(),authorized)
+      if (authorized) await checkStop()
+      assert.deepEqual(writes,[])
+      assert.deepEqual(faults,[])
+    }
+    await checkFeeBaseline()
+    // Change only demo/USD cumulative fees, then only stop permission. Wait for each poll's render.
+    const badFees = structuredClone(sample)
+    assert.equal(badFees.fills[0].fee_minor,100)
+    badFees.metrics[0].fees_minor = 101
+    stateReply = badFees
+    await feeWarning.waitFor()
+    await checkFeeFault(false,true)
+    await page.locator('button[lang="en"]').click()
+    await checkFeeFault(true,true)
+    stateReply = {...badFees,allowed_actions:badFees.allowed_actions.filter(action => action !== 'stop')}
+    await page.locator('button.stop:disabled').waitFor()
+    await checkFeeFault(true,false)
+    await page.locator('button[lang="zh-CN"]').click()
+    await checkFeeFault(false,false)
+    stateReply = badFees
+    await page.locator('button.stop:enabled').waitFor()
+    await checkFeeFault(false,true)
+    stateReply = sample
+    await input.waitFor()
+    await checkFeeBaseline()
     assert.deepEqual(writes,[])
     assert.deepEqual(faults,[])
     assert.ok(data.allowed_actions.includes('exit'))
-    const input = sellQuantity(false)
-    assert.ok(await input.isEnabled())
     await input.fill('4')
     assert.equal(await input.inputValue(),'4')
-    assert.ok(await page.getByRole('button',{name:'提交模拟卖出'}).isEnabled())
+    const submit = page.getByRole('button',{name:'提交模拟卖出'})
+    assert.ok(await submit.isEnabled())
+    // Count at the click itself, before React submits and independent of route delivery.
+    await submit.evaluate(button => button.addEventListener('click',() => {
+      const stats = window.navReads
+      stats.beforeSubmit = stats.fetches - stats.reads
+    },{capture:true,once:true}))
     allowSetup = true
-    await page.getByRole('button',{name:'提交模拟卖出'}).click()
+    await submit.click()
+    assert.equal(await page.evaluate(() => window.navReads.beforeSubmit),0)
     await alert.waitFor()
     await checkLocked(false)
     assert.deepEqual(writes,[{action:'exit',exit_id:'nav-exit',qty:4}])
