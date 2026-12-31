@@ -41,7 +41,15 @@
 | 入口 | 检查范围 |
 | --- | --- |
 | `node personal/browser.mjs NAVIGATION` | 原服务快照。未应用的每单股数 11 和回测股数 7 在切区、换语及轮询后仍保留。放弃策略修改后，从美股 10 股切至港股，保留 10 股并显示双语整手提示。分别核放弃修改和手动改为 100 股后撤下提示与关联。禁发写请求。 |
-| `node personal/browser.mjs NAVIGATION_SYNTHETIC` | 仅静态资源来自服务。卖出权限有效时填入 4 股，测试页拦截状态 GET 和唯一一次减仓 POST，不转发写入。未确收时逐区换语核卖出数量框本身禁用、禁重发和急停可达。撤权清屏，恢复权限并换到未用退出号，仍须禁用数量框。核坏价与恢复后模拟 pagehide 再核清屏。 |
+| `node personal/browser.mjs NAVIGATION_SYNTHETIC` | 仅静态资源来自服务。测试页拦截状态 GET，先核错费与恢复，再拦截唯一一次减仓 POST，不转发写入。未确收时逐区换语核卖出数量框本身禁用、禁重发和急停可达。权限信息缺失时清屏，恢复权限并换到未用退出号，仍须禁用数量框。核坏价与恢复后模拟 pagehide 再核清屏。 |
+
+**首次减仓前的错费检查（320 像素宽，NOT RUN）**
+
+1. 先核正常账值，再通过两秒一次的自然轮询，仅把 `demo/USD` 累计费用从 100 改为 101 美分，成交费仍为 100 美分。中英两语均应显示错费提示，账值和减仓表单应从 DOM 移除。
+2. 保持错费，仅撤销再恢复 `stop` 权限。用中英两语检查急停从可用变为禁用。恢复权限后只核中文，急停应重新可用，账值仍不显示。
+3. 恢复有效快照后只核中文。错费提示应消失，现金、成交和四行策略表现应恢复，卖出股数应可编辑。点击「提交模拟卖出」前不得发出控制请求。提交 4 股时，全程只拦截一次原号 `nav-exit` 的减仓请求。
+
+该案只检查稳定后的 DOM 和页面请求，不逐帧排除短暂残留，也不点击急停。浏览器行为、服务端收件和落库均未实测。
 
 离开或关闭页面不会暂停模拟。如需暂停且按钮可用，请先点“暂停”并确认回执。按钮禁用或回执未知时，请核实最新状态。合成案在 320 宽度下核运行、读取失败、恢复暂停及卖出未决时恢复运行的双语提示与急停权限。模拟 `pagehide` 前后核页面未新增 fetch，再监听至关页。
 
@@ -209,8 +217,23 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 仅适用于 Relay 的退出接口 `da7d89bc`、`e208ec64` 和 Core 的账本 `b27af989` 合版。冻结版 `627eb4e6` 不含退出字段或本版运行许可。新增页面不连接券商，停机不会触发卖出。
 
 1. 在模拟买入后暂停。快照允许退出且通过报价、退出号及账本检查时显示减仓区。上笔卖出未决时，若仍有退出许可，减仓区可见但禁用。启动或减仓前，先应用配置或点「放弃修改，恢复已确认配置」。放弃只恢复策略表单，不启动、不发单。预填卖出股数仅在同一工作区、同一退出号下保留。卖出股数须为正整数，港股整百。空仓或超量在本地禁提交。点「提交模拟卖出」才向同源控制接口发送 `action=exit`、当前编号和股数。每次重新填数，全部退出须输入剩余股数。
-2. 业务拒绝在订单表列出双语原因及原码。网络中断或 503 后，卖出 POST 回执仍未确认。工作台用后续快照按原退出号核账，另列卖出已入账、卖出已拒绝及原因，或已止损停机。只有同号 SELL、成交、持仓、现金与费用核对一致才提示已入账。证据不足时保留未决提示，须核对订单与成交，勿重发。急停回执单独显示。页面内防重不跨刷新，服务端负责核销、拒绝旧号及重启对账。
+2. 业务拒绝在订单表列出双语原因及原码。网络中断或 503 后，卖出 POST 回执仍未确认。工作台用后续快照按原退出号核账，另列卖出已入账、卖出已拒绝及原因，或已止损停机。只有同号 SELL、成交、持仓、现金与费用核对一致才提示已入账。证据不足时保留未决提示，须核对订单与成交，勿重发。急停回执单独显示。页面内防重不跨浏览器整页重载，服务端负责核销、拒绝旧号及重启对账。
 3. `shares` 已含 `reserved_shares`。按币种分别读取费用、已实现盈亏和完整平仓次数。未完整平仓的胜率为横线，闭合但未盈利为 0.00%。价格失效时保留账本已实现值。拒单行的价格和时间为参考行情，只有成交表表示入账。
+
+**费用不符时如何核实 / Checking a fee mismatch**
+
+| 页面提示 | Message |
+| --- | --- |
+| 累计费用与已入账成交不符，当前无法减仓。请刷新核实。 | Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify. |
+| 卖出未核实，请核对订单与成交，勿重发。 | Sale unverified. Check orders and fills. Do not resubmit. |
+
+错费时账值和减仓表单会撤下。点工作台「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。提交前发现错费不会占用退出号，刷新也不会自动发单。若卖出回执费用不符，卖出仍待核。工作台会按原退出号继续核账。请核对订单和成交，即使出现新号也勿重发。
+
+错费期间，只有当次快照通过其余检查并明确允许 `stop` 时，才能使用「紧急停止」。处于 `REVIEW`、`STOPPED` 或急停请求处理中时，按钮禁用。卖出未决本身不阻止急停。
+
+When fees disagree, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with the sum of booked fill fees for the same strategy and currency. Before submission, a mismatch leaves the exit ID unused. Refresh never submits a sale. If the sale receipt has a fee mismatch, the sale remains unverified. The desk continues checking the original exit ID. Review orders and fills. Do not resubmit, even if a new ID appears.
+
+During a fee mismatch, **Emergency stop** requires a current snapshot that passes the other checks and explicitly allows `stop`. The button is disabled in `REVIEW` or `STOPPED` and while a stop request is in flight. A pending sale alone does not block an emergency stop.
 
 下列为获准后在 `apps/web` 的独立入口。浏览器两案分别用新库启动同版完整服务，沿用上文隔离条件。首帧买入后必须在第二帧前暂停，错过即停，不重试。先检查超量禁提交，再收紧单笔限额，整仓卖出预期被拒，双语核拒因及账不变。之后美股卖 4、6 股，港股各卖 100 股。首卖后分别余 6、100 股，已实现 −0.68 USD、28.50 HKD。最终各币费用 3.00、已实现 −3.00、完整平仓一次、胜率 0.00%。以上仅为合成预期。
 
