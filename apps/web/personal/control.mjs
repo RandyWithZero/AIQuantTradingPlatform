@@ -60,6 +60,10 @@ export function controller(send,paint) {
   const render = () => paint({data,draft,draftLost,readError,action,outcome,reason,exitCheck,busy:!!ticket,
     exitPending:!!unresolved,exitUsed:submitted.has(data?.exit_id)})
 
+  function retireConflict() {
+    if (outcome === 'conflict') action = outcome = reason = null
+  }
+
   // Capture the displayed fields once. A poll may invalidate an edit, never rebase it.
   function edit(shown,key,value) {
     if (!permitted(data,'configure') || unresolved || outcome === 'pending') return
@@ -70,6 +74,7 @@ export function controller(send,paint) {
       const base_config = draft?.base_config ?? {...shown}
       const config = {...(draft?.config ?? base_config),[key]:value}
       draft = sameConfig(config,base_config) ? null : {action:'configure',base_config,config}
+      if (draft && canApplyConfig(data,config)) retireConflict()
     }
     render()
   }
@@ -131,6 +136,8 @@ export function controller(send,paint) {
       if (draft && !sameConfig(data.config,draft.base_config)) {
         draft = null
         draftLost = !command
+        // A poll can discard an incomplete draft before its first valid edit.
+        if (draftLost) retireConflict()
       }
       const result = unresolved && exitResult(data,unresolved)
       if (result) {

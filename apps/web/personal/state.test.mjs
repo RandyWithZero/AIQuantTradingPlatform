@@ -1092,6 +1092,8 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
     await desk.update()
     await desk.update(sell)
     await desk.update()
+    desk.edit(desk.latest.data.config,'qty',11)
+    assert.equal(desk.latest.draft,null)
     checkMissingReceipt(desk.latest)
     assert.equal(desk.latest.exitPending,true)
     await desk.update(stop)
@@ -1101,6 +1103,7 @@ test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',
       checkNotice(desk.latest,null,null)
       if (errors[1] === 'denied') {
         await desk.update() // request maps GET 403 to Error('denied')
+        desk.edit(pausedExit().config,'qty',11)
         const denied = desk.latest
         assert.deepEqual(desk.calls,['GET',sell,'GET',stop,'GET'])
         assert.equal(denied.data,null)
@@ -1336,8 +1339,7 @@ for (const polled of [true,false]) {
     if (polled) {
       await desk.update()
       assert.equal(latest.data,saved)
-      assert.equal(latest.draftLost,true)
-      assert.equal(latest.draft,null)
+      checkDraftLost(latest)
       assert.ok(permitted(latest.data,'stop'))
       desk.edit(original.config,'qty',12)
       assert.equal(latest.draft,null)
@@ -1361,6 +1363,7 @@ for (const polled of [true,false]) {
     await desk.update(old) // even a queued old submit cannot acquire B's baseline
     assert.deepEqual(calls,expected)
     desk.edit(latest.data.config,'qty',9)
+    for (const t of [zh,en]) assert.equal(controlNotice(latest,t),null)
     await desk.update(latest.draft)
     assert.deepEqual(calls,[...expected,{action:'configure',base_config:saved.config,config:fresh.config}])
     assert.equal(latest.outcome,'confirmed')
@@ -1392,28 +1395,56 @@ test('save preserves the legacy baseline, refuses missing or substituted fields 
   assert.equal(desk.latest.outcome,'confirmed')
 })
 
-test('emergency stop supersedes an in-flight save and its late conflict',async () => {
+for (const late of ['conflict','success']) {
+  test('emergency stop supersedes an in-flight save and its late '+late,async () => {
+    const initial = pausedExit()
+    const saved = {...initial,config:{...initial.config,qty:11},exit_id:'second'}
+    const terminal = stopped('STOP')
+    if (late === 'success') terminal.config = saved.config
+    const calls = []
+    let latest,finish
+    const desk = controller(async command => {
+      calls.push(command ?? 'GET')
+      if (!command) return initial
+      if (command.action === 'configure') return new Promise((resolve,reject) => {
+        finish = () => late === 'success' ? resolve(saved) : reject(new Error('conflict'))
+      })
+      return terminal
+    },state => {latest=state})
+    await desk.update()
+    desk.edit(initial.config,'qty',11)
+    const save = latest.draft
+    assert.ok(confirmed(readState(saved),save))
+    const pending = desk.update(save)
+    assert.equal(latest.outcome,'pending')
+    await desk.update(save)
+    await desk.update({action:'stop'})
+    const receipt = latest
+    assert.equal(receipt.outcome,'confirmed')
+    finish()
+    await pending
+    assert.deepEqual(calls,['GET',save,{action:'stop'}])
+    assert.equal(latest,receipt)
+    assert.equal(latest.data.status,'STOPPED')
+    assert.deepEqual(latest.data,terminal)
+    assert.equal(latest.action,'stop')
+    assert.equal(latest.outcome,'confirmed')
+    assert.equal(controlNotice(latest,zh),'紧急停止 · 已确认')
+    assert.equal(controlNotice(latest,en),'Emergency stop · Confirmed')
+  })
+}
+
+test('a fresh edit cannot retire an unconfirmed emergency stop',async () => {
   const initial = pausedExit()
-  const calls = []
-  let latest,finish
-  const desk = controller(async command => {
-    calls.push(command ?? 'GET')
-    if (!command) return initial
-    if (command.action === 'configure') return new Promise((_,reject) => {finish=reject})
-    return stopped('STOP')
-  },state => {latest=state})
+  const stop = {action:'stop'}
+  const desk = controlSequence(initial,new Error('unknown'),initial)
+  await desk.update()
+  await desk.update(stop)
   await desk.update()
   desk.edit(initial.config,'qty',11)
-  const save = latest.draft
-  const pending = desk.update(save)
-  assert.equal(latest.outcome,'pending')
-  await desk.update(save)
-  await desk.update({action:'stop'})
-  finish(new Error('conflict'))
-  await pending
-  assert.deepEqual(calls,['GET',save,{action:'stop'}])
-  assert.equal(latest.action,'stop')
-  assert.equal(latest.outcome,'confirmed')
+  assert.equal(desk.latest.draft.config.qty,11)
+  checkUnknownStop(desk.latest)
+  assert.deepEqual(desk.calls,['GET',stop,'GET'])
 })
 
 function checkStartConflict(state) {
@@ -1425,7 +1456,7 @@ function checkStartConflict(state) {
 test('a stale click cannot start the newer model from an intervening poll',async () => {
   const displayed = beforeStart('hold_only')
   const newer = beforeStart('offline')
-  const desk = controlSequence(displayed,newer)
+  const desk = controlSequence(displayed,newer,displayed)
   await desk.update()
   const click = {action:'start',config:desk.latest.data.config}
   await desk.update()
@@ -1436,7 +1467,20 @@ test('a stale click cannot start the newer model from an intervening poll',async
   await desk.update({action:'start'})
   await desk.update({action:'start',config:{...newer.config,min_move_bps:null}})
   assert.deepEqual(desk.calls,['GET','GET'])
+  desk.edit(newer.config,'qty','')
+  checkStartConflict(desk.latest)
+  await desk.update()
+  checkDraftLost(desk.latest)
+  assert.deepEqual(desk.calls,['GET','GET','GET'])
 })
+
+function checkDraftLost(state) {
+  assert.equal(state.draft,null)
+  assert.equal(state.draftLost,true)
+  for (const t of [zh,en]) assert.equal(controlNotice(state,t),null)
+  assert.equal(zh('draftLost'),'已保存的配置发生变化，旧草稿已清除。请刷新核实后重新编辑。')
+  assert.equal(en('draftLost'),'Saved settings changed. The old draft was cleared. Refresh and verify before editing again.')
+}
 
 test('start conflict is distinct from control denial; refresh cannot resend or acknowledge it',async () => {
   const displayed = beforeStart('hold_only')
@@ -1448,11 +1492,13 @@ test('start conflict is distinct from control denial; refresh cannot resend or a
   await assert.rejects(readResponse(start,{status:409,json:async () => ({error:'OTHER'})}),/denied/)
   await assert.rejects(readResponse(start,{status:400}),/denied/)
   const calls = []
+  const tightened = {...newer,config:{...newer.config,max_shares:1}}
+  const frames = [displayed,newer,tightened]
   let latest
   const desk = controller(async command => {
     calls.push(command ?? 'GET')
     if (command) return readResponse(command,changed)
-    return calls.length === 1 ? displayed : newer
+    return frames.shift()
   },state => {latest=state})
   await desk.update()
   await desk.update(start)
@@ -1463,6 +1509,18 @@ test('start conflict is distinct from control denial; refresh cannot resend or a
   assert.equal(latest.data,newer)
   checkStartConflict(latest)
   assert.deepEqual(calls,['GET',start,'GET'])
+  desk.edit(displayed.config,'qty',2) // stale render
+  desk.edit(newer.config,'qty',newer.config.qty)
+  desk.edit(newer.config,null)
+  checkStartConflict(latest)
+  desk.edit(newer.config,'qty',2)
+  assert.equal(latest.draft.config.qty,2)
+  assert.equal(latest.draftLost,false)
+  for (const t of [zh,en]) assert.equal(controlNotice(latest,t),null)
+  await desk.update()
+  assert.equal(latest.data,tightened)
+  checkDraftLost(latest)
+  assert.deepEqual(calls,['GET',start,'GET','GET'])
 })
 
 test('start requires the exact displayed fields, including legacy threshold presence',async () => {
