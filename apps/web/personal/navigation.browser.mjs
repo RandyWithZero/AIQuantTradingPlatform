@@ -282,53 +282,62 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await checkStop()
     }
     const input = sellQuantity(false)
-    const feeWarning = page.locator('.state p[role=status]').filter({hasText:/累计费用与已入账成交|Cumulative fees do not match/})
-    async function checkFeeBaseline() {
-      assert.equal(await feeWarning.count(),0)
+    const ledgerWarning = page.locator('.state p[role=status]:not(#verify-run)')
+    async function checkLedgerBaseline(en) {
+      assert.equal(await ledgerWarning.count(),0)
+      assert.equal(await verify.count(),0)
       assert.equal(await alert.count(),0)
       assert.equal(await page.locator('.book dd').first().textContent(),'9899.00')
       assert.equal(await page.getByText('nav-fill',{exact:true}).count(),1)
-      await checkPerformance(page,false)
-      assert.ok(await input.isEnabled())
+      await checkPerformance(page,en)
+      assert.ok(await sellQuantity(en).isEnabled())
       assert.ok(await stop.isEnabled())
+      assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),0)
+      assert.deepEqual(writes,[])
+      assert.deepEqual(faults,[])
     }
-    async function checkFeeFault(en,authorized) {
+    async function checkLedgerFault(en,authorized,expected) {
       assert.equal(await page.locator('.desk,.book,table,form,input').count(),0)
-      assert.doesNotMatch(await page.locator('main').textContent(),/9899\.00|nav-fill|nav-buy|1\.0[01]|提交模拟卖出|Submit simulated sale/)
+      assert.doesNotMatch(await page.locator('main').textContent(),/9899\.0[01]|nav-fill|nav-buy|1\.0[01]|提交模拟卖出|Submit simulated sale/)
       assert.equal(await alert.count(),0)
-      assert.ok(await feeWarning.isVisible())
-      assert.equal(await feeWarning.textContent(),en ?
-        'Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.' :
-        '累计费用与已入账成交不符，当前无法减仓。请刷新核实。')
+      assert.ok(await ledgerWarning.isVisible())
+      assert.equal(await ledgerWarning.textContent(),expected)
       await checkVerification(en,false)
       assert.equal(await stop.isEnabled(),authorized)
       if (authorized) await checkStop()
       assert.deepEqual(writes,[])
       assert.deepEqual(faults,[])
     }
-    await checkFeeBaseline()
-    // Change only demo/USD cumulative fees, then only stop permission. Wait for each poll's render.
+    async function checkMismatch(bad,zhText,enText) {
+      // Keep the same discrepancy while revoking and restoring only stop permission.
+      let en = false
+      for (const authorized of [true,false,true]) {
+        stateReply = authorized ? bad : {...bad,allowed_actions:bad.allowed_actions.filter(action => action !== 'stop')}
+        await ledgerWarning.waitFor()
+        await page.locator(authorized ? 'button.stop:enabled' : 'button.stop:disabled').waitFor()
+        await checkLedgerFault(en,authorized,en ? enText : zhText)
+        en = !en
+        await page.locator(en ? 'button[lang="en"]' : 'button[lang="zh-CN"]').click()
+        await checkLedgerFault(en,authorized,en ? enText : zhText)
+      }
+      stateReply = sample
+      await sellQuantity(true).waitFor()
+      await checkLedgerBaseline(true)
+      await page.locator('button[lang="zh-CN"]').click()
+      await checkLedgerBaseline(false)
+    }
+    await checkLedgerBaseline(false)
     const badFees = structuredClone(sample)
     assert.equal(badFees.fills[0].fee_minor,100)
     badFees.metrics[0].fees_minor = 101
-    stateReply = badFees
-    await feeWarning.waitFor()
-    await checkFeeFault(false,true)
-    await page.locator('button[lang="en"]').click()
-    await checkFeeFault(true,true)
-    stateReply = {...badFees,allowed_actions:badFees.allowed_actions.filter(action => action !== 'stop')}
-    await page.locator('button.stop:disabled').waitFor()
-    await checkFeeFault(true,false)
-    await page.locator('button[lang="zh-CN"]').click()
-    await checkFeeFault(false,false)
-    stateReply = badFees
-    await page.locator('button.stop:enabled').waitFor()
-    await checkFeeFault(false,true)
-    stateReply = sample
-    await input.waitFor()
-    await checkFeeBaseline()
-    assert.deepEqual(writes,[])
-    assert.deepEqual(faults,[])
+    await checkMismatch(badFees,'累计费用与已入账成交不符，当前无法减仓。请刷新核实。',
+      'Cumulative fees do not match booked fills. Exits unavailable. Refresh and verify.')
+    const badCash = structuredClone(sample)
+    const usd = badCash.accounts.find(account => account.currency === 'USD')
+    assert.equal(usd.cash_minor,989900)
+    usd.cash_minor = 989901
+    await checkMismatch(badCash,'总现金与期初余额及已入账成交不符，当前无法减仓。请刷新核实。',
+      'Total cash does not match the opening balance and booked fills. Exits unavailable. Refresh and verify.')
     assert.ok(data.allowed_actions.includes('exit'))
     await input.fill('4')
     assert.equal(await input.inputValue(),'4')
