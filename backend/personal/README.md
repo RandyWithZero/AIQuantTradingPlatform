@@ -52,7 +52,9 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_
 
 ## 美港期权只读回放
 
-同源无参、无请求体的 `GET /api/option-replay` 返回 [report()](../../tools/option_replay/__main__.py) 的完整 JSON。四条[固定合成历史](../options/lifecycle/README.md)依次为 US-C、US-P、HK-C、HK-P，各 4、9、4、9 步。金额为本币整数分。张数、乘数、每张交割股数分列。两地 PUT 的第 5 步按 `target` 冲回第 4 步，原行以 `reversed_by` 反指，第 6 步另计。缺件或错绑时返回 503 和 `{"error":"OPTION_REPLAY_UNAVAILABLE"}`，调用方应清除整批旧值。
+同源无参、无请求体的 `GET /api/option-replay` 保留 [report()](../../tools/option_replay/__main__.py) 全部字段，仅在 HTTP 响应中增加 `contracts[].stress`。四条[固定合成历史](../options/lifecycle/README.md)依次为 US-C、US-P、HK-C、HK-P，各 4、9、4、9 步。金额为本币整数分。张数、乘数、每张交割股数分列。两地 PUT 的第 5 步按 `target` 冲回第 4 步，原行以 `reversed_by` 反指，第 6 步另计。缺件、错绑或账值矛盾时返回 503 和 `{"error":"OPTION_REPLAY_UNAVAILABLE"}`，调用方应清除整批旧值。
+
+`stress` 沿用 [TerminalStress](../options/lifecycle/stress.py) 的字段。`net_shares` 为计入冲回后的交割净股，`points` 固定按执行价的 90%、110% 排列。每点的 `spot_minor` 为每股价格，`pnl_minor` 为该历史的现金净变动加净股估值，均用 `currency` 指定的 USD 或 HKD 分。仅重估已交割净股，不推断新行权，不计入策略盈亏。
 
 每次读取在可写临时盘 `/tmp` 新建并清理 SQLite 页游标，不传入股票库或引擎。与券商样本、交易账和策略绩效分开，期权保持禁用。沿用串行服务，核对股票账时先暂停自动步进。仅在获准、独立监护就绪的指定隔离环境中从仓库根逐市执行，独占回环端口 8765。
 

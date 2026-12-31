@@ -70,9 +70,9 @@ class Desk(BaseHTTPRequestHandler):
                 return self._send(400, {})
             try:
                 # No engine, account path or request fields enter the replay.
-                from tools.option_replay.__main__ import report
+                from .option_view import option_replay
 
-                history = report()
+                history = option_replay()
             except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
                 return self._send(503, {"error": "OPTION_REPLAY_UNAVAILABLE"})
             return self._send(200, history)
