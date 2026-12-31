@@ -9,7 +9,7 @@ import pytest
 from backend.backtest import personal as feed
 from backend.personal import broker, engine
 from backend.simulator.markets.gateway import Gateway
-from test_demo import OPENING_CASES, committed_opening, start, tick_opening
+from test_demo import OPENING_CASES, check_config_conflict, committed_opening, desk, start, tick_opening
 
 
 @contextmanager
@@ -227,6 +227,73 @@ def test_pending_buy_currency(tmp_path, route, currency, qty, price, at, cut, st
             assert reserved == {currency: qty * price, other: 0}
         restored, reread, postings = committed_opening(path)
         assert restored["orders"] == [order] and (reread, postings) == (ledger, rows)
+
+
+@pytest.mark.parametrize("route,currency,qty,price,at", OPENING_CASES, ids=["US-S", "HK-S"])
+def test_http_legacy_threshold_restart(tmp_path, route, currency, qty, price, at):
+    path = tmp_path / "demo.db"
+    legacy = dict(engine.DEFAULT, route=route, qty=qty)
+    del legacy["min_move_bps"]
+    changed = dict(legacy, min_move_bps=102)
+    quote = dict(route=route, at=at, price_minor=price)
+    first = dict(quote, currency=currency, model="offline", action="BUY", min_move_bps=0,
+                 reference_minor=990 if route == "US-S" else 1980)
+    with desk(tmp_path) as (demo, exchange):
+        # Omit the threshold before opening so the original grant binds seven fields.
+        with demo._write():
+            old = demo._load()
+            old["config"] = legacy
+            demo._save(old)
+        identity = path.stat()
+        code, initial = exchange("GET", "/api/state")
+        assert code == 200 and initial["config"] == legacy and len(legacy) == 7
+        code, running = exchange("POST", "/api/control", dict(action="start", config=initial["config"]))
+        assert code == 200 and running["status"] == "RUNNING" and running["config"] == legacy
+        demo.tick()
+        code, paused = exchange("POST", "/api/control", dict(action="pause"))
+        assert code == 200 and paused["status"] == "PAUSED" and paused["config"] == legacy
+        history, ledger, entries = committed_opening(path)
+        assert paused["first_frame"] == history["first_frame"] == first
+        assert paused["quotes"] == history["quotes"] == [quote]
+        order, = history["orders"]
+        assert order["status"] == "FILLED" and order["config"] == history["config"] == legacy
+        fill, = ledger["fills"]
+        assert fill["order_id"] == order["order_id"] and fill["fee_minor"] == 100
+        assert entries == [("BUY", fill, qty * price, 100, qty * price + 100), ("MARK", quote, 0, 0, 0)]
+
+        command = dict(action="configure", base_config=paused["config"], config=changed)
+        with no_execution():
+            code, saved = exchange("POST", "/api/control", command)
+            assert code == 200 and saved["config"] == changed and saved["first_frame"] == first
+            committed, book, rows = committed_opening(path)
+            assert committed["config"] == changed and committed["first_frame"] == first
+            assert committed["quotes"] == [quote] and committed["orders"] == [order]
+            assert (book, rows) == (ledger, entries)
+            check_config_conflict(demo, exchange, path, command, saved)
+
+    prediction = patch.object(feed, "predict", wraps=feed.predict)
+    with no_execution(), prediction as predict, desk(tmp_path) as (reopened, exchange):
+        assert samestat(identity, path.stat())
+        code, restored = exchange("GET", "/api/state")
+        assert code == 200 and restored["logs"][-1]["code"] == "RECONCILED"
+        assert dict(restored, logs=restored["logs"][:-1], exit_id=saved["exit_id"]) == saved
+        recovered, book, rows = committed_opening(path)
+        assert recovered["config"] == changed and recovered["first_frame"] == first
+        assert recovered["orders"] == [order] and (book, rows) == (ledger, entries)
+        code, resumed = exchange("POST", "/api/control", dict(action="start", config=restored["config"]))
+        assert code == 200 and resumed["status"] == "RUNNING" and resumed["quotes"] == [quote]
+        predict.assert_not_called()
+        reopened.tick()
+        predict.assert_called_once_with(route, 1, dict(model="offline", min_move_bps=102))
+        reopened.tick()
+        reopened.tick()
+        after, book, rows = committed_opening(path)
+        assert after["config"] == changed and after["first_frame"] == first and after["orders"] == [order]
+        assert (after["status"], after["stop_reason"]) == ("STOPPED", "STOP_LOSS")
+        assert len(after["quotes"]) == 4 and after["quotes"][0] == quote
+        assert rows == entries + [("MARK", tick, 0, 0, 0) for tick in after["quotes"][1:]]
+        assert book["fills"] == [fill] and book["accounts"] == ledger["accounts"]
+        assert book["metrics"][0]["fees_minor"] == 100
 
 
 def test_legacy_model_only_defaults_on_read(tmp_path):
