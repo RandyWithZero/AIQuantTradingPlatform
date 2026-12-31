@@ -216,14 +216,21 @@ export function feesMatch({fees_minor,fills}) {
     fills.reduce((sum,f) => sum + BigInt(f.fee_minor),0n) === BigInt(fees_minor)
 }
 
+const shareChange = fill => fill.side === 'SELL' ? -BigInt(fill.qty) : BigInt(fill.qty)
+const cashChange = fill => -shareChange(fill) * BigInt(fill.price_minor) - BigInt(fill.fee_minor)
+
+// Only a nonempty, fully closed strategy/currency book has no remaining entry cost.
+function closedPnlMatches({fills,realized_minor,net_minor}) {
+  if (!fills.length || fills.reduce((sum,f) => sum + shareChange(f),0n) !== 0n) return true
+  const pnl = fills.reduce((sum,f) => sum + cashChange(f),0n)
+  return BigInt(realized_minor) === pnl && (net_minor === null || BigInt(net_minor) === pnl)
+}
+
 // Per-currency opening balances in backend/core/personal.py. Reservations
 // remain part of total cash. Only paired fills move cash, across all strategies.
 export function cashMatches({accounts,fills}) {
   const cash = {USD:1_000_000n,HKD:1_000_000n}
-  for (const fill of fills) {
-    const gross = BigInt(fill.qty) * BigInt(fill.price_minor)
-    cash[fill.currency] += (fill.side === 'SELL' ? gross : -gross) - BigInt(fill.fee_minor)
-  }
+  for (const fill of fills) cash[fill.currency] += cashChange(fill)
   return accounts.every(a => BigInt(a.cash_minor) === cash[a.currency])
 }
 
@@ -283,7 +290,7 @@ export function readState(data) {
     if (!order || order.side !== (fill.side ?? 'BUY') || !matchesFillTime(order,fill,quotes[0]) ||
         !['route','strategy','currency','qty','price_minor'].every(k => fill[k] === order[k]))
       throw new Error('unmatched fill')
-    netShares[order.currency] += order.side === 'BUY' ? BigInt(fill.qty) : -BigInt(fill.qty)
+    netShares[order.currency] += shareChange(fill)
     unmatched.delete(fill.order_id)
   }
   if (unmatched.size) throw new Error('unmatched order')
@@ -291,7 +298,7 @@ export function readState(data) {
   if (accounts.some(a => BigInt(a.shares) !== netShares[a.currency])) throw new Error('unmatched shares')
   if (data.valuation_invalid && metrics.some(m => m.net_minor !== null ||
       m.return_bps !== null || m.max_drawdown_bps !== null)) throw new Error('valuation')
-  const books = new Map(metrics.map(m => [bookKey(m),{fees_minor:m.fees_minor,fills:[]}]))
+  const books = new Map(metrics.map(m => [bookKey(m),{...m,fills:[]}]))
   for (const fill of fills) {
     const book = books.get(bookKey(fill))
     if (!book) throw new LedgerMismatch(data,'fees')
@@ -299,6 +306,7 @@ export function readState(data) {
   }
   for (const book of books.values()) if (!feesMatch(book)) throw new LedgerMismatch(data,'fees')
   if (!cashMatches(data)) throw new LedgerMismatch(data,'cash')
+  for (const book of books.values()) if (!closedPnlMatches(book)) throw new LedgerMismatch(data,'pnl')
   return data
 }
 

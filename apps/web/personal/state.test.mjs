@@ -294,10 +294,10 @@ function checkMissingReceipt(state) {
   checkNotice(state,'未收到有效卖出回执','No valid sale receipt received')
 }
 
-function checkRecoveredFill(state) {
+function checkRecoveredFill(state,id = 'first') {
   assert.equal(state.exitPending,false)
-  checkNotice(state,'未收到有效卖出回执 · 已核对原退出号 first · 卖出已入账',
-    'No valid sale receipt received · Reconciled original exit ID first · Sale booked')
+  checkNotice(state,'未收到有效卖出回执 · 已核对原退出号 '+id+' · 卖出已入账',
+    'No valid sale receipt received · Reconciled original exit ID '+id+' · Sale booked')
 }
 
 const ledgerFaults = [
@@ -353,6 +353,52 @@ async function checkLedgerReceipt(before,command,after,fault) {
   assert.equal(desk.latest.data,after)
   assert.equal(desk.latest.readError,null)
   assert.deepEqual(desk.calls,['GET',command,'GET','GET'])
+}
+
+async function checkClosingPnl(partial,command,flat) {
+  const fault = {
+    field:'pnl',cn:'清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。',
+    english:'Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify.',
+  }
+  for (const field of ['realized_minor','net_minor']) {
+    const bad = structuredClone(flat)
+    assert.equal(bad.metrics[0][field],-300)
+    bad.metrics[0][field] = 300
+    const restricted = {...bad,allowed_actions:bad.allowed_actions.filter(a => a !== 'stop')}
+    const desk = controlSequence(partial,bad,restricted,flat)
+    await desk.update()
+    assert.equal(desk.latest.data,partial)
+    await desk.update(command)
+    assert.deepEqual(desk.calls,['GET',command])
+    checkLedgerFault(desk.latest,fault)
+    checkMissingReceipt(desk.latest)
+    assert.equal(desk.latest.exitPending,true)
+    assert.equal(desk.latest.stopAllowed,true)
+    await desk.update(command)
+    await desk.update()
+    checkLedgerFault(desk.latest,fault)
+    assert.equal(desk.latest.exitPending,true)
+    assert.equal(desk.latest.stopAllowed,false)
+    await desk.update({action:'stop'})
+    await desk.update()
+    assert.equal(desk.latest.data,flat)
+    assert.equal(desk.latest.readError,null)
+    assert.equal(desk.latest.stopAllowed,true)
+    checkRecoveredFill(desk.latest,command.exit_id)
+    assert.deepEqual(desk.calls,['GET',command,'GET','GET'])
+  }
+
+  const unknown = structuredClone(flat)
+  Object.assign(unknown,{status:'REVIEW',valuation_invalid:true,allowed_actions:[],exit_id:null})
+  Object.assign(unknown.metrics[0],{net_minor:null,return_bps:null,max_drawdown_bps:null})
+  const [metric] = readState(unknown).metrics
+  for (const t of [zh,en]) {
+    const row = metricRow(metric,t)
+    assert.equal(row[2],t === zh ? '未知' : 'Unknown')
+    assert.equal(row[7],'−3.00')
+  }
+  unknown.metrics[0].realized_minor = 300
+  assert.throws(() => readState(unknown),/unmatched pnl/)
 }
 
 function declinedExit() {
@@ -431,6 +477,7 @@ test('an exit requires explicit permission, a current decision and whole market 
   assert.deepEqual(desk.calls,['GET',first,second])
   assert.equal(desk.latest.outcome,'filled')
   assert.equal(exitProblem(desk.latest.data,100),'NO_POSITION')
+  await checkClosingPnl(reduced,second,flat)
 })
 
 test('sell once per explicit paused decision, partial then flat, no sample then zero wins',async () => {
@@ -485,6 +532,7 @@ test('sell once per explicit paused decision, partial then flat, no sample then 
     assert.deepEqual(accountView(data.accounts[0],data,t).fields.map(([,v]) => v),['9997.00','0.00',0,0,'9.90'])
     assert.deepEqual(metricRow(data.metrics[0],t),['demo','USD','−3.00','−0.03%','3.00','0.00%','0.03%','−3.00',1])
   }
+  await checkClosingPnl(partialExit(),rest,flat)
 })
 
 test('a sale needs net cash and cumulative fees on both the response and original-ID reread',async () => {
@@ -571,6 +619,18 @@ test('the exit baseline copies only the selling strategy and currency',() => {
   assert.throws(() => readState(shifted),/unmatched cash/)
   assert.deepEqual(basis.fills,[buy])
   assert.equal(basis.fees_minor,100)
+  // Close demo/USD only. Other USD shares and demo/HKD remain open.
+  const sale = {strategy:'demo',route:'US-S',currency:'USD',order_id:'close',side:'SELL',
+    qty:10,price_minor:1018,at:'2026-03-09T13:30:01.000Z'}
+  data.orders.push({...sale,exit_id:data.exit_id,status:'FILLED',reason:null})
+  data.fills.push({...sale,execution_id:'close-fill',fee_minor:50})
+  data.exit_id = 'second'
+  data.accounts[0].shares -= 10
+  data.accounts[0].cash_minor += 10130
+  Object.assign(metric,{fees_minor:150,realized_minor:30,net_minor:30,return_bps:0,closed_trades:1,win_rate_bps:10000})
+  assert.equal(readState(data),data)
+  metric.realized_minor = -150
+  assert.throws(() => readState(data),/unmatched pnl/)
   buy.fee_minor = 0
   assert.equal(basis.fills[0].fee_minor,100)
 })
