@@ -194,7 +194,8 @@ export function controller(send,paint) {
     draftLost = false
     readError = null
     exitCheck = null
-    reason = null
+    // A mismatched start receipt survives hiding the snapshot, just as it survives a poll.
+    if (action !== 'start' || outcome !== 'unknown' || reason !== 'CONFIG_CHANGED') reason = null
     if (outcome === 'pending') outcome = 'unknown'
     else if (action === 'exit' && !unresolved) action = outcome = null
     render()

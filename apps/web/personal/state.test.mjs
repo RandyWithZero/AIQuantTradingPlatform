@@ -719,7 +719,7 @@ function controlSequence(...frames) {
     if (frame instanceof Error) throw frame
     return frame
   },state => {latest=state})
-  return {edit:desk.edit,update:desk.update,calls,get latest() {return latest}}
+  return {...desk,calls,get latest() {return latest}}
 }
 
 async function checkOpeningConflict(valid,invalid,error = /first frame/,exitQty = valid.config.qty) {
@@ -1794,16 +1794,32 @@ test('a different receipt model cannot confirm start, completion or a resume sto
     const reply = {...beforeStart('offline'),status,allowed_actions:status === 'RUNNING' ? ['pause','stop'] : [],
       stop_reason:status === 'STOPPED' ? 'STOP_LOSS' : null}
     assert.equal(confirmed(reply,start),false)
-    const desk = controlSequence(initial,reply,reply)
-    await desk.update()
-    for (const command of [start,undefined]) {
-      await desk.update(command)
+    // Even a matching model on the recovery GET cannot acknowledge the original POST.
+    const restored = {...reply,config:initial.config}
+    const desk = controlSequence(initial,reply,reply,restored)
+    function checkMismatch(data) {
+      assert.equal(desk.latest.data,data)
+      assert.equal(desk.latest.stopAllowed,!!data && status === 'RUNNING')
+      assert.equal(desk.latest.action,'start')
       assert.equal(desk.latest.outcome,'unknown')
+      assert.equal(desk.latest.reason,'CONFIG_CHANGED')
       assert.equal(controlNotice(desk.latest,zh),'自动运行 · 启动结果未知，回执配置不符。请刷新核实，勿重发。')
       assert.equal(controlNotice(desk.latest,en),'Start · Outcome unknown. Receipt settings differ. Refresh and verify. Do not resubmit.')
-      if (status === 'RUNNING') assert.ok(permitted(desk.latest.data,'stop'))
     }
+    await desk.update()
+    await desk.update(start)
+    checkMismatch(reply)
+    await desk.update()
+    checkMismatch(reply)
+    desk.suspend()
+    checkMismatch(null)
     assert.deepEqual(desk.calls,['GET',start,'GET'])
+    const read = desk.resume()
+    assert.ok(desk.latest.busy)
+    checkMismatch(null)
+    await read
+    checkMismatch(restored)
+    assert.deepEqual(desk.calls,['GET',start,'GET','GET'])
   }
 })
 
