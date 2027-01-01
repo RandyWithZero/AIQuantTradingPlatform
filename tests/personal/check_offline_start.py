@@ -86,6 +86,20 @@ def test_base_desk_without_bt():
         assert exchange(backtest_config(), path="/api/backtest", expected=503) == {
             "error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "DEPENDENCY_UNAVAILABLE"}
         assert exchange() == paused
+
+        # Explicit read of the saved strategy, independent of the failed trend backtest.
+        replay = exchange(path="/api/strategy-replay")
+        assert replay == dict(
+            mode="STRATEGY_REPLAY", config=paused["config"],
+            first_frame=dict(route="US-S", currency="USD", at="2026-03-09T13:30:00.000Z",
+                             model="offline", min_move_bps=0, action="BUY", price_minor=1000, reference_minor=990),
+            outcome="FILLED", reason=None, end_reason="STOP_LOSS",
+            end_at="2026-03-09T13:30:03.000Z", end_price_minor=950,
+            shares=10, fees_minor=100, net_minor=-600)
+        after = exchange()
+        assert after == paused
+        assert "start" in after["allowed_actions"]
+
         stopped = exchange({"action": "stop"})
         assert (stopped["status"], stopped["stop_reason"]) == ("STOPPED", "STOP")
         assert stopped["allowed_actions"] == []
