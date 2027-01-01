@@ -10,6 +10,14 @@ class BacktestUnavailable(RuntimeError):
     """The locked engine cannot supply a complete, reconciled replay."""
 
 
+class DependencyUnavailable(BacktestUnavailable):
+    """The locked dependencies could not be loaded."""
+
+
+class ReconciliationFailed(BacktestUnavailable):
+    """A book or replay completeness check failed."""
+
+
 def _dependencies():
     # Keep startup, control, and the saved-strategy replay independent of bt.
     try:
@@ -18,14 +26,14 @@ def _dependencies():
         import bt
         import pandas as pd
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
-        raise BacktestUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
+        raise DependencyUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
     return bt, pd
 
 
 def _integer(value):
     # bt uses doubles. Reject fractional or unsafe minor units instead of rounding.
     if not abs(value) < 2**53 or value != int(value):
-        raise BacktestUnavailable("BACKTEST_RECONCILIATION_FAILED")
+        raise ReconciliationFailed("BACKTEST_RECONCILIATION_FAILED")
     return int(value)
 
 
@@ -55,12 +63,12 @@ def _execute(book, stock, decision, quote, delta, tick, cost):
         return None, "DEPTH"
     # Accessing price refreshes an idle security at the current bt timestamp.
     if _integer(stock.price) != quote.price:
-        raise BacktestUnavailable("BACKTEST_RECONCILIATION_FAILED")
+        raise ReconciliationFailed("BACKTEST_RECONCILIATION_FAILED")
     total, principal, fee, impact = map(_integer, stock.outlay(delta))
     price, remainder = divmod(principal, delta)
     component = abs(delta) * tick * cost
     if remainder or impact != 2 * component or fee != 100 * cost or total != principal + fee:
-        raise BacktestUnavailable("BACKTEST_RECONCILIATION_FAILED")
+        raise ReconciliationFailed("BACKTEST_RECONCILIATION_FAILED")
     if price <= 0:
         return None, "INVALID_FILL"
     cash = _integer(book.capital)
@@ -72,7 +80,7 @@ def _execute(book, stock, decision, quote, delta, tick, cost):
     balance = _integer(book.capital)
     if (balance != cash - total or _integer(stock.position) != before + delta
             or _integer(book.fees.loc[book.now]) != fee or _integer(stock.bidoffer_paid) != impact):
-        raise BacktestUnavailable("BACKTEST_RECONCILIATION_FAILED")
+        raise ReconciliationFailed("BACKTEST_RECONCILIATION_FAILED")
     return Trade(decision.id, quote.id, book.now.to_pydatetime(), delta, price,
                  component, component, fee, balance), None
 
@@ -135,10 +143,13 @@ def simulate(route, events, *, qty, min_move_bps, cost=1, benchmark=False):
         trial.run()
     except BacktestUnavailable:
         raise
-    except (ImportError, OSError, ArithmeticError, TypeError, ValueError, RuntimeError) as exc:
+    except ImportError as exc:
+        # A dependency can also be imported lazily during construction or replay.
+        raise DependencyUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
+    except (OSError, ArithmeticError, TypeError, ValueError, RuntimeError) as exc:
         # Config was validated before construction. Fail the whole report.
         raise BacktestUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
     points = tuple(trial.strategy.perm.get("points", ()))
     if tuple(p.at for p in points) != tuple(rows):
-        raise BacktestUnavailable("BACKTEST_INCOMPLETE")
+        raise ReconciliationFailed("BACKTEST_INCOMPLETE")
     return Replay(INITIAL, points)

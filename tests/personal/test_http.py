@@ -578,7 +578,7 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop_status
                 handle()
                 response = report.getresponse()
                 assert response.status == 503
-                assert json.loads(response.read()) == {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
+                assert json.loads(response.read()) == {"error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "RUNNING"}
                 yield
                 # Include the loop's deadline check before the next dispatch.
                 snapshot.assert_not_called()
@@ -625,7 +625,8 @@ def test_http_offline_backtest_retry_after_pause(tmp_path):
         with backtest_reads_only(demo, refused=True) as statements:
             assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
             assert statements == []
-            assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+            assert request("POST", "/api/backtest", config) == (
+                503, {"error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "RUNNING"})
             assert statements == ["SELECT body,seal FROM demo WHERE id=1"]
         assert demo.state() == running
         code, paused = request("POST", "/api/control", {"action": "pause"})
@@ -668,27 +669,26 @@ def test_http_offline_backtest_untrusted_status(tmp_path, fault):
             load.assert_not_called()
             assert statements == []
             assert request("POST", "/api/backtest", backtest_config()) == (
-                503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+                503, {"error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "STATUS_UNAVAILABLE"})
             load.assert_called_once_with()
             assert statements == ([] if fault == "read-error" else ["SELECT body,seal FROM demo WHERE id=1"])
 
 
-def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
+def test_http_offline_backtest_engine_missing(tmp_path):
     from importlib.metadata import PackageNotFoundError
 
     from backend.backtest import event_engine
     from test_demo import desk
 
-    def missing(name):
-        raise PackageNotFoundError(name)
-
     config = backtest_config()
     with desk(tmp_path) as (demo, request):
         before = demo.state()
         assert request("POST", "/api/backtest", config)[0] == 200
-        monkeypatch.setattr(event_engine, "version", missing)
-        assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
-        assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
+        with patch.object(event_engine, "version", side_effect=PackageNotFoundError("bt")) as version:
+            assert request("POST", "/api/backtest", config) == (
+                503, {"error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "DEPENDENCY_UNAVAILABLE"})
+            assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
+            version.assert_called_once_with("bt")
         assert request("GET", "/api/state") == (200, before)
 
 
@@ -704,18 +704,50 @@ def test_http_offline_backtest_second_market_construction(tmp_path, monkeypatch,
     # Patch only the adapter's second pair of factories, never pandas within bt.
     second_bt, second_pd = Mock(wraps=bt), Mock(wraps=pd)
     factory = getattr(second_pd if stage == "DataFrame" else second_bt, stage)
-    factory.side_effect = error("second market")
+    factory.side_effect = error("RUNNING /private/second-market")
     load = Mock(side_effect=[(bt, pd), (second_bt, second_pd)])
     monkeypatch.setattr(event_engine, "_dependencies", load)
     monkeypatch.setattr(micro, "replay", lambda *a, **kw: pytest.fail("legacy fallback"))
     config = backtest_config()
     with desk(tmp_path) as (demo, request):
         before = demo.state()
-        assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+        expected = {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
+        if error is ImportError:
+            expected["reason"] = "DEPENDENCY_UNAVAILABLE"
+        assert request("POST", "/api/backtest", config) == (503, expected)
         factory.assert_called_once()
         config["HK-S"]["qty"] = 101
         assert request("POST", "/api/backtest", config) == (400, {"error": "INVALID_BACKTEST"})
         assert load.call_count == 2
+        assert demo.state() == before
+
+
+@pytest.mark.parametrize("fault", ["commission", "unclassified"])
+def test_http_offline_backtest_second_book(tmp_path, monkeypatch, fault):
+    from backend.backtest import event_engine
+    from test_demo import desk
+
+    bt, _ = event_engine._dependencies()
+    original = bt.Backtest.run
+    markets = []
+
+    def disrupt(trial):
+        markets.extend(trial.data.columns)
+        if "HK-S" in trial.data.columns:
+            if fault == "unclassified":
+                # The same message alone must not earn a public reason.
+                raise event_engine.BacktestUnavailable("BACKTEST_RECONCILIATION_FAILED")
+            trial.strategy.set_commissions(lambda q, p: 101)
+        original(trial)
+
+    monkeypatch.setattr(bt.Backtest, "run", disrupt)
+    expected = {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
+    if fault == "commission":
+        expected["reason"] = "RECONCILIATION_FAILED"
+    with desk(tmp_path) as (demo, request):
+        before = demo.state()
+        assert request("POST", "/api/backtest", backtest_config()) == (503, expected)
+        assert markets == ["US-S", "HK-S"]
         assert demo.state() == before
 
 

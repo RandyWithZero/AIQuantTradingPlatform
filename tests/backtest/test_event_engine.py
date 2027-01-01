@@ -144,8 +144,12 @@ def test_offline_uses_two_real_bt_books(monkeypatch):
         assert row["net_minor"] == net
 
 
-@pytest.mark.parametrize("fault", ["commission", "skipped", "late-import"])
-def test_second_book_failure_rejects_entire_report(monkeypatch, fault):
+@pytest.mark.parametrize("fault, failure", [
+    ("commission", event_engine.ReconciliationFailed),
+    ("skipped", event_engine.ReconciliationFailed),
+    ("late-import", event_engine.DependencyUnavailable),
+])
+def test_second_book_failure_rejects_entire_report(monkeypatch, fault, failure):
     bt, _ = event_engine._dependencies()
     original = bt.Backtest.run
 
@@ -159,7 +163,7 @@ def test_second_book_failure_rejects_entire_report(monkeypatch, fault):
         original(trial)
 
     monkeypatch.setattr(bt.Backtest, "run", disrupt)
-    with pytest.raises(event_engine.BacktestUnavailable):
+    with pytest.raises(failure):
         offline.run(settings())
 
 
@@ -168,7 +172,7 @@ def test_no_fallback(monkeypatch, fault):
     monkeypatch.setattr(event_engine, "version", lambda name: "1.4.1" if fault == "missing" else "1.4.0")
     if fault == "missing":
         monkeypatch.setitem(sys.modules, "bt", None)
-    with pytest.raises(event_engine.BacktestUnavailable, match="BACKTEST_ENGINE_UNAVAILABLE"):
+    with pytest.raises(event_engine.DependencyUnavailable, match="BACKTEST_ENGINE_UNAVAILABLE"):
         offline.run(settings())
     bad = settings()
     bad["HK-S"]["qty"] = 101

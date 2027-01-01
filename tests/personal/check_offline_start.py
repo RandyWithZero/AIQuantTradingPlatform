@@ -84,7 +84,7 @@ def test_base_desk_without_bt():
         assert paused["status"] == "PAUSED" and "stop" in paused["allowed_actions"]
         assert paused["live_enabled"] is paused["allow_options"] is False
         assert exchange(backtest_config(), path="/api/backtest", expected=503) == {
-            "error": "BACKTEST_ENGINE_UNAVAILABLE"}
+            "error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "DEPENDENCY_UNAVAILABLE"}
         assert exchange() == paused
         stopped = exchange({"action": "stop"})
         assert (stopped["status"], stopped["stop_reason"]) == ("STOPPED", "STOP")
@@ -96,5 +96,5 @@ def test_base_desk_without_bt():
         assert reopened["logs"][-1]["code"] == "RECONCILED"
         assert dict(reopened, logs=reopened["logs"][:-1]) == stopped
         assert exchange(backtest_config(), path="/api/backtest", expected=503) == {
-            "error": "BACKTEST_ENGINE_UNAVAILABLE"}
+            "error": "BACKTEST_ENGINE_UNAVAILABLE", "reason": "DEPENDENCY_UNAVAILABLE"}
         assert exchange() == reopened

@@ -47,7 +47,16 @@
 
 1. `event_engine.simulate` 按固定 UTC 可见时刻向每市独立的 [Backtest.run](https://github.com/pmorissette/bt/blob/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca/bt/backtest.py#L408-L452) 提供单列价格表。引擎逐行更新组合，调用 `Strategy.run → AlgoStack → on_event`。回调仅按 `book.now` 取本行及已见前一根线。缺价时仅为保持引擎内部持仓连续而沿用既往记账价，首行空仓占位为 0。该行不能决策或成交，对外权益为 NA。
 2. 报价仅消费一次待估量。通过时点及深度检查后，[Security.outlay / transact](https://github.com/pmorissette/bt/blob/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca/bt/core.py#L1754-L1838) 分别计算资金需求和记账。引擎按全宽的一半计价，基础档全宽为四个最小跳动。价差和滑点只拆列，现金另扣佣金。对账取引擎实际现金、仓位、费用、价差和权益，分币或股数有小数、超出安全整数范围、核账不符或漏行即拒绝。用原 `_metrics` 计算展示指标，不取引擎的日频统计。
-3. 缺包、bt 或 ffn 版本不符、建表或构造策略及回测时发生导入或取值错误、对账失败均整单返回 HTTP 503 `{"error":"BACKTEST_ENGINE_UNAVAILABLE"}`，不带旧值或单市结果。命令行非零退出。无旧引擎回退。页面应丢弃上次指标，清旧验收另列。
+3. 任一市失败时整单返回 HTTP 503，固定 `error=BACKTEST_ENGINE_UNAVAILABLE`，不带旧值或单市结果。引擎失败时命令行非零退出，无旧引擎回退。页面应清除两市的指标和明细。
+
+仅在下列情况附加顶层字符串 `reason`。其他错误（如构造时的普通取值错误）沿用 `{"error":"BACKTEST_ENGINE_UNAVAILABLE"}`。缺失或未知原因均按通用失败处理，不自动暂停、重试或探测依赖。
+
+| `reason` | 服务端依据 |
+|---|---|
+| `RUNNING` | 已核实模拟器正在运行，需手动暂停后再试 |
+| `STATUS_UNAVAILABLE` | 无法读取或核验模拟器运行状态 |
+| `DEPENDENCY_UNAVAILABLE` | 锁定版本检查、依赖加载或回放过程中延迟导入失败 |
+| `RECONCILIATION_FAILED` | 安全整数、成交核账或回放时点完整性检查失败 |
 
 [候选锁](requirements.txt) 对齐现有测试依赖的 CPython 3.12、Linux x86_64。摘要来自 PyPI 各版本 JSON 的 wheel 元数据，例如 [bt](https://pypi.org/pypi/bt/1.4.1/json) 和 [ffn](https://pypi.org/pypi/ffn/1.4.1/json)。尚未取件或验证解析。另批核来源、授权、传递依赖、原件完整性、逐件 SHA-256、离线索引和许可声明，由非制包方复核。仅用已审二进制轮子，不在启动时下载或安装。保留上游版权及许可。
 

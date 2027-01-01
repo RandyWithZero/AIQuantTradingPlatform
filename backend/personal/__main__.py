@@ -107,18 +107,27 @@ class Desk(BaseHTTPRequestHandler):
                 return self._send(400, {})
             command = json.loads(raw.decode(), object_pairs_hook=unique)
             if backtest:
-                from backend.backtest.offline import BacktestUnavailable, run, validate_config
+                from backend.backtest.event_engine import DependencyUnavailable, ReconciliationFailed
+                from backend.backtest.offline import run, validate_config
 
                 # Only request errors belong to the 400 path. A queued STOP
                 # must not wait for a cold bt import while the desk is running.
                 validate_config(command)
+                failure = {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
                 try:
-                    if self.server.engine.run_status() == "RUNNING":
-                        raise BacktestUnavailable("RUNNING")
-                    result = run(command)
+                    status = self.server.engine.run_status()
                 except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error):
-                    # Includes BacktestUnavailable and unreadable desk evidence.
-                    return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+                    return self._send(503, dict(failure, reason="STATUS_UNAVAILABLE"))
+                if status == "RUNNING":
+                    return self._send(503, dict(failure, reason="RUNNING"))
+                try:
+                    result = run(command)
+                except DependencyUnavailable:
+                    return self._send(503, dict(failure, reason="DEPENDENCY_UNAVAILABLE"))
+                except ReconciliationFailed:
+                    return self._send(503, dict(failure, reason="RECONCILIATION_FAILED"))
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error):
+                    return self._send(503, failure)
             else:
                 result = self.server.engine.control(command)
         except ConfigChanged:
