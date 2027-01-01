@@ -270,8 +270,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await checkDefault('zh-CN')
   await page.locator('button[lang="en"]').click()
   await checkDefault('en')
-  // Keep the actual saved replay on screen. Only the next two ordinary
-  // submissions are intercepted, with no intervening input edit.
+  // Keep the actual saved replay on screen during each intercepted failure and recovery.
   const replay = page.locator('#strategy-replay')
   readingReplay = true
   const [response] = await Promise.all([
@@ -287,6 +286,11 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   sample = {...initial,status:'RUNNING',allowed_actions:['pause','stop']}
   await status.filter({hasText:'SIMULATOR / A · Running'}).waitFor()
   const pauseHint = panel.locator('#backtest-pause')
+  const manualPause = ['The simulation is running. Pause it manually, wait for “Paused”, then select “Run backtest”.',
+    '模拟正在运行，请先手动暂停。确认状态为“已暂停”后，再点击“运行回测”。']
+  const pauseUnavailable = ['Pause is unavailable. Check the simulator status. Once it shows “Paused”, select “Run backtest” manually.',
+    '当前无法暂停，请核实模拟状态。确认状态为“已暂停”后，再手动点击“运行回测”。']
+  const blocked = ['Backtesting is disabled while the simulation is running.','模拟运行期间无法提交回测。']
   const alert = panel.getByRole('alert')
   async function checkNoSubmission() {
     // Only the default backtest and one saved replay, plus scheduled polls.
@@ -301,9 +305,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     assert.ok(await submit.isDisabled())
     assert.equal(await submit.getAttribute('aria-describedby'),'backtest-pause')
     assert.ok(await pauseHint.isVisible())
-    assert.equal(await pauseHint.textContent(),en ?
-      'The simulation is running. Pause it manually, wait for “Paused”, then select “Run backtest”.' :
-      '模拟正在运行，请先手动暂停。确认状态为“已暂停”后，再点击“运行回测”。')
+    assert.equal(await pauseHint.textContent(),manualPause[en ? 0 : 1])
     assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
     assert.ok(await page.locator('button.stop').isVisible())
     assert.ok(await page.locator('button.stop').isEnabled())
@@ -342,37 +344,85 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   assert.deepEqual(await inputs(),defaultInputs)
   await checkDefault('en')
   await checkNoSubmission()
-  await run(10,100,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
-  await alert.waitFor()
-  async function checkFailure(en) {
+  const generic = ['Backtest failed. Neither market has a result. Check the inputs and service.',
+    '回测失败，两市均无结果。请检查参数与服务状态。']
+  const failures = [
+    [{reason:'RUNNING'},[
+      'Backtest failed because the simulation was running. The page shows “Paused”. Verify the current status before retrying manually.',
+      '回测失败。服务检查时模拟正在运行，页面显示“已暂停”。请核实当前状态后手动重试。']],
+    [{reason:'STATUS_UNAVAILABLE'},[
+      'Backtest failed. The service could not verify the simulator status. Check the status first.',
+      '回测失败。服务无法确认模拟状态，请先核实状态。']],
+    [{reason:'DEPENDENCY_UNAVAILABLE'},[
+      'Backtest failed. A required dependency is unavailable. Check the offline dependencies and their versions.',
+      '回测失败。回测依赖不可用，请检查离线依赖及其版本。']],
+    [{reason:'RECONCILIATION_FAILED'},[
+      'Backtest reconciliation failed. Neither market has a verified result. Check the backtest service before retrying.',
+      '回测核算未通过，两市均无可信结果。请先检查回测服务再手动重试。']],
+    [{},generic],[{reason:'private-detail'},generic],[{reason:['RUNNING']},generic],
+  ]
+  async function checkFailure(en,expected,requests,frame=null) {
+    const running = frame !== null
+    assert.equal(await status.textContent(),'SIMULATOR / A · '+(running ?
+      (en ? 'Running' : '自动运行中') : (en ? 'Paused' : '已暂停')))
     assert.ok(await alert.isVisible())
-    assert.equal(await alert.textContent(),en ?
-      'Backtest failed. Neither market has a result. Check the simulator status. If it is running, wait for a confirmed pause before retrying manually.' :
-      '回测失败，美股和港股均无本次结果。请核实模拟状态。若仍在运行，请确认暂停后再手动重试。')
+    assert.equal(await alert.textContent(),expected[en ? 0 : 1])
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
+    assert.equal(await panel.getByText(/private-detail|BACKTEST_ENGINE_UNAVAILABLE|RUNNING|STATUS_UNAVAILABLE|DEPENDENCY_UNAVAILABLE|RECONCILIATION_FAILED/).count(),0)
+    if (running) {
+      const pause = page.getByRole('button',{name:en ? 'Pause' : '暂停',exact:true})
+      assert.equal(await pause.isEnabled(),frame.canPause)
+      assert.ok(await pauseHint.isVisible())
+      assert.equal(await pauseHint.textContent(),frame.guidance[en ? 0 : 1])
+    } else assert.equal(await pauseHint.count(),0)
     assert.equal(await results.count(),0)
     assert.equal(await panel.locator('p.quiet').filter({hasText:'trend-2-v1 ·'}).count(),0)
     assert.equal(await panel.locator('table,article').count(),0)
     assert.equal(await panel.getByText(/Bought|已买入|101\.02 USD|10\.10 HKD/).count(),0)
     assert.deepEqual(await inputs(),defaultInputs)
-    assert.ok(await submit.isEnabled())
+    assert.equal(await submit.isEnabled(),!running)
+    assert.ok(await page.locator('button.stop').isEnabled())
     await checkReplay(replay,saved,en)
-    // One real backtest, one saved replay and the intercepted failure.
-    assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),3)
+    assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),requests)
     await checkLocal()
   }
-  await checkFailure(true)
-  await language('zh-CN')
-  assert.equal(await status.textContent(),'SIMULATOR / A · 已暂停')
-  await checkFailure(false)
-  await checkPausedPoll(initial)
-  await checkFailure(false)
-  await language('en')
-  await checkFailure(true)
-  await run(10,100,0,{status:200,json:first})
-  assert.deepEqual(intercepted,[503,200])
-  assert.equal(await alert.count(),0)
-  await checkReplay(replay,saved,true)
-  await checkDefault('en')
+  for (const [i,[payload,expected]] of failures.entries()) {
+    // One real backtest, one saved replay, earlier pairs and this explicit failure.
+    const requests = 3 + 2*i
+    await run(10,100,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE',...payload}})
+    await alert.waitFor()
+    await checkFailure(true,expected,requests)
+    await language('zh-CN')
+    await checkFailure(false,expected,requests)
+    if (payload.reason === 'RUNNING' || payload.reason === 'STATUS_UNAVAILABLE') {
+      // A new RUNNING snapshot cannot reclassify a failed status check.
+      const wasRunning = payload.reason === 'RUNNING'
+      const rejected = wasRunning ? ['Backtest failed. The simulator was running when the service checked.',
+        '回测失败。服务检查时模拟正在运行。'] : expected
+      const frames = wasRunning ? [{canPause:true,guidance:manualPause},{canPause:false,guidance:pauseUnavailable}] :
+        [{canPause:true,guidance:blocked}]
+      for (const frame of frames) {
+        sample = {...initial,status:'RUNNING',allowed_actions:frame.canPause ? ['pause','stop'] : ['stop']}
+        await pauseHint.filter({hasText:frame.guidance[1]}).waitFor()
+        await checkFailure(false,rejected,requests,frame)
+        await language('en')
+        await checkFailure(true,rejected,requests,frame)
+        await language('zh-CN')
+      }
+      sample = null
+    }
+    await checkPausedPoll(initial)
+    await status.filter({hasText:'SIMULATOR / A · 已暂停'}).waitFor()
+    await checkFailure(false,expected,requests)
+    await language('en')
+    await checkFailure(true,expected,requests)
+    await run(10,100,0,{status:200,json:first})
+    assert.equal(await alert.count(),0)
+    await checkReplay(replay,saved,true)
+    await checkDefault('en')
+    assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),requests+1)
+  }
+  assert.deepEqual(intercepted,failures.flatMap(() => [503,200]))
   await checkInvalidEdit(2,'100.000000000000001','100')
   await checkLocal()
   await fields.nth(0).fill('100')

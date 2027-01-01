@@ -109,11 +109,34 @@ export function tradeRows(m,t) {
     hundredths(trade.price_minor)+' '+m.currency,hundredths(trade.fee_minor)+' '+m.currency])
 }
 
-export class BacktestEngineUnavailable extends Error {}
+const failureReasons = ['RUNNING','STATUS_UNAVAILABLE','DEPENDENCY_UNAVAILABLE','RECONCILIATION_FAILED']
+
+export class BacktestEngineUnavailable extends Error {
+  constructor(reason) {
+    super('BACKTEST_ENGINE_UNAVAILABLE')
+    this.reason = failureReasons.includes(reason) ? reason : null
+  }
+}
+
+// The rejection describes the service check. A later poll can change the guidance.
+export function backtestFailure(reason,status,t) {
+  switch (reason) {
+    case 'RUNNING':
+      if (status === 'PAUSED') return t('backtestNowPaused')
+      if (status === 'RUNNING') return t('backtestRunningError')
+      return t('backtestVerifyStatus')
+    case 'STATUS_UNAVAILABLE': return t('backtestStatusError')
+    case 'DEPENDENCY_UNAVAILABLE': return t('backtestDependencyError')
+    case 'RECONCILIATION_FAILED': return t('backtestReconciliationError')
+    default: return t('backtestError')
+  }
+}
 
 export async function readBacktest(response,config) {
-  if (response.status === 503 && (await response.json())?.error === 'BACKTEST_ENGINE_UNAVAILABLE')
-    throw new BacktestEngineUnavailable('BACKTEST_ENGINE_UNAVAILABLE')
+  if (response.status === 503) {
+    const body = await response.json()
+    if (body?.error === 'BACKTEST_ENGINE_UNAVAILABLE') throw new BacktestEngineUnavailable(body.reason)
+  }
   if (response.status !== 200) throw new Error('backtest')
   return resultRows(await response.json(),config)
 }

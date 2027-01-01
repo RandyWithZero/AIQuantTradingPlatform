@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {BacktestEngineUnavailable,displayRows,readBacktest,resultRows,tradeRows,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,backtestFailure,displayRows,readBacktest,resultRows,tradeRows,validInputs} from './backtest.mjs'
 import {translator} from './messages.mjs'
 import {integerInput} from './state.mjs'
 import {readReplay} from './strategy-replay.mjs'
@@ -165,9 +165,32 @@ test('format both markets on success and distinguish engine failure from other r
     }
   }
   const failure = {error:'BACKTEST_ENGINE_UNAVAILABLE'}
-  await assert.rejects(readBacktest(Response.json(failure,{status:503}),config),BacktestEngineUnavailable)
-  for (const response of [Response.json(failure,{status:400}),Response.json({error:'OTHER'},{status:503}),
-    new Response('unavailable',{status:503}),Response.json(failure)])
+  for (const [reason,key] of [['RUNNING','backtestNowPaused'],['STATUS_UNAVAILABLE','backtestStatusError'],
+    ['DEPENDENCY_UNAVAILABLE','backtestDependencyError'],['RECONCILIATION_FAILED','backtestReconciliationError']]) {
+    const response = Response.json({...failure,reason,detail:'private'},{status:503})
+    await assert.rejects(readBacktest(response,config),error => {
+      assert.ok(error instanceof BacktestEngineUnavailable)
+      assert.equal(error.reason,reason)
+      for (const t of [zh,en]) {
+        assert.equal(backtestFailure(error.reason,'PAUSED',t),t(key))
+        assert.equal(backtestFailure(error.reason,'RUNNING',t),reason === 'RUNNING' ? t('backtestRunningError') : t(key))
+        assert.equal(backtestFailure(error.reason,'REVIEW',t),reason === 'RUNNING' ? t('backtestVerifyStatus') : t(key))
+      }
+      return true
+    })
+  }
+  for (const reason of [undefined,null,'private','constructor','running','RUNNING ',['RUNNING'],{code:'RUNNING'},1]) {
+    await assert.rejects(readBacktest(Response.json({...failure,reason},{status:503}),config),error => {
+      assert.ok(error instanceof BacktestEngineUnavailable)
+      assert.equal(error.reason,null)
+      assert.equal(error.message,failure.error)
+      for (const t of [zh,en]) assert.equal(backtestFailure(error.reason,'PAUSED',t),t('backtestError'))
+      return true
+    })
+  }
+  const running = {...failure,reason:'RUNNING'}
+  for (const response of [Response.json(running,{status:400}),Response.json({...running,error:'OTHER'},{status:503}),
+    Response.json({reason:'RUNNING'},{status:503}),new Response('unavailable',{status:503}),Response.json(running)])
     await assert.rejects(readBacktest(response,config),error => !(error instanceof BacktestEngineUnavailable))
 })
 

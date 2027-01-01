@@ -1,9 +1,10 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,hundredths,integerFieldError,integerInput} from './state.mjs'
-import {BacktestEngineUnavailable,displayRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,backtestFailure,displayRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
 
-export function Backtest({t,source,busy,running,canPause}) {
+export function Backtest({t,source,busy,status,canPause}) {
+  const running = status === 'RUNNING'
   const [config,setConfig] = useState({
     'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0},
   })
@@ -49,7 +50,7 @@ export function Backtest({t,source,busy,running,canPause}) {
       request.signal.throwIfAborted()
       setResult({rows})
     } catch (error) {
-      setResult({failed:true,engineUnavailable:error instanceof BacktestEngineUnavailable})
+      setResult({failed:true,reason:error instanceof BacktestEngineUnavailable ? error.reason : null})
     } finally {
       clearTimeout(timeout)
       active.current = null
@@ -86,10 +87,11 @@ export function Backtest({t,source,busy,running,canPause}) {
           </button>
         </fieldset>
       </form>
+      {result?.failed && <p role="alert">{backtestFailure(result.reason,status,t)}</p>}
       {running && <p id="backtest-pause" role="status">
-        {canPause ? t('backtestPause') : t('backtestPauseUnavailable')}
+        {result?.failed && result.reason !== 'RUNNING' ? t('backtestBlocked') :
+          canPause ? t('backtestPause') : t('backtestPauseUnavailable')}
       </p>}
-      {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
       {result?.rows && <div id="backtest-results">
         <Grid label={title} rows={displayRows(result.rows,t)} headers={[t('market'),t('currency'),t('backtestBuy'),
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),

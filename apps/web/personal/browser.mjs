@@ -808,7 +808,7 @@ async function exercise(page) {
     await exerciseBacktest(page,origin,data,checkPausedPoll)
     await checkPausedPoll(data)
     assert.equal(replayReads,1)
-    assert.deepEqual(writes,Array(5).fill('backtest')) // Three forwarded, two intercepted.
+    assert.deepEqual(writes,Array(17).fill('backtest')) // Three forwarded, seven intercepted failure/recovery pairs.
     assert.deepEqual(faults,[])
     return
   }
@@ -947,7 +947,7 @@ else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, interce
 else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted reads, 7 clears and recoveries, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
-else if (offline) console.log('BACKTEST · 3 service responses, 2 intercepted, 1 saved replay, no controls')
+else if (offline) console.log('BACKTEST · 3 service responses, 14 intercepted, 1 saved replay, no controls')
 else if (startConflict) console.log('START_CONFLICT · 2 pages, 1 start, 409 CONFIG_CHANGED, paused, no retry')
 else if (saveConflict) console.log('SAVE_CONFLICT',reason,'· lower cap preserved, fresh edit confirmed, no retry')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
