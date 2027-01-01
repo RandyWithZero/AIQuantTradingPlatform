@@ -31,7 +31,7 @@ function modelText(model,en) {
     (en ? 'demo · Price threshold · offline' : 'demo · 涨幅阈值 · offline')
 }
 
-async function checkResult(panel,expected,en) {
+export async function checkResult(panel,expected,en) {
   const {first_frame:frame,config,outcome} = expected
   const filled = outcome === 'FILLED'
   const hold = outcome === 'HOLD'

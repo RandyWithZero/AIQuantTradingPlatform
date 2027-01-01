@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
-import {markets,runBacktest,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,markets,runBacktest,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy}) {
   const [config,setConfig] = useState({
@@ -47,8 +47,8 @@ export function Backtest({t,source,busy}) {
       const rows = await runBacktest(config,request.signal)
       request.signal.throwIfAborted()
       setResult({rows})
-    } catch {
-      setResult({failed:true})
+    } catch (error) {
+      setResult({failed:true,engineUnavailable:error instanceof BacktestEngineUnavailable})
     } finally {
       clearTimeout(timeout)
       active.current = null
@@ -84,7 +84,7 @@ export function Backtest({t,source,busy}) {
           </button>
         </fieldset>
       </form>
-      {result?.failed && <p role="alert">{t('backtestError')}</p>}
+      {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
       {result?.rows && <>
         <Grid label={title} rows={result.rows} headers={[t('market'),t('currency'),
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),

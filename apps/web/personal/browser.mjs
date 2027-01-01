@@ -649,6 +649,7 @@ async function exercise(page) {
   const delayedReads = []
   const faults = []
   let reportReads = 0
+  let replayReads = 0
   let stateReads = 0
   let hkRuns = 0
   page.setDefaultTimeout(18000)
@@ -662,6 +663,7 @@ async function exercise(page) {
     if ((reports || delayed || exitReopen) && r.method() !== 'GET') writes.push(r.method())
     else if (reports && r.url() === origin+'/api/broker-reports') reportReads++
     else if (offline && r.method() === 'POST' && r.url() === origin+'/api/backtest') writes.push('backtest')
+    else if (offline && r.method() === 'GET' && r.url() === origin+'/api/strategy-replay' && r.postData() === null) replayReads++
     else if (hkExit && r.method() === 'POST' && r.url() === origin+'/api/backtest') hkRuns++
     else if (!offline && r.method() === 'POST' && r.url() === origin+'/api/control') writes.push(r.postDataJSON().action)
     else if (r.method() !== 'GET' || !['/','/app.js','/app.css','/api/state'].some(p => origin+p === r.url()))
@@ -803,9 +805,10 @@ async function exercise(page) {
   if (offline) {
     assert.equal(data.status,'PAUSED')
     assert.deepEqual(data.allowed_actions,['configure','start','stop'])
-    await exerciseBacktest(page,origin,data)
+    await exerciseBacktest(page,origin,data,checkPausedPoll)
     await checkPausedPoll(data)
-    assert.deepEqual(writes,['backtest','backtest','backtest'])
+    assert.equal(replayReads,1)
+    assert.deepEqual(writes,Array(5).fill('backtest')) // Three forwarded, two intercepted.
     assert.deepEqual(faults,[])
     return
   }
@@ -944,7 +947,7 @@ else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, interce
 else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted reads, 7 clears and recoveries, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
-else if (offline) console.log('BACKTEST · 3 responses')
+else if (offline) console.log('BACKTEST · 3 service responses, 2 intercepted, 1 saved replay, no controls')
 else if (startConflict) console.log('START_CONFLICT · 2 pages, 1 start, 409 CONFIG_CHANGED, paused, no retry')
 else if (saveConflict) console.log('SAVE_CONFLICT',reason,'· lower cap preserved, fresh edit confirmed, no retry')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')

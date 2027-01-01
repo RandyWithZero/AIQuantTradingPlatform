@@ -51,12 +51,20 @@ export function resultRows(data,sent) {
   })
 }
 
+export class BacktestEngineUnavailable extends Error {}
+
+export async function readBacktest(response,config) {
+  if (response.status === 503 && (await response.json())?.error === 'BACKTEST_ENGINE_UNAVAILABLE')
+    throw new BacktestEngineUnavailable('BACKTEST_ENGINE_UNAVAILABLE')
+  if (response.status !== 200) throw new Error('backtest')
+  return resultRows(await response.json(),config)
+}
+
 export async function runBacktest(config,signal) {
   if (location.origin !== 'http://127.0.0.1:8765' || !validInputs(config)) throw new Error('scope')
   const response = await fetch('/api/backtest',{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config),
     signal,cache:'no-store',mode:'same-origin',redirect:'error',credentials:'omit',
   })
-  if (response.status !== 200) throw new Error('backtest')
-  return resultRows(await response.json(),config)
+  return readBacktest(response,config)
 }

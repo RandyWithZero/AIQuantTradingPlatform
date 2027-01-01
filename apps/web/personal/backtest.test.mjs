@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {resultRows,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,readBacktest,resultRows,validInputs} from './backtest.mjs'
 import {integerInput} from './state.mjs'
 import {readReplay} from './strategy-replay.mjs'
 
@@ -102,11 +102,16 @@ test('two local stock inputs only, no account settings or option routes',() => {
   assert.equal(validInputs({...config,'US-C':config['US-S']}),false)
 })
 
-test('format the two replay rows without FX or a second fee deduction',() => {
-  assert.deepEqual(resultRows(result,config),[
+test('format both markets on success and distinguish engine failure from other responses',async () => {
+  assert.deepEqual(await readBacktest(Response.json(result),config),[
     ['US-S','USD','17.60','0.18%','2.00','0.21%',1,'100.00%'],
     ['HK-S','HKD','78.00','0.78%','2.00','0.16%',1,'100.00%'],
   ])
+  const failure = {error:'BACKTEST_ENGINE_UNAVAILABLE'}
+  await assert.rejects(readBacktest(Response.json(failure,{status:503}),config),BacktestEngineUnavailable)
+  for (const response of [Response.json(failure,{status:400}),Response.json({error:'OTHER'},{status:503}),
+    new Response('unavailable',{status:503}),Response.json(failure)])
+    await assert.rejects(readBacktest(response,config),error => !(error instanceof BacktestEngineUnavailable))
 })
 
 test('closed loss, no close and missing valuation have distinct cells',() => {

@@ -225,6 +225,8 @@ export const messages = {
   testing:['Running backtest','正在回测'],
   runBacktest:['Run backtest','运行回测'],
   backtestError:['Backtest unavailable. Check the inputs and service.','回测结果不可用，请检查参数与服务状态。'],
+  backtestEngineError:['Backtest failed. The offline engine is unavailable. Neither market has a result.',
+    '回测失败，离线引擎不可用，美股和港股均无本次结果。'],
   backtestNet:['Net P&L','净收益'],
   backtestClosed:['Closed trades','已平仓笔数'],
   winRateHint:['Win rate counts profitable closed trades after fees. Blank when none have closed. A dash means unavailable.',
