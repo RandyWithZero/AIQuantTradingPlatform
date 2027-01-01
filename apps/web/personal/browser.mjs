@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
-import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK,hkExitGuard} from './backtest.browser.mjs'
+import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK,installHKExitGuard} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
@@ -960,10 +960,7 @@ const browser = await chromium.launch({
 let digest, hkGuard
 try {
   const page = await browser.newPage({viewport:{width:offline ? 320 : 1280,height:900}})
-  if (hkExit && !baseExit) {
-    hkGuard = hkExitGuard(origin,() => page.close())
-    await page.route('**/*',hkGuard.route)
-  }
+  if (hkExit && !baseExit) hkGuard = await installHKExitGuard(page,origin)
   digest = await exercise(page,hkGuard)
 } finally {
   await browser.close()

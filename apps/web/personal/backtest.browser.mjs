@@ -154,7 +154,7 @@ function backtestPanel(page) {
 }
 
 // Full HK-S EXIT. Keep the same route installed through the timed start and both sales.
-export function hkExitGuard(origin,stop) {
+function hkExitGuard(origin,stop) {
   let controls = true
   let permit, sent, failure
   const check = () => { if (failure) throw failure }
@@ -197,39 +197,72 @@ export function hkExitGuard(origin,stop) {
   }
 }
 
-// Replay the accepted request against an isolated guard. Never send the duplicate or start.
-async function checkDuplicateHK(origin,request,config) {
+// The live page and the offline control share registration and the handoff to EXIT.
+export async function installHKExitGuard(page,origin) {
+  const guard = hkExitGuard(origin,() => page.close())
+  await page.route('**/*',guard.route)
+  return {
+    check:guard.check,
+    async confirm(run) {
+      guard.begin()
+      const response = await run(guard)
+      guard.finish(response.request())
+      return response
+    },
+  }
+}
+
+// Dispatch only through the offline page's currently installed route.
+async function checkDuplicateHK(origin,response) {
+  const request = response.request()
   const forwarded = [], blocked = []
   let stops = 0
-  const guard = hkExitGuard(origin,() => stops++)
-  const attempt = r => guard.route({
-    request:() => r,continue:() => forwarded.push(r),abort:() => blocked.push(r),
+  const routes = new Map()
+  const page = {
+    route(pattern,handler) { routes.set(pattern,handler) },
+    unroute(pattern,handler) {
+      if (!handler || routes.get(pattern) === handler) routes.delete(pattern)
+    },
+    close() { stops++; routes.clear() },
+  }
+  const attempt = (r,step) => {
+    const handler = routes.get('**/*')
+    assert.ok(handler,'Missing HK-S EXIT route for '+step)
+    return handler({
+      request:() => r,continue:() => forwarded.push(r),abort:() => blocked.push(r),
+    })
+  }
+  const session = await installHKExitGuard(page,origin)
+  await session.confirm(async guard => {
+    guard.arm(request.postDataJSON(),() => true)
+    await attempt(request,'first backtest')
+    return response
   })
-  guard.begin()
-  guard.arm(config,() => true)
-  await attempt(request)
-  guard.finish(request)
   assert.deepEqual(forwarded,[request])
   const start = {method:() => 'POST',url:() => origin+'/api/control',postDataJSON:() => ({action:'start'})}
   // Race the next control against the abort, before the page has closed.
-  const duplicate = attempt(request)
-  assert.throws(guard.check,/Duplicate backtest on HK-S EXIT/)
-  await attempt(start)
+  const duplicate = attempt(request,'duplicate backtest')
+  assert.throws(session.check,/Duplicate backtest on HK-S EXIT/)
+  await attempt(start,'queued start')
   await duplicate
-  assert.throws(guard.check,/Duplicate backtest on HK-S EXIT/)
+  assert.throws(session.check,/Duplicate backtest on HK-S EXIT/)
   assert.deepEqual(forwarded,[request])
   assert.deepEqual(blocked,[request,start])
   assert.equal(stops,1)
 }
 
-export async function exerciseConfirmedHK(page,origin,paused,guard,checkPaused) {
+export async function exerciseConfirmedHK(page,origin,paused,session,checkPaused) {
+  const response = await session.confirm(guard => runConfirmedHK(page,origin,paused,guard,checkPaused))
+  await checkDuplicateHK(origin,response)
+}
+
+async function runConfirmedHK(page,origin,paused,guard,checkPaused) {
   const {panel,results,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit} = backtestPanel(page)
   const {route,qty,min_move_bps} = paused.config
   assert.deepEqual([paused.status,route,qty,min_move_bps],['PAUSED','HK-S',200,0])
   const config = {'US-S':{qty:1,min_move_bps:102},'HK-S':{qty,min_move_bps}}
   const expected = ['1','102',String(qty),String(min_move_bps)]
   const endpoint = origin+'/api/backtest'
-  guard.begin()
   await page.evaluate(() => { window.navReads.armed = true })
   await source.filter({hasText:'HK-S'}).waitFor()
   assert.equal(await source.textContent(),'HK-S · 股数 200 · 涨幅阈值（基点） 0')
@@ -288,8 +321,7 @@ export async function exerciseConfirmedHK(page,origin,paused,guard,checkPaused) 
   await checkPaused(1)
   assert.equal(await results.count(),0)
   assert.deepEqual(await inputs(),expected)
-  guard.finish(response.request())
-  await checkDuplicateHK(origin,response.request(),config)
+  return response
 }
 
 // Fresh BACKTEST page with no prior replay. Only the three static assets reach the service.
