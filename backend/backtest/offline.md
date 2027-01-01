@@ -72,7 +72,7 @@
 | `DEPENDENCY_UNAVAILABLE` | 锁定版本检查、依赖加载或回放过程中延迟导入失败 |
 | `RECONCILIATION_FAILED` | 安全整数、成交核账或回放时点完整性检查失败 |
 
-[候选锁](requirements.txt) 对齐现有测试依赖的 CPython 3.12、Linux x86_64。摘要来自 PyPI 各版本 JSON 的 wheel 元数据，例如 [bt](https://pypi.org/pypi/bt/1.4.1/json) 和 [ffn](https://pypi.org/pypi/ffn/1.4.1/json)。尚未取件或验证解析。另批核来源、授权、传递依赖、原件完整性、逐件 SHA-256、离线索引和许可声明，由非制包方复核。仅用已审二进制轮子，不在启动时下载或安装。保留上游版权及许可。
+[候选锁](requirements.txt) 对齐现有测试依赖的 CPython 3.12、Linux x86_64。摘要来自 PyPI 各版本 JSON 的 wheel 元数据，例如 [bt](https://pypi.org/pypi/bt/1.4.1/json) 和 [ffn](https://pypi.org/pypi/ffn/1.4.1/json)。已完成备料，静态核对结果一致。整批仍处于隔离状态，获准启用 0/24 件。依赖解析尚未实测。另批核来源、授权、传递依赖、原件完整性、逐件 SHA-256、离线索引和许可声明，由非制包方复核。仅用已审二进制轮子，不在启动时下载或安装。保留上游版权及许可。
 
 bt 导入时会加载绘图库，虽无绘图调用，仍须复核冷启动、临时缓存、字体发现及原生库成本。预置无界面 `MPLBACKEND=Agg` 和隔离的临时 `MPLCONFIGDIR`，勿指向账户目录。复核 [Pillow 13.0.0 的 ImageMath 通告](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)，本入口只接整数参数和固定行情，不读图像或调用 ImageMath。候选锁不代表风险已获豁免。
 
