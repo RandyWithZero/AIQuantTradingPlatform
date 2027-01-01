@@ -14,7 +14,12 @@ sh ops/personal/offline.sh build
 
 ## 前台启动与同库重开
 
-预置 Python 3.11+、SQLite、时区数据及[离线依赖](../../tests/data/requirements.txt)。每个市场、每案独占一个持久可写目录挂到 `/work`，不得与源码或产物共用，禁止并发或中途换件。以下命令择一执行。
+两种启动方式均由外层核定并只读投送同版 Python 环境。用 `PATH` 选定解释器，若用 `PYTHONPATH`，只列已核只读依赖目录。不要依赖用户站点。启动时不下载、不安装、不预载 bt。
+
+- 基础工作台使用 Python 3.11+、SQLite、时区数据及[基础依赖](../../tests/data/requirements.txt)中适配该解释器的已核材料。缺 bt 仍可读状态和急停。
+- 普通股票回测另需[候选锁](../../backend/backtest/requirements.txt)的 24 项，限 CPython 3.12、Linux x86_64、glibc ≥2.27。两锁共用同摘要的 `packaging==24.2`，只投送一份。须先通过[独立审查与授权](../../backend/backtest/offline.md)，当前隔离批次禁用。
+
+每个市场、每案独占持久可写的 `/work`，不得与源码或产物共用，禁止并发或中途换件。另挂容器专用可写 tmpfs 到 `/tmp`，禁止别名和嵌套挂载。脚本在开库前用 `mktemp -d` 新建私有目录（0700），强制 `MPLBACKEND=Agg`，将 `MPLCONFIGDIR`、XDG 缓存与配置、HOME 和 TMPDIR 限定在本次目录。挂载不符或创建失败即停。重开不沿用缓存。以下命令择一执行。
 
 ```sh
 sh ops/personal/offline.sh start-new       # --db-mode new，仅首次，/work 必须为空
@@ -23,6 +28,18 @@ sh ops/personal/offline.sh start-existing  # --db-mode existing，原进程退�
 
 脚本将上方对应的模式参数追加到前台命令 `python -B -m backend.personal --db /work/demo.sqlite3`。即使预检后文件状态变化，`new` 遇已有库也拒绝写入，`existing` 缺库也拒绝创建。缺件、模式不兼容或对账失败即停，不省略模式重试，也不换库。
 
-外层须核对同版投送、原进程退出及原库身份，并持续独占目录。等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，仅在同一网络命名空间访问该地址。
+外层须核对同版投送、原进程退出及原库身份，并持续独占目录。脚本用 `exec` 交给前台 Python，信号直达服务。等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，仅在同一网络命名空间访问该地址。
 
-关闭页面不会停止模拟。先确认暂停或急停，再由获准流程结束服务，保全整个数据目录和日志。回退只撤入口，禁止用旧版写含卖出的库。详见[服务约定](../../backend/personal/README.md)。
+关闭页面不会停止模拟。先确认暂停或急停，再由获准流程结束服务，保全整个数据目录和日志。确认末个子进程退出后由外层随容器回收临时盘。回退只撤入口改动，禁止用旧版写含卖出的库。详见[服务约定](../../backend/personal/README.md)。
+
+## 获准后分项复核（NOT RUN）
+
+仅基础环境、无 bt，独占空 `/work`、`/tmp` 临时盘和回环 8765，投送上述三件页面产物。在 `/src` 点名运行下列用例。用例自行串行启动两代前台服务，须允许父进程读取本案子进程的参数和缓存设置。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/check_offline_start.py::test_base_desk_without_bt
+```
+
+核新建与同库重开的缓存各自私有、信号退出和手动急停恢复。合法双市请求在缺引擎时须整批返回 `503 BACKTEST_ENGINE_UNAVAILABLE`，不带单市或旧结果，不回退。运行中或状态未证也可能返回同码。另用缺少独立 `/tmp` 的副本核启动在开库前拒绝，空目录不得出现新库。
+
+引擎另获准后再复用 [HTTP 专项](../../tests/personal/test_http.py) 的 `test_http_offline_backtest_engine_missing`（先成功再模拟缺件）及[页面 BACKTEST 对照](../../apps/web/personal/README.md#股票离线回测)（拦截 503 后双市清旧，不自动重试）。两项均不能替代无 bt 基础环境实测。

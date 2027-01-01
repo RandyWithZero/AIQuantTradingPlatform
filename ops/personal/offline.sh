@@ -49,6 +49,7 @@ dist=apps/web/personal/dist
 for asset in index.html app.js app.css; do require_file "$dist/$asset"; done
 require_file backend/personal/__main__.py
 require_file backend/backtest/offline.py
+require_file backend/backtest/event_engine.py
 require_file backend/backtest/micro.py
 db=/work/demo.sqlite3
 if [ "$1" = start-new ]; then
@@ -60,4 +61,22 @@ else
     [ -w "$db" ] && [ "$(stat -c %h "$db")" = 1 ] || personal_error "need writable database with one link"
     db_mode=existing
 fi
+
+# A fresh cache per process, even when reopening the same account. Reject
+# bind aliases of the scratch filesystem (including /work or a /src child).
+awk '
+    { mounts[$3]++ }
+    $5 == "/tmp" {
+        count++
+        dev=$3
+        if ($4 != "/" || $6 !~ /^rw,/ || $(NF-2) != "tmpfs") bad=1
+    }
+    index($5, "/tmp/") == 1 { bad=1 }
+    END { exit !(count == 1 && mounts[dev] == 1 && !bad) }
+' /proc/self/mountinfo || personal_error "need a dedicated writable /tmp tmpfs"
+scratch=$(mktemp -d /tmp/personal.XXXXXXXXXX) || personal_error "cannot create private cache"
+mkdir "$scratch/mpl" "$scratch/cache" "$scratch/config"
+unset MATPLOTLIBRC TMP TEMP
+export MPLBACKEND=Agg MPLCONFIGDIR="$scratch/mpl" XDG_CACHE_HOME="$scratch/cache"
+export HOME="$scratch" TMPDIR="$scratch" XDG_CONFIG_HOME="$scratch/config" PYTHONNOUSERSITE=1
 exec python -B -m backend.personal --db "$db" --db-mode "$db_mode"
