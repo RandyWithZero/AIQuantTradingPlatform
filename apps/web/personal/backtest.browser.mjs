@@ -440,13 +440,18 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     assert.deepEqual(unexpected,[])
     assert.equal(await page.evaluate(() => window.navReads.extra),0)
   }
-  async function copyOnly(en,expected) {
+  async function checkVisibleRows(locale,us,hk) {
+    await checkRows(locale,us,hk)
+    assert.ok(await panel.locator('#backtest-results > table').isVisible())
+  }
+  async function copyOnly(en,expected,rows) {
     assert.equal(await copy.textContent(),en ? 'Use confirmed parameters' : '带入已确认参数')
     assert.equal(submitting,false)
     await checkLocal()
+    if (rows) await checkVisibleRows(en ? 'en' : 'zh-CN',...rows)
     await copy.click()
+    assert.equal(await results.count(),0,'Copy must clear both backtest results')
     assert.deepEqual(await inputs(),expected)
-    assert.equal(await results.count(),0)
     assert.equal(await panel.locator('[role=alert]').count(),0)
     await checkLocal()
   }
@@ -700,14 +705,17 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   }
   await editStrategy()
   await language('zh-CN')
-  await checkRows('zh-CN',cash,depth)
+  await checkVisibleRows('zh-CN',cash,depth)
   await checkReadLoss(['100','0','1100','0'],true)
   assert.equal(await page.locator('select[name=route]').inputValue(),'US-S')
   assert.equal(await draft.inputValue(),'10')
   assert.equal(await signal.inputValue(),'0')
   await editStrategy()
+  // Rebuild the table after read loss using the second response, without forwarding another POST.
+  await run(100,1100,0,{status:200,json:second})
+  assert.deepEqual(intercepted,[...failures.flatMap(() => [503,200]),200])
   assert.equal(await source.textContent(),'US-S · 股数 10 · 涨幅阈值（基点） 0')
-  await copyOnly(false,['10','0','1100','0'])
+  await copyOnly(false,['10','0','1100','0'],[cash,depth])
   assert.equal(await source.locator('strong').count(),0)
   await language('en')
   assert.deepEqual(await inputs(),['10','0','1100','0'])
@@ -732,9 +740,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await draft.fill('400')
   await signal.fill('91')
   await language('en')
-  await checkRows('en',usIdle,hkIdle)
   assert.equal(await source.textContent(),'HK-S · Shares 200 · Threshold (bps) 83')
-  await copyOnly(true,['10','102','200','83'])
+  await copyOnly(true,['10','102','200','83'],[usIdle,hkIdle])
   await language('zh-CN')
   assert.deepEqual(await inputs(),['10','102','200','83'])
   await fields.nth(0).fill('1')
