@@ -50,6 +50,12 @@ function matchesBps(amount,base,bps) {
   return twiceError < denominator || (twiceError === denominator && reported % 2n === 0n)
 }
 
+// Only the U3/H3 quote can fill a buy. Use its availability time from micro.sample.
+const buyQuoteTimes = {
+  'US-S':'2026-03-06T14:32:01.002Z',
+  'HK-S':'2026-01-05T05:00:01.002Z',
+}
+
 // Fixed U4/U5 and H4/H5 sampling slots in micro.sample, even when a mark is missing.
 const drawdownTimes = {
   'US-S':['2026-03-06T14:33:00.002Z','2026-03-06T14:33:01.002Z'],
@@ -84,6 +90,7 @@ function validTrades(m,qty) {
   }
   const [buy,sell] = trades
   if (!buy) return true
+  if (buy.at !== buyQuoteTimes[m.route]) return false
   const purchase = cashChange(buy)
   if (BigInt(initial_minor)+purchase < 0n) return false
   if (!sell) return true

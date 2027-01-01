@@ -199,6 +199,18 @@ test('format both markets on success and distinguish engine failure from other r
     const open = structuredClone(result)
     Object.assign(open.metrics[index],missingQuote,{trades:[buy],fees_minor:100,closed_trades:0,win_rate_bps:null})
     assert.deepEqual(await readBacktest(Response.json(open),config),open.metrics)
+    const offQuote = new Date(Date.parse(buy.at)+1).toISOString()
+    assert.ok(Date.parse(offQuote) < Date.parse(sell.at))
+    for (const [base,at,reason] of [
+      [result,result.metrics[1-index].trades[0].at,'buy at other market quote'],
+      [result,offQuote,'buy one millisecond off quote before sale'],
+      [open,offQuote,'open buy one millisecond off quote'],
+      [open,new Date(Date.parse(quote.at)+1).toISOString(),'open buy after last quote'],
+    ]) {
+      const changed = structuredClone(base)
+      changed.metrics[index].trades[0].at = at
+      await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/,market.route+' '+reason)
+    }
     for (const patch of [{side:'BUY'},{qty:buy.qty+1},{fee_minor:99},{at:buy.at},
       {at:sell.at.replace('.002Z','Z')},{price_minor:sell.price_minor+1}]) {
       const changed = structuredClone(result)
