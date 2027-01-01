@@ -21,9 +21,9 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
 
     assert SAMPLE_SHA256 == "a876ffa091c40ae4b65671626c022a8359b2fee79f548aa0a496a29db8e4cfd2"
     expected = dict(mode="BACKTEST", config=config, metrics=[
-        dict(strategy="trend-2-v1", route="US-S", currency="USD", net_minor=1760,
+        dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760,
              return_bps=18, fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
-        dict(strategy="trend-2-v1", route="HK-S", currency="HKD", net_minor=7800,
+        dict(strategy="trend-2-v1", route="HK-S", currency="HKD", buy_outcome="FILLED", net_minor=7800,
              return_bps=78, fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
     ])
     with monkeypatch.context() as guard:
@@ -58,19 +58,21 @@ def test_break_even_is_closed_but_not_profitable():
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
-@pytest.mark.parametrize("reason", ["threshold", "cash", "depth"])
-def test_no_entry_has_zero_cost_and_no_win_sample(route, reason, config):
-    if reason == "threshold":
+@pytest.mark.parametrize("outcome", ["NOT_TRIGGERED", "CASH", "DEPTH"])
+def test_no_entry_has_zero_cost_and_no_win_sample(route, outcome, config):
+    if outcome == "NOT_TRIGGERED":
         config[route]["min_move_bps"] = 102
-    elif reason == "cash":
-        config[route]["qty"] = 1000
+    elif outcome == "CASH":
+        config[route]["qty"] = 100 if route == "US-S" else 1000
     else:
         config[route]["qty"] = 1100
     rows = {m["route"]: m for m in offline.run(config)["metrics"]}
     row = rows.pop(route)
+    assert row["buy_outcome"] == outcome
     assert row["win_rate_bps"] is None and row["closed_trades"] == 0
     assert row["net_minor"] == row["return_bps"] == row["fees_minor"] == row["max_drawdown_bps"] == 0
-    assert next(iter(rows.values()))["closed_trades"] == 1
+    other, = rows.values()
+    assert (other["buy_outcome"], other["closed_trades"]) == ("FILLED", 1)
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])

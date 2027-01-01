@@ -42,11 +42,17 @@ def test_threshold_prefixes_and_rejections(route):
     tape = micro.sample(route)
     ref = compare(route, tape, min_move_bps=101)
     assert len(ref.trades) == 2
-    assert not compare(route, tape, min_move_bps=102).trades
+    skipped = compare(route, tape, min_move_bps=102)
+    assert not skipped.trades
+    assert offline._metrics(route, skipped)["buy_outcome"] == "NOT_TRIGGERED"
     for n in range(1, len(tape)):
         for suffix in ((), tuple(replace(e, price=e.price * 2) for e in tape[n:])):
             trial = compare(route, tape[:n] + suffix, min_move_bps=101)
             assert trial.points[:n] == ref.points[:n]
+            if not suffix:
+                # One bar cannot decide. Two bars triggered a buy but lack its quote.
+                expected = "UNFILLED" if n == 1 else "MISSING" if n == 2 else "FILLED"
+                assert offline._metrics(route, trial)["buy_outcome"] == expected
     for qty, reason in ((1000, "CASH"), (1100, "DEPTH")):
         trial = compare(route, tape, qty=qty)
         assert not trial.trades and trial.points[2].reason == reason
@@ -85,7 +91,9 @@ def test_only_one_opportunity(route, i):
         assert result.points[i].reason == reason
         assert (result.points[i].equity is None) == (reason != "DEPTH")
         assert len(result.trades) == (0 if i == 2 else 1)
-        assert offline._metrics(route, result)["win_rate_bps"] is None
+        row = offline._metrics(route, result)
+        assert row["win_rate_bps"] is None
+        assert row["buy_outcome"] == (reason if i == 2 else "FILLED")
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])

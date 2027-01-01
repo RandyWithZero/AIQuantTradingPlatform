@@ -729,9 +729,9 @@ def test_http_offline_backtest_isolated(tmp_path):
         version = observer.execute("PRAGMA data_version").fetchone()
         result = exchange(config, path=endpoint)
         assert result == dict(mode="BACKTEST", config=config, metrics=[
-            dict(strategy="trend-2-v1", route="US-S", currency="USD", net_minor=1760, return_bps=18,
+            dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760, return_bps=18,
                  fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
-            dict(strategy="trend-2-v1", route="HK-S", currency="HKD", net_minor=7800, return_bps=78,
+            dict(strategy="trend-2-v1", route="HK-S", currency="HKD", buy_outcome="FILLED", net_minor=7800, return_bps=78,
                  fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
         ])
         # A losing round trip has a real zero win rate. No round trip has no rate.
@@ -740,12 +740,19 @@ def test_http_offline_backtest_isolated(tmp_path):
         assert report["mode"] == "BACKTEST" and report["config"] == mixed
         us, hk = report["metrics"]
         # At U4 the one-share loss is 10102 + 100 - 9900 = 302 cents, or 3.02 bp.
-        assert us == dict(strategy="trend-2-v1", route="US-S", currency="USD", net_minor=-4,
+        assert us == dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=-4,
                           return_bps=0, fees_minor=200, max_drawdown_bps=3, closed_trades=1, win_rate_bps=0)
         assert all(type(us[key]) is int for key in (
             "net_minor", "return_bps", "fees_minor", "max_drawdown_bps", "closed_trades", "win_rate_bps"))
         assert (hk["currency"], hk["closed_trades"], hk["win_rate_bps"]) == ("HKD", 0, None)
+        assert hk["buy_outcome"] == "NOT_TRIGGERED"
         assert all(hk[key] == 0 for key in ("fees_minor", "net_minor", "return_bps", "max_drawdown_bps"))
+        rejected = {"US-S": {"qty": 100, "min_move_bps": 0}, "HK-S": {"qty": 1100, "min_move_bps": 0}}
+        rows = exchange(rejected, path=endpoint)["metrics"]
+        assert [(r["route"], r["buy_outcome"]) for r in rows] == [("US-S", "CASH"), ("HK-S", "DEPTH")]
+        for row in rows:
+            assert row["closed_trades"] == 0 and row["win_rate_bps"] is None
+            assert row["net_minor"] == row["fees_minor"] == row["return_bps"] == row["max_drawdown_bps"] == 0
         assert exchange({"action": "start"}, path=endpoint, expected=400) == {"error": "INVALID_BACKTEST"}
         assert exchange(config, expected=400) == {"error": "CONTROL_DENIED"}
         assert exchange() == before

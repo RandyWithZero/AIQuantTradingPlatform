@@ -20,6 +20,26 @@ def validate_config(config):
     return settings
 
 
+def _buy_outcome(points):
+    """The fixed tape has at most one entry and one quote opportunity for it."""
+    outcome = "UNFILLED"
+    for i, decision in enumerate(points):
+        if decision.signal is None:
+            continue
+        if decision.signal == 0:
+            outcome = "NOT_TRIGGERED"
+            continue
+        if i + 1 == len(points):
+            return "UNFILLED"
+        quote = points[i + 1]
+        trade = quote.trade
+        if (trade and trade.shares > 0 and trade.signal == decision.event
+                and trade.quote == quote.event):
+            return "FILLED"
+        return quote.reason or "UNFILLED"
+    return outcome
+
+
 def _metrics(route, result):
     # Count flat-to-flat cycles from actual estimates only. A target of zero,
     # a mark or an unresolved position is never a completed round trip.
@@ -36,6 +56,7 @@ def _metrics(route, result):
     net, drawdown = result.profit, result.drawdown
     return dict(
         strategy=STRATEGY, route=route, currency=MARKETS[route].currency,
+        buy_outcome=_buy_outcome(result.points),
         net_minor=net, fees_minor=fees,
         return_bps=None if net is None else round(Fraction(net * 10_000, result.initial)),
         max_drawdown_bps=None if drawdown is None else round(drawdown * 10_000),

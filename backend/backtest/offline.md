@@ -13,13 +13,21 @@
   "mode":"BACKTEST",
   "config":{"US-S":{"qty":10,"min_move_bps":0},"HK-S":{"qty":100,"min_move_bps":0}},
   "metrics":[
-    {"strategy":"trend-2-v1","route":"US-S","currency":"USD","net_minor":1760,"return_bps":18,"fees_minor":200,"max_drawdown_bps":21,"closed_trades":1,"win_rate_bps":10000},
-    {"strategy":"trend-2-v1","route":"HK-S","currency":"HKD","net_minor":7800,"return_bps":78,"fees_minor":200,"max_drawdown_bps":16,"closed_trades":1,"win_rate_bps":10000}
+    {"strategy":"trend-2-v1","route":"US-S","currency":"USD","buy_outcome":"FILLED","net_minor":1760,"return_bps":18,"fees_minor":200,"max_drawdown_bps":21,"closed_trades":1,"win_rate_bps":10000},
+    {"strategy":"trend-2-v1","route":"HK-S","currency":"HKD","buy_outcome":"FILLED","net_minor":7800,"return_bps":78,"fees_minor":200,"max_drawdown_bps":16,"closed_trades":1,"win_rate_bps":10000}
   ]
 }
 ```
 
 按顺序展示两行，不换汇。金额为原币分，比例四舍六入、恰半取偶到整数基点。胜率只计已完成买入且已全部卖出的往返，扣除双边费用后严格盈利才算赢。无闭合样本返回 `closed_trades=0`、`win_rate_bps=null`，页面留空。阈值都改为 102 时两市均无交易，其他四项为真零。美股 1 股、阈值 0 时净亏 4 分，1 笔闭合、胜率为数值 0。
+
+每市的 `metrics[].buy_outcome` 取自本次回测。固定样本每市最多一次买入，成交须匹配买入决策和下一指定报价。卖出失败或尚未平仓均保留 `FILLED`。未成交时原样返回该报价的 `Point.reason`，包括 `MISSING`、`NOT_VISIBLE` 等。无有效决策或买入未成交且原因缺失时返回 `UNFILLED`。仅有明确零目标且从未发出买入信号时返回 `NOT_TRIGGERED`。
+
+| 手算输入（美股 / 港股） | US-S | HK-S |
+|---|---|---|
+| 10 / 100 股，阈值 0 bp | `FILLED` | `FILLED` |
+| 100 / 1100 股，阈值 0 bp | `CASH`，含费需 1010300 美分 | `DEPTH`，先超出 1000 股深度 |
+| 10 / 100 股，阈值 102 bp | `NOT_TRIGGERED` | `NOT_TRIGGERED` |
 
 ### 引擎与离线依赖
 
