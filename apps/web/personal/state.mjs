@@ -14,7 +14,7 @@ const natural = n => integer(n) && n >= 0
 const positive = n => natural(n) && n > 0
 const positiveSetting = n => positive(n) && n <= MAX_CONFIG_INTEGER
 const name = value => typeof value === 'string' && value.trim().length > 0
-const utc = value => name(value) && Number.isFinite(Date.parse(value)) &&
+export const utc = value => name(value) && Number.isFinite(Date.parse(value)) &&
   new Date(value).toISOString() === value
 const rows = (items,key) => Array.isArray(items) && items.every(item =>
   item && typeof item === 'object' && !Array.isArray(item)) &&
@@ -277,7 +277,7 @@ export function feesMatch({fees_minor,fills}) {
 }
 
 const shareChange = fill => fill.side === 'SELL' ? -BigInt(fill.qty) : BigInt(fill.qty)
-const cashChange = fill => -shareChange(fill) * BigInt(fill.price_minor) - BigInt(fill.fee_minor)
+export const cashChange = fill => -shareChange(fill) * BigInt(fill.price_minor) - BigInt(fill.fee_minor)
 
 function fillCashText(fill,t) {
   const change = cashChange(fill)

@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
-import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
-import {BacktestEngineUnavailable,displayRows,markets,runBacktest,validInputs} from './backtest.mjs'
+import {MAX_CONFIG_INTEGER,hundredths,integerFieldError,integerInput} from './state.mjs'
+import {BacktestEngineUnavailable,displayRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy,running,canPause}) {
   const [config,setConfig] = useState({
@@ -90,12 +90,19 @@ export function Backtest({t,source,busy,running,canPause}) {
         {canPause ? t('backtestPause') : t('backtestPauseUnavailable')}
       </p>}
       {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
-      {result?.rows && <>
+      {result?.rows && <div id="backtest-results">
         <Grid label={title} rows={displayRows(result.rows,t)} headers={[t('market'),t('currency'),t('backtestBuy'),
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),
           t('backtestClosed'),t('winRate')]}/>
         <p className="quiet">trend-2-v1 · {t('winRateHint')}</p>
-      </>}
+        <p className="quiet">{t('backtestTradeHint')}</p>
+        {result.rows.map(m => <article key={m.route}>
+          <h3>{m.route} · {t('backtestInitial')} {hundredths(m.initial_minor)} {m.currency}</h3>
+          <Grid label={m.route+' · '+t('backtestTrades')} rows={tradeRows(m,t)}
+            headers={[t('side'),t('shares'),t('backtestTradeTime'),t('fillPrice'),t('backtestTradeFee')]}
+            empty={t('backtestNoTrades')}/>
+        </article>)}
+      </div>}
     </Panel>
   </div>
 }

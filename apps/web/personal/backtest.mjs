@@ -1,4 +1,4 @@
-import {currency,hundredths} from './state.mjs'
+import {cashChange,currency,hundredths,utc} from './state.mjs'
 
 export const markets = ['US-S','HK-S']
 const exact = (value,keys) => value && typeof value === 'object' && !Array.isArray(value) &&
@@ -37,9 +37,27 @@ function validBuyMetrics(m) {
     return false
   if (m.closed_trades === 0)
     return m.fees_minor === (bought ? 100 : 0) && m.win_rate_bps === null
-  if (m.closed_trades !== 1 || !bought || m.fees_minor !== 200) return false
-  if (m.net_minor === null) return m.win_rate_bps === 0 || m.win_rate_bps === 10000
-  return m.win_rate_bps === (m.net_minor > 0 ? 10000 : 0)
+  return m.closed_trades === 1 && bought && m.fees_minor === 200
+}
+
+function validTrades(m,qty) {
+  const {initial_minor,trades} = m
+  if (!Number.isSafeInteger(initial_minor) || initial_minor <= 0 || !Array.isArray(trades) ||
+      trades.length !== (m.buy_outcome === 'FILLED' ? 1+m.closed_trades : 0)) return false
+  for (const [i,trade] of trades.entries()) {
+    if (trade?.side !== (i === 0 ? 'BUY' : 'SELL') || trade.qty !== qty ||
+        !utc(trade.at) || !Number.isSafeInteger(trade.price_minor) || trade.price_minor <= 0 ||
+        trade.fee_minor !== 100) return false
+  }
+  const [buy,sell] = trades
+  if (!buy) return true
+  const purchase = cashChange(buy)
+  if (BigInt(initial_minor)+purchase < 0n) return false
+  if (!sell) return true
+  // Cross-check the closed round trip only. Display the reported net unchanged.
+  const net = purchase+cashChange(sell)
+  return Date.parse(sell.at) > Date.parse(buy.at) && m.win_rate_bps === (net > 0n ? 10000 : 0) &&
+    (m.net_minor === null || net === BigInt(m.net_minor))
 }
 
 export function resultRows(data,sent) {
@@ -54,12 +72,9 @@ export function resultRows(data,sent) {
         (m.return_bps !== null && !Number.isSafeInteger(m.return_bps)) ||
         (m.net_minor === null) !== (m.return_bps === null) ||
         (m.max_drawdown_bps !== null && (!Number.isSafeInteger(m.max_drawdown_bps) || m.max_drawdown_bps < 0)) ||
-        !validBuyMetrics(m))
+        !validBuyMetrics(m) || !validTrades(m,input.qty))
       throw new Error('backtest row')
-    const percent = n => n === null ? '—' : hundredths(n)+'%'
-    return [id,m.currency,m.buy_outcome,hundredths(m.net_minor),percent(m.return_bps),
-      hundredths(m.fees_minor),percent(m.max_drawdown_bps),m.closed_trades,
-      m.win_rate_bps === null ? '' : percent(m.win_rate_bps)]
+    return m
   })
 }
 
@@ -74,7 +89,15 @@ export function displayRows(rows,t) {
       default: return t('backtestUnfilled')
     }
   }
-  return rows.map(([id,currency,code,...metrics]) => [id,currency,buyLabel(code),...metrics])
+  const percent = n => n === null ? '—' : hundredths(n)+'%'
+  return rows.map(m => [m.route,m.currency,buyLabel(m.buy_outcome),hundredths(m.net_minor),
+    percent(m.return_bps),hundredths(m.fees_minor),percent(m.max_drawdown_bps),m.closed_trades,
+    m.win_rate_bps === null ? '' : percent(m.win_rate_bps)])
+}
+
+export function tradeRows(m,t) {
+  return m.trades.map(trade => [trade.side === 'BUY' ? t('buy') : t('sell'),trade.qty,trade.at,
+    hundredths(trade.price_minor)+' '+m.currency,hundredths(trade.fee_minor)+' '+m.currency])
 }
 
 export class BacktestEngineUnavailable extends Error {}

@@ -77,7 +77,7 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .sample-controls { display:flex; flex-wrap:wrap; gap:14px; margin:14px 0 }
 .sample-controls [role=group] { display:flex; gap:6px }
 .sample-controls [aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:var(--tint) }
-#broker-reports h3 { margin:16px 0 8px }
+#broker-reports h3,#backtest-results h3 { margin:16px 0 8px }
 #broker-reports [role=alert],#option-replay [role=alert] { color:var(--danger) }
 #option-replay article { margin-top:22px }
 #option-replay ol { list-style:none; margin:0; padding:0 }
