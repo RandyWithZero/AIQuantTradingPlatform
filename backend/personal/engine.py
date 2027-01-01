@@ -28,6 +28,10 @@ class ExitUnconfirmed(RuntimeError):
     """An accepted control failed. Do not advertise a definitive rejection."""
 
 
+class StopUnconfirmed(RuntimeError):
+    """STOP committed, but its receipt snapshot could not be verified."""
+
+
 class ConfigChanged(ValueError):
     """The saved settings changed since editing began or Start was displayed."""
 
@@ -343,7 +347,13 @@ class Engine:
                     s["status"] = "PAUSED"
             record(s, s["stop_reason"] or action.upper())
             self._save(s)
-        return self.state()
+        if action != "stop":
+            return self.state()
+        # The stop is durable. A failed read must not undo it or imply denial.
+        try:
+            return self.state()
+        except Exception as exc:
+            raise StopUnconfirmed("STOP_UNCONFIRMED") from exc
 
     def _prepare_exit(self, s, request):
         cfg, previous = s["config"], s["quotes"][-1]

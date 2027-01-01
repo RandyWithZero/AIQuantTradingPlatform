@@ -122,6 +122,8 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_first_frame.py
 - 配置已变更返回 HTTP 409 `{"error":"CONFIG_CHANGED"}`，保持暂停，不推进或记账。刷新核实后由用户重新决定，不自动重发。
 - 旧版仅发 `action` 的启动请求、非法配置或无权操作返回 HTTP 400 `{"error":"CONTROL_DENIED"}`。页面与服务须同版投送。
 
+急停在提交前因参数或权限被拒时返回 400 `CONTROL_DENIED`。若停机已提交但无法核实回执快照，保留停机记录，返回 503 `STOP_UNCONFIRMED`。页面按回执未知处理，只读核实当前状态，不补认或重发急停。
+
 1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。按上方约定发送一次启动请求。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
 2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。
 3. 跨过下一步进周期，后读须与停机快照一致。停机后 start 和 configure 应返回 400、`{"error":"CONTROL_DENIED"}`。原进程退出后再开同库，仅对账日志可新增 RECONCILED。复核原订单、成交键、标价序列、费用、持仓、现金、指标与停机原因，不以日志时间代行情时间。
@@ -136,7 +138,9 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 
 ## 独立离线回测
 
-同源 `POST /api/backtest` 先验[两市股票参数](../backtest/offline.md)，坏参返回 400 `INVALID_BACKTEST`，不读库。参数合法后仅读取 `demo` 原件，校验摘要、配置和运行状态，不重算或写入账户账。模拟器处于 `RUNNING` 或状态不可判时，在加载 bt 前返回 503 `BACKTEST_ENGINE_UNAVAILABLE`。该码也用于引擎不可用，不能据此断定缺包。服务不会自动暂停或重试。若模拟仍在运行，请确认暂停后手动重试。
+主循环在分派请求前独立读取运行状态。若此时读取失败，循环可能退出，排队请求可能收不到响应。以下 400 和 503 仅适用于已进入同源 `POST /api/backtest` 处理的请求。
+
+处理器先验[两市股票参数](../backtest/offline.md)，坏参返回 400 `INVALID_BACKTEST`，此步骤不读库。参数合法后仅读取 `demo` 原件，校验摘要、配置和运行状态，不重算或写入账户账。模拟器处于 `RUNNING` 或处理期间状态不可判时，在加载 bt 前返回 503 `BACKTEST_ENGINE_UNAVAILABLE`。该码也用于引擎不可用，不能据此断定缺包。服务不会自动暂停或重试。若模拟仍在运行，请确认暂停后手动重试。
 
 离线函数只接收本次参数，成功返回 `mode="BACKTEST"`、原配置和分币指标。回测的闭合样本只用于研究统计。模拟退出仅复用撮合计算，不采用回测订单。主循环独立判断到期步进，控制回执和交易步骤仍按原规则核账。
 

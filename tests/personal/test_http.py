@@ -484,8 +484,9 @@ def backtest_reads_only(demo, *, refused):
         assert data_version(observer) == version
 
 
-@pytest.mark.parametrize("stop", [True, False], ids=["queued-stop", "normal-tick"])
-def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
+@pytest.mark.parametrize("stop_status", [200, None, 400, 503],
+                         ids=["queued-stop", "normal-tick", "denied-stop", "unconfirmed-stop"])
+def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop_status):
     """Drive main's serial loop with two real queued requests and no wall-clock sleeps."""
     from http.server import HTTPServer
     from types import SimpleNamespace
@@ -507,7 +508,8 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
 
     monkeypatch.setattr(event_engine, "_dependencies", cold_import)
     monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(sys, "argv", ["desk", "--api-only", "--db", str(tmp_path / "desk.db"), "--db-mode", "new"])
+    path = tmp_path / "desk.db"
+    monkeypatch.setattr(sys, "argv", ["desk", "--api-only", "--db", str(path), "--db-mode", "new"])
     with ExitStack() as clients:
         server = HTTPServer((HOST, 0), cli.Desk)
         handle = server.handle_request
@@ -519,6 +521,35 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
             client.request("POST", path, json.dumps(body), headers)
             return client
 
+        def read_stop_evidence(observer):
+            # The intentionally inconsistent book cannot pass read_evidence().
+            (row_id, raw, seal), = observer.execute(QUERIES["demo"])
+            state = json.loads(raw)
+            assert row_id == 1 and digest(state) == seal
+            assert state["orders"] == state["quotes"] == []
+            assert observer.execute(QUERIES["core_journal"]).fetchall() == []
+            head, = observer.execute(QUERIES["core_book"])
+            return state, head
+
+        def dispatch_stop(pending, command):
+            engine = server.engine
+            with patch.object(engine, "control", wraps=engine.control) as control, patch.object(
+                    engine, "state", wraps=engine.state) as receipt:
+                handle()
+            control.assert_called_once_with(command)
+            response = pending.getresponse()
+            assert response.status == stop_status
+            body = json.loads(response.read())
+            if stop_status == 400:
+                receipt.assert_not_called()
+                assert body == {"error": "CONTROL_DENIED"}
+                return
+            receipt.assert_called_once_with()
+            if stop_status == 503:
+                assert body == {"error": "STOP_UNCONFIRMED"}
+            else:
+                assert body["status"] == "STOPPED" and body["stop_reason"] == "STOP"
+
         def requests():
             nonlocal now
             before = server.engine.state()
@@ -527,11 +558,22 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
             assert json.loads(start.getresponse().read())["status"] == "RUNNING"
             yield
             assert server.timeout == 2
+            if stop_status == 503:
+                # Break only the book revision before the loop dispatches STOP.
+                server.engine.db.execute("UPDATE core_book SET revision=revision+1 WHERE id=1")
+                observer = clients.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
+                running, broken_head = read_stop_evidence(observer)
+                assert running["status"] == "RUNNING" and running["stop_reason"] is None
+                with pytest.raises(ValueError, match="^INCOMPLETE_HISTORY$"):
+                    book.snapshot(observer)
             now = 1.8
             report = queue("/api/backtest", backtest_config())
             now = 1.9
-            if stop:
-                pending = queue("/api/control", {"action": "stop"})
+            if stop_status is not None:
+                command = {"action": "stop"}
+                if stop_status == 400:
+                    command["extra"] = True
+                pending = queue("/api/control", command)
             with patch.object(book, "snapshot", wraps=book.snapshot) as snapshot:
                 handle()
                 response = report.getresponse()
@@ -543,19 +585,27 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
             # The next dispatch crosses t=2. A cold import in the previous
             # dispatch would already have triggered the opening BUY.
             now = 2.1
-            if stop:
-                handle()
-                assert json.loads(pending.getresponse().read())["stop_reason"] == "STOP"
+            if stop_status is not None:
+                dispatch_stop(pending, command)
             yield
+            assert loads == []
+            if stop_status == 503:
+                assert server.timeout is None
+                stopped, head = read_stop_evidence(observer)
+                assert head == broken_head
+                assert stopped["logs"][-1]["code"] == "STOP"
+                assert stopped == dict(running, status="STOPPED", stop_reason="STOP",
+                                       logs=running["logs"] + [stopped["logs"][-1]])
+                raise Finished
             state = server.engine.state()
-            if stop:
+            if stop_status == 200:
                 assert state["status"] == "STOPPED" and state["first_frame"] is None
                 assert state["orders"] == state["fills"] == state["quotes"] == []
                 assert state["accounts"] == before["accounts"]
             else:
+                assert state["status"] == "RUNNING" and state["stop_reason"] is None
                 assert state["first_frame"]["action"] == "BUY"
                 assert len(state["orders"]) == len(state["fills"]) == 1
-            assert loads == []
             raise Finished
 
         script = clients.enter_context(closing(requests()))
