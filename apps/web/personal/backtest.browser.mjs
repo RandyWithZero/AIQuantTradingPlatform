@@ -428,8 +428,9 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
       if (!locked) unexpected.push('copy unlocked during backtest')
       if (await results.count()) unexpected.push('old rows during backtest')
       if (interceptedReply) {
-        intercepted.push(interceptedReply.status)
-        return route.fulfill(interceptedReply)
+        const reply = await interceptedReply
+        intercepted.push(reply.status)
+        return route.fulfill(reply)
       }
       return route.continue()
     }
@@ -508,12 +509,13 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await checkReplay(replay,saved,true)
   // Only the displayed status changes. Never start or pause the service.
   const status = page.locator('.state strong')
-  async function checkReadLoss(expected,canSubmit) {
-    const nonPoll = () => page.evaluate(() => window.navReads.fetches - window.navReads.reads)
+  const nonPoll = () => page.evaluate(() => window.navReads.fetches - window.navReads.reads)
+  async function checkReadLoss(expected,canSubmit,whenCleared) {
     const before = await nonPoll()
     failRead = true
     await status.filter({hasText:'状态不可用'}).waitFor()
     assert.equal(await page.locator('.desk,#backtest,#strategy-replay,input,table').count(),0)
+    if (whenCleared) await whenCleared()
     assert.deepEqual(await page.locator('button.stop,.actions button:not(:first-child)')
       .evaluateAll(buttons => buttons.map(button => button.disabled)),[true,true,true])
     assert.equal(await nonPoll(),before)
@@ -710,10 +712,90 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   assert.equal(await page.locator('select[name=route]').inputValue(),'US-S')
   assert.equal(await draft.inputValue(),'10')
   assert.equal(await signal.inputValue(),'0')
+
+  // Keep only this intercepted transport alive when the old form cancels its request.
+  const beforeLate = await nonPoll()
+  await page.evaluate(() => {
+    const started = performance.now()
+    const send = window.fetch
+    window.fetch = async (url,options) => {
+      if (url !== '/api/backtest') return send(url,options)
+      window.fetch = send
+      const trace = window.lateBacktest = {}
+      const {signal} = options
+      let abortMs
+      window.lateAbort = () => [signal.aborted,abortMs]
+      signal.addEventListener('abort',() => {
+        abortMs = performance.now() - started
+        trace.detached = !document.querySelector('#backtest')
+      })
+      const response = await send(url,{...options,signal:undefined})
+      trace.status = response.status
+      const read = response.json.bind(response)
+      response.json = async () => {
+        trace.body = await read()
+        return trace.body
+      }
+      return response
+    }
+  })
+  let release
+  interceptedReply = new Promise(resolve => { release = resolve })
+  submitting = true
+  try {
+    const [old] = await Promise.all([
+      page.waitForRequest(r => r.method() === 'POST' && r.url() === origin+'/api/backtest'),
+      submit.click(),
+    ])
+    assert.deepEqual(old.postDataJSON(),second.config)
+    await panel.locator('fieldset:disabled').first().waitFor()
+    await checkReadLoss(['100','0','1100','0'],true,async () => {
+      const [aborted,ms] = await page.evaluate(() => window.lateAbort())
+      assert.equal(aborted,true,'Old backtest must be cancelled before read recovery')
+      assert.ok(ms >= 0 && ms < 5000,'Cancellation must precede the 5s timeout')
+      // Watch through remounts, including prebuilt subtrees removed before the next poll.
+      await page.locator('#app').evaluate(root => {
+        const inspect = records => {
+          for (const {target,addedNodes} of records) {
+            const selector = target.closest('#backtest') ?
+              '#backtest-results,[role=alert]' : '#backtest :is(#backtest-results,[role=alert])'
+            for (const node of addedNodes)
+              if (node.matches?.(selector) || node.querySelector?.(selector)) window.lateBacktest.stale = true
+          }
+        }
+        const observer = new MutationObserver(inspect)
+        observer.observe(root,{childList:true,subtree:true})
+        window.stopLateObserver = () => {
+          inspect(observer.takeRecords())
+          observer.disconnect()
+        }
+      })
+    })
+    assert.equal(submitting,false)
+    assert.deepEqual(await page.evaluate(() => window.lateBacktest),{detached:true})
+  } finally {
+    release({status:200,json:second})
+  }
+  await page.waitForFunction(() => !!window.lateBacktest.body)
+  await checkPausedPoll(initial)
+  assert.deepEqual(await inputs(),['100','0','1100','0'])
+  assert.ok(await submit.isEnabled())
+  assert.equal(await panel.locator('#backtest-results,table,article,.drawdown-points,[role=alert]').count(),0)
+  assert.equal(await nonPoll(),beforeLate+1)
+  await checkLocal()
+  assert.deepEqual(await page.evaluate(() => {
+    window.stopLateObserver()
+    const trace = window.lateBacktest
+    delete window.lateAbort
+    delete window.stopLateObserver
+    delete window.lateBacktest
+    return trace
+  }),{detached:true,status:200,body:second})
+
   await editStrategy()
   // Rebuild the table after read loss using the second response, without forwarding another POST.
   await run(100,1100,0,{status:200,json:second})
-  assert.deepEqual(intercepted,[...failures.flatMap(() => [503,200]),200])
+  assert.deepEqual(intercepted,[...failures.flatMap(() => [503,200]),200,200])
   assert.equal(await source.textContent(),'US-S · 股数 10 · 涨幅阈值（基点） 0')
   await copyOnly(false,['10','0','1100','0'],[cash,depth])
   assert.equal(await source.locator('strong').count(),0)
