@@ -158,6 +158,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   let reads = 0
   let stateReply = sample
   let allowSetup = false
+  let allowStop = false
   page.on('pageerror',error => faults.push(error.name))
   await page.addInitScript(observePolling)
   await page.route('**/*',route => {
@@ -176,6 +177,12 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       allowSetup = false
       writes.push(request.postDataJSON())
       return route.fulfill({json:sample})
+    }
+    if (allowStop && request.method() === 'POST' && url === origin+'/api/control') {
+      allowStop = false
+      writes.push(request.postDataJSON())
+      stateReply = null
+      return route.fulfill({status:503,json:{error:'STOP_UNCONFIRMED'}})
     }
     faults.push('unexpected request')
     return route.abort()
@@ -208,7 +215,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       (en ? 'The simulation may still be running. Check its status when updates resume.' :
         '模拟可能仍在运行。恢复更新后，请核实当前状态。'))
   }
-  async function checkRunning(en,salePending) {
+  async function checkRunning(en,salePending,stopFrame=null) {
     const pause = page.getByRole('button',{name:en ? 'Pause' : '暂停',exact:true})
     // Sample the actual button and its guidance together, before another poll can repaint.
     const view = await pause.evaluate(button => {
@@ -233,11 +240,12 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     assert.equal(view.hint,warning+(salePending ? unavailable : available))
     assert.doesNotMatch(view.text,salePending ? /select Pause|点“暂停”/ : /Pause is unavailable|当前无法暂停/)
     if (salePending) {
-      await checkVerification(en,true)
+      if (!stopFrame) await checkVerification(en,true)
+      else assert.equal(await verify.count(),0)
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
         '卖出未核实，请核对订单与成交，勿重发。')
     } else assert.equal(await verify.count(),0)
-    assert.ok(await stop.isEnabled())
+    assert.equal(await stop.isEnabled(),stopFrame ? stopFrame.allowed_actions.includes('stop') : true)
     await checkStop()
   }
   const sellQuantity = en => page.getByRole('spinbutton',{name:en ? 'Shares to sell' : '卖出股数',exact:true})
@@ -600,6 +608,77 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await checkRunning(true,true)
     await page.locator('button[lang="zh-CN"]').click()
     await checkRunning(false,true)
+    // Only this click may send STOP. The earlier sale remains unresolved.
+    const expected = [{action:'exit',exit_id:'nav-exit',qty:4},{action:'stop'}]
+    await stop.evaluate(button => button.addEventListener('click',() => {
+      const stats = window.navReads
+      stats.beforeStop = stats.fetches - stats.reads
+    },{capture:true,once:true}))
+    allowStop = true
+    const [request] = await Promise.all([
+      page.waitForRequest(r => r.method() === 'POST' && r.url() === origin+'/api/control'),
+      stop.click(),
+    ])
+    assert.equal(await page.evaluate(() => window.navReads.beforeStop),1)
+    assert.deepEqual(request.postDataJSON(),expected[1])
+    const response = await request.response()
+    assert.equal(response?.status(),503)
+    assert.deepEqual(await response.json(),{error:'STOP_UNCONFIRMED'})
+    const title = page.locator('.state strong')
+    const receipt = page.locator('.state p[role=status]:not(#verify-run):not(#leave-running)')
+    async function checkUnknownStop(frame) {
+      for (const [index,lang] of ['zh-CN','en','zh-CN'].entries()) {
+        if (index) await page.locator('button[lang="'+lang+'"]').click()
+        const en = lang === 'en'
+        assert.equal(await page.locator('html').getAttribute('lang'),lang)
+        assert.ok(await title.isVisible())
+        assert.ok(await alert.isVisible())
+        assert.ok(await stop.isVisible())
+        assert.ok(await receipt.isVisible())
+        assert.equal(await receipt.innerText(),en ?
+          'Original emergency stop request · Outcome unknown' : '原急停请求 · 回执未知')
+        assert.equal(await stop.textContent(),en ? 'Emergency stop' : '紧急停止')
+        assert.equal(await page.locator('.actions button:disabled:not(:first-child)').count(),2)
+        if (!frame) {
+          // A natural poll may briefly replace the unavailable title with "Reading".
+          await title.filter({hasText:en ? 'State unavailable' : '状态不可用'}).waitFor()
+          await cleared(en)
+        } else if (frame.status === 'RUNNING') {
+          await checkRunning(en,true,frame)
+        } else {
+          assert.equal(await title.textContent(),'SIMULATOR / A · '+(en ? 'Manual emergency stop' : '已手动急停'))
+          assert.equal(await leave.count(),0)
+          assert.equal(await verify.count(),0)
+          assert.ok(await stop.isDisabled())
+          assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
+            '卖出未核实，请核对订单与成交，勿重发。')
+        }
+        const stats = await page.evaluate(() => window.navReads)
+        assert.equal(stats.extra,0)
+        assert.equal(stats.fetches-stats.reads,2)
+        assert.deepEqual(writes,expected)
+        assert.deepEqual(faults,[])
+      }
+    }
+    await title.filter({hasText:'状态不可用'}).waitFor()
+    await checkUnknownStop(null)
+    async function nextStopFrame(frame) {
+      stateReply = frame
+      const next = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+      const reply = await next.response()
+      assert.equal(reply?.status(),frame ? 200 : 503)
+      if (frame) assert.deepEqual(readState(await reply.json()),frame)
+      await page.locator('.actions button:first-child:enabled').waitFor()
+      await checkUnknownStop(frame)
+    }
+    const stopped = {...running,status:'STOPPED',stop_reason:'STOP',allowed_actions:[]}
+    await nextStopFrame(running)
+    await nextStopFrame({...running,allowed_actions:['pause']})
+    await nextStopFrame(stopped)
+    await nextStopFrame(null)
+    // Keep the pagehide check meaningful by restoring a populated desk first.
+    await nextStopFrame(stopped)
+    await page.locator('.desk').waitFor()
     // Record starts in the same turn as pagehide, independent of network event delivery.
     const beforeHide = await page.evaluate(() => {
       const before = window.navReads.fetches
@@ -607,6 +686,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       return before
     })
     await cleared(false)
+    assert.equal(await receipt.innerText(),'原急停请求 · 回执未知')
     assert.equal(await page.evaluate(() => window.navReads.fetches),beforeHide)
   } else {
     // Before the first quote, discard must also restore the editable market.
@@ -810,13 +890,13 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
   assert.equal(stats.extra,0)
   if (!synthetic) assert.equal(stats.fetches,stats.reads)
   if (synthetic) {
-    assert.equal(stats.fetches,stats.reads+1) // Only the intercepted sale besides polling.
+    assert.equal(stats.fetches,stats.reads+2) // Only the intercepted sale and STOP besides polling.
     const onClose = []
     page.on('request',request => onClose.push(request.method()))
     await page.close()
     assert.deepEqual(onClose,[])
   }
   assert.equal(reads,stats.reads)
-  assert.equal(writes.length,synthetic ? 1 : 0)
+  assert.equal(writes.length,synthetic ? 2 : 0)
   assert.deepEqual(faults,[])
 }
