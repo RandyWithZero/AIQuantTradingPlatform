@@ -5,6 +5,19 @@ const bought = {en:'Bought','zh-CN':'已买入'}
 const notTriggered = {en:'Buy not triggered','zh-CN':'未触发买入'}
 const empty = ['0.00','0.00%','0.00','0.00%','0','']
 
+// Same missing-bar case as test_missing_last_bar_preserves_terminal_mark.
+function withoutLastBar(first) {
+  const reply = structuredClone(first)
+  for (const m of reply.metrics) {
+    const us = m.route === 'US-S'
+    Object.assign(m,{trades:m.trades.slice(0,1),fees_minor:100,closed_trades:0,win_rate_bps:null,
+      net_minor:us ? 1880 : 8900,return_bps:us ? 19 : 89,max_drawdown_bps:null})
+    m.drawdown_points[0].equity_minor = null
+    m.drawdown_points[1].equity_minor = us ? 1001880 : 1008900
+  }
+  return reply
+}
+
 async function checkFieldError(input,message) {
   const id = (await input.getAttribute('id'))+'-error'
   const error = input.locator('..').locator('#'+id)
@@ -25,11 +38,14 @@ function backtestPanel(page) {
   const source = panel.locator('#confirmed-inputs')
   const language = lang => page.locator('button[lang="'+lang+'"]').click()
   const inputs = () => fields.evaluateAll(nodes => nodes.map(node => node.value))
-  async function checkRows(locale,us,hk,quantities=[0,0]) {
+  async function checkRows(locale,us,hk,quantities=[0,0],missingBar=false) {
     const en = locale === 'en'
     const table = panel.locator('#backtest-results > table')
     const details = results.locator('article')
     assert.equal(await details.count(),2)
+    assert.ok(await results.getByText(en ?
+      'Max drawdown measures the largest percentage drop from a running peak across these three points only. It uses backtest equity, independent of the simulator account.' :
+      '最大回撤仅按这三个点计算，取权益相对当时历史最高值的最大跌幅。回测权益独立于模拟账户。',{exact:true}).isVisible())
     assert.ok(await results.getByText(en ?
       'These synthetic backtest trades are separate from the simulator account. Net P&L already includes the fees shown below.' :
       '以下合成回测成交独立于模拟账户。净收益已扣除下列费用。',{exact:true}).isVisible())
@@ -51,8 +67,27 @@ function backtestPanel(page) {
       const detail = details.nth(index)
       assert.ok(await detail.locator('h3').isVisible())
       assert.equal(await detail.locator('h3').textContent(),
-        market+' · '+(en ? 'Starting capital' : '起始资金')+' 10000.00 '+currency)
+        market+' · '+(en ? 'Equity at three points (UTC)' : '三点权益（UTC）'))
       const qty = quantities[index]
+      let marks = ['10000.00','10000.00']
+      if (missingBar) marks = [null,market === 'US-S' ? '10018.80' : '10089.00']
+      else if (qty && market === 'US-S') marks = ['9978.80','10017.60']
+      else if (qty) marks = qty === 200 ? ['9969.00','10158.00'] : ['9984.00','10078.00']
+      const times = market === 'US-S' ? ['2026-03-06T14:33:00.002Z','2026-03-06T14:33:01.002Z'] :
+        ['2026-01-05T05:01:00.002Z','2026-01-05T05:01:01.002Z']
+      const points = detail.locator('.drawdown-points')
+      assert.deepEqual(await points.locator('dt').allTextContents(),
+        en ? ['Starting capital','Last closed bar','Last quote'] : ['起始资金','末根闭合线','末笔报价'])
+      assert.deepEqual(await points.locator('dd:first-of-type').allTextContents(),
+        ['10000.00',...marks].map(value => value === null ? '—' : value+' '+currency))
+      assert.equal(await points.locator('time').count(),2)
+      for (const [i,at] of times.entries()) {
+        const time = points.locator('div').nth(i+1).locator('time')
+        assert.ok(await time.isVisible())
+        assert.equal(await time.textContent(),at)
+        assert.equal(await time.getAttribute('datetime'),at)
+      }
+      for (const cell of await points.locator('dt,dd').all()) assert.ok(await cell.isVisible())
       if (!qty) {
         assert.equal(await detail.locator('table').count(),0)
         assert.ok(await detail.getByText(en ? 'No trades in this backtest.' : '本次回测无成交。').isVisible())
@@ -65,8 +100,9 @@ function backtestPanel(page) {
         [['2026-03-06T14:32:01.002Z','101.02 USD'],['2026-03-06T14:33:01.002Z','102.98 USD']] :
         [['2026-01-05T05:00:01.002Z','10.10 HKD'],['2026-01-05T05:01:01.002Z','10.90 HKD']]
       const trades = fills.locator('tbody tr')
-      assert.equal(await trades.count(),2)
-      for (const [i,side] of (en ? ['Buy','Sell'] : ['买入','卖出']).entries()) {
+      const sides = (en ? ['Buy','Sell'] : ['买入','卖出']).slice(0,missingBar ? 1 : 2)
+      assert.equal(await trades.count(),sides.length)
+      for (const [i,side] of sides.entries()) {
         const values = trades.nth(i).locator('td')
         assert.deepEqual(await values.allTextContents(),[side,String(qty),...expected[i],'1.00 '+currency])
         assert.deepEqual(await values.evaluateAll(nodes => nodes.map(node => node.dataset.label)),tradeHeaders)
@@ -87,12 +123,14 @@ function backtestPanel(page) {
     assert.equal(await input.inputValue(),valid)
     await input.fill(raw)
     assert.equal(await results.count(),0)
+    assert.equal(await panel.locator('.drawdown-points').count(),0)
     assert.ok(await submit.isDisabled())
     await input.press('Enter')
     for (const lang of [locale === 'en' ? 'zh-CN' : 'en',locale]) {
       await language(lang)
       assert.equal(await page.locator('html').getAttribute('lang'),lang)
       assert.equal(await results.count(),0)
+      assert.equal(await panel.locator('.drawdown-points').count(),0)
       assert.equal(await input.inputValue(),raw)
       await checkFieldError(input,lang === 'en' ?
         'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
@@ -105,6 +143,7 @@ function backtestPanel(page) {
     await checkFieldError(input,null)
     assert.ok(await submit.isEnabled())
     assert.equal(await results.count(),0)
+    assert.equal(await panel.locator('.drawdown-points').count(),0)
     assert.deepEqual(await traffic(),before)
   }
   return {panel,results,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit}
@@ -159,9 +198,15 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
   assert.deepEqual(body.config,config)
   assert.equal(body.metrics[0].buy_outcome,'NOT_TRIGGERED')
   assert.equal(body.metrics[0].initial_minor,1000000)
+  assert.deepEqual(body.metrics[0].drawdown_points,[
+    {at:'2026-03-06T14:33:00.002Z',equity_minor:1000000},{at:'2026-03-06T14:33:01.002Z',equity_minor:1000000},
+  ])
   assert.deepEqual(body.metrics[0].trades,[])
   assert.deepEqual(body.metrics[1],{
     strategy:'trend-2-v1',route:'HK-S',currency:'HKD',buy_outcome:'FILLED',net_minor:15800,return_bps:158,
+    drawdown_points:[
+      {at:'2026-01-05T05:01:00.002Z',equity_minor:996900},{at:'2026-01-05T05:01:01.002Z',equity_minor:1015800},
+    ],
     initial_minor:1000000,trades:[
       {side:'BUY',qty:200,at:'2026-01-05T05:00:01.002Z',price_minor:1010,fee_minor:100},
       {side:'SELL',qty:200,at:'2026-01-05T05:01:01.002Z',price_minor:1090,fee_minor:100},
@@ -377,7 +422,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     } else assert.equal(await pauseHint.count(),0)
     assert.equal(await results.count(),0)
     assert.equal(await panel.locator('p.quiet').filter({hasText:'trend-2-v1 ·'}).count(),0)
-    assert.equal(await panel.locator('table,article').count(),0)
+    assert.equal(await panel.locator('table,article,.drawdown-points').count(),0)
     assert.equal(await panel.getByText(/Bought|已买入|101\.02 USD|10\.10 HKD/).count(),0)
     assert.deepEqual(await inputs(),defaultInputs)
     assert.equal(await submit.isEnabled(),!running)
@@ -416,10 +461,20 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     await checkFailure(false,expected,requests)
     await language('en')
     await checkFailure(true,expected,requests)
-    await run(10,100,0,{status:200,json:first})
+    const missingBar = i === failures.length-1
+    await run(10,100,0,{status:200,json:missingBar ? withoutLastBar(first) : first})
     assert.equal(await alert.count(),0)
-    await checkReplay(replay,saved,true)
-    await checkDefault('en')
+    if (missingBar) {
+      for (const locale of ['en','zh-CN','en']) {
+        if (await page.locator('html').getAttribute('lang') !== locale) await language(locale)
+        await checkRows(locale,['US-S','USD',bought,'18.80','0.19%','1.00','—','0',''],
+          ['HK-S','HKD',bought,'89.00','0.89%','1.00','—','0',''],[10,100],true)
+        await checkReplay(replay,saved,locale === 'en')
+      }
+    } else {
+      await checkReplay(replay,saved,true)
+      await checkDefault('en')
+    }
     assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),requests+1)
   }
   assert.deepEqual(intercepted,failures.flatMap(() => [503,200]))

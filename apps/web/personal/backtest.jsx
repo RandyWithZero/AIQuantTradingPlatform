@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
-import {MAX_CONFIG_INTEGER,hundredths,integerFieldError,integerInput} from './state.mjs'
-import {BacktestEngineUnavailable,backtestFailure,displayRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
+import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
+import {BacktestEngineUnavailable,backtestFailure,displayRows,equityRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy,status,canPause}) {
   const running = status === 'RUNNING'
@@ -97,9 +97,17 @@ export function Backtest({t,source,busy,status,canPause}) {
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),
           t('backtestClosed'),t('winRate')]}/>
         <p className="quiet">trend-2-v1 · {t('winRateHint')}</p>
+        <p className="quiet">{t('backtestDrawdownHint')}</p>
         <p className="quiet">{t('backtestTradeHint')}</p>
         {result.rows.map(m => <article key={m.route}>
-          <h3>{m.route} · {t('backtestInitial')} {hundredths(m.initial_minor)} {m.currency}</h3>
+          <h3>{m.route} · {t('backtestEquity')}</h3>
+          <dl className="drawdown-points">
+            {equityRows(m,t).map(([label,value,at]) => <div key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+              {at && <dd><time dateTime={at}>{at}</time></dd>}
+            </div>)}
+          </dl>
           <Grid label={m.route+' · '+t('backtestTrades')} rows={tradeRows(m,t)}
             headers={[t('side'),t('shares'),t('backtestTradeTime'),t('fillPrice'),t('backtestTradeFee')]}
             empty={t('backtestNoTrades')}/>

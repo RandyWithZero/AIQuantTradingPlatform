@@ -99,6 +99,10 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 #backtest fieldset fieldset { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end }
 #backtest legend { padding:0 0 6px; font-weight:600 }
 #backtest [role=alert] { color:var(--danger) }
+#backtest .drawdown-points { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));
+  gap:12px; margin-bottom:12px; padding:12px; background:#f2f7f7; border-radius:6px }
+#backtest .drawdown-points dd { font:600 15px var(--mono) }
+#backtest .drawdown-points time { font:13px var(--mono); color:var(--muted) }
 table { width:100%; border-collapse:collapse; font-size:14px; text-align:left }
 th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:anywhere }
 th { font-weight:500; color:var(--muted); background:#f5f8fa }

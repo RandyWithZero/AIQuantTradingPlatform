@@ -40,16 +40,38 @@ function validBuyMetrics(m) {
   return m.closed_trades === 1 && bought && m.fees_minor === 200
 }
 
-function validReturn({initial_minor,net_minor,return_bps}) {
-  if (!Number.isSafeInteger(initial_minor) || initial_minor <= 0) return false
-  if (net_minor === null) return return_bps === null
-  if (!Number.isSafeInteger(net_minor) || !Number.isSafeInteger(return_bps)) return false
+function matchesBps(amount,base,bps) {
+  if (!Number.isSafeInteger(bps)) return false
   // Match round(Fraction(...)) without division. Only an even result can be exactly half a bp away.
-  const initial = BigInt(initial_minor)
-  const reported = BigInt(return_bps)
-  const delta = BigInt(net_minor)*10000n - reported*initial
+  const denominator = BigInt(base)
+  const reported = BigInt(bps)
+  const delta = BigInt(amount)*10000n - reported*denominator
   const twiceError = 2n * (delta < 0n ? -delta : delta)
-  return twiceError < initial || (twiceError === initial && reported % 2n === 0n)
+  return twiceError < denominator || (twiceError === denominator && reported % 2n === 0n)
+}
+
+// Fixed U4/U5 and H4/H5 sampling slots in micro.sample, even when a mark is missing.
+const drawdownTimes = {
+  'US-S':['2026-03-06T14:33:00.002Z','2026-03-06T14:33:01.002Z'],
+  'HK-S':['2026-01-05T05:01:00.002Z','2026-01-05T05:01:01.002Z'],
+}
+
+function validEquity(m) {
+  const {initial_minor:initial,drawdown_points:points,net_minor:net,return_bps,max_drawdown_bps} = m
+  if (!Number.isSafeInteger(initial) || initial <= 0 || !Array.isArray(points) || points.length !== 2) return false
+  for (const [i,point] of points.entries()) {
+    if (point?.at !== drawdownTimes[m.route][i]) return false
+    const value = point.equity_minor
+    if (value !== null && (!Number.isSafeInteger(value) || value < 0 ||
+        (m.buy_outcome !== 'FILLED' && value !== initial))) return false
+  }
+  const [bar,quote] = points.map(point => point.equity_minor)
+  if (quote === null) return net === null && return_bps === null && max_drawdown_bps === null
+  if (net !== quote-initial || !matchesBps(net,initial,return_bps)) return false
+  if (bar === null) return max_drawdown_bps === null
+  // With just two marks, a higher bar resets the peak without a preceding loss.
+  const peak = Math.max(initial,bar)
+  return matchesBps(peak-Math.min(bar,quote),peak,max_drawdown_bps)
 }
 
 function validTrades(m,qty) {
@@ -79,9 +101,7 @@ export function resultRows(data,sent) {
     const m = data.metrics[i]
     if (input.qty !== sent[id].qty || input.min_move_bps !== sent[id].min_move_bps ||
         m?.route !== id || m.currency !== currency[id] || m.strategy !== 'trend-2-v1' ||
-        !validReturn(m) ||
-        (m.max_drawdown_bps !== null && (!Number.isSafeInteger(m.max_drawdown_bps) || m.max_drawdown_bps < 0)) ||
-        !validBuyMetrics(m) || !validTrades(m,input.qty))
+        !validEquity(m) || !validBuyMetrics(m) || !validTrades(m,input.qty))
       throw new Error('backtest row')
     return m
   })
@@ -102,6 +122,16 @@ export function displayRows(rows,t) {
   return rows.map(m => [m.route,m.currency,buyLabel(m.buy_outcome),hundredths(m.net_minor),
     percent(m.return_bps),hundredths(m.fees_minor),percent(m.max_drawdown_bps),m.closed_trades,
     m.win_rate_bps === null ? '' : percent(m.win_rate_bps)])
+}
+
+export function equityRows(m,t) {
+  const [bar,quote] = m.drawdown_points
+  const money = value => value === null ? '—' : hundredths(value)+' '+m.currency
+  return [
+    [t('backtestInitial'),money(m.initial_minor)],
+    [t('backtestLastBar'),money(bar.equity_minor),bar.at],
+    [t('backtestLastQuote'),money(quote.equity_minor),quote.at],
+  ]
 }
 
 export function tradeRows(m,t) {

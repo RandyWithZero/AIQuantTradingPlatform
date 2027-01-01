@@ -1,17 +1,25 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {BacktestEngineUnavailable,backtestFailure,displayRows,readBacktest,resultRows,tradeRows,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,backtestFailure,displayRows,equityRows,readBacktest,resultRows,tradeRows,validInputs} from './backtest.mjs'
 import {translator} from './messages.mjs'
 import {integerInput} from './state.mjs'
 import {readReplay} from './strategy-replay.mjs'
 
 const config = {'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0}}
+const usPoints = (bar,quote) => [
+  {at:'2026-03-06T14:33:00.002Z',equity_minor:bar},{at:'2026-03-06T14:33:01.002Z',equity_minor:quote},
+]
+const hkPoints = (bar,quote) => [
+  {at:'2026-01-05T05:01:00.002Z',equity_minor:bar},{at:'2026-01-05T05:01:01.002Z',equity_minor:quote},
+]
 const us = {strategy:'trend-2-v1',route:'US-S',currency:'USD',buy_outcome:'FILLED',net_minor:1760,return_bps:18,
+  drawdown_points:usPoints(997880,1001760),
   fees_minor:200,max_drawdown_bps:21,closed_trades:1,win_rate_bps:10000,initial_minor:1000000,trades:[
     {side:'BUY',qty:10,at:'2026-03-06T14:32:01.002Z',price_minor:10102,fee_minor:100},
     {side:'SELL',qty:10,at:'2026-03-06T14:33:01.002Z',price_minor:10298,fee_minor:100},
   ]}
-const hk = {...us,route:'HK-S',currency:'HKD',net_minor:7800,return_bps:78,max_drawdown_bps:16,trades:[
+const hk = {...us,route:'HK-S',currency:'HKD',net_minor:7800,return_bps:78,max_drawdown_bps:16,
+  drawdown_points:hkPoints(998400,1007800),trades:[
   {side:'BUY',qty:100,at:'2026-01-05T05:00:01.002Z',price_minor:1010,fee_minor:100},
   {side:'SELL',qty:100,at:'2026-01-05T05:01:01.002Z',price_minor:1090,fee_minor:100},
 ]}
@@ -128,14 +136,23 @@ test('format both markets on success and distinguish engine failure from other r
   ])
   assert.deepEqual(displayRows(rows,zh).map(row => row[2]),['已买入','已买入'])
   assert.deepEqual(rows.map(m => m.initial_minor),[1000000,1000000])
+  for (const t of [en,zh]) assert.deepEqual(rows.map(m => equityRows(m,t).map(row => row[1])),[
+    ['10000.00 USD','9978.80 USD','10017.60 USD'],
+    ['10000.00 HKD','9984.00 HKD','10078.00 HKD'],
+  ])
   await rejectChangedMetric(result,'initial_minor',200000)
   await rejectChangedMetric(result,'return_bps',19)
-  for (const [index,bps] of [88,390].entries()) {
+  for (const [index,[bps,drawdown,points]] of [
+    [88,106,usPoints(197880,201760)],[390,80,hkPoints(198400,207800)],
+  ].entries()) {
     const changed = structuredClone(result)
-    Object.assign(changed.metrics[index],{initial_minor:200000,return_bps:bps})
+    Object.assign(changed.metrics[index],{initial_minor:200000,max_drawdown_bps:drawdown,drawdown_points:points})
+    await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/)
+    changed.metrics[index].return_bps = bps
     assert.deepEqual(await readBacktest(Response.json(changed),config),changed.metrics)
   }
   const even = {...us,initial_minor:200000,net_minor:0,return_bps:0,win_rate_bps:0,
+    drawdown_points:usPoints(197880,200000),max_drawdown_bps:106,
     trades:[us.trades[0],{...us.trades[1],price_minor:10122}]}
   const adjusted = resultRows({...result,metrics:[even,hk]},config)
   assert.equal(adjusted[0].initial_minor,200000)
@@ -154,8 +171,18 @@ test('format both markets on success and distinguish engine failure from other r
   await rejectChangedMetric(result,'buy_outcome','CASH')
   await rejectChangedMetric(result,'initial_minor',undefined)
   await rejectChangedMetric(result,'initial_minor',100)
+  await rejectChangedMetric(result,'drawdown_points',undefined)
+  await rejectChangedMetric(result,'max_drawdown_bps',null)
   await rejectChangedMetric(result,'trades',[])
   for (const [index,market] of result.metrics.entries()) {
+    const [bar,quote] = market.drawdown_points
+    for (const points of [[bar],[quote,bar],result.metrics[1-index].drawdown_points,
+      [{...bar,equity_minor:null},quote],[bar,{...quote,equity_minor:quote.equity_minor+1}],
+      [{...bar,equity_minor:bar.equity_minor+100},quote]]) {
+      const changed = structuredClone(result)
+      changed.metrics[index].drawdown_points = points
+      await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/)
+    }
     const [buy,sell] = market.trades
     for (const patch of [{side:'BUY'},{qty:buy.qty+1},{fee_minor:99},{at:buy.at},
       {at:sell.at.replace('.002Z','Z')},{price_minor:sell.price_minor+1}]) {
@@ -203,7 +230,8 @@ test('identical zero metrics retain the buy outcome of each market in both langu
     [10,100,0,['UNFILLED','WRONG_SLOT'],['未成交','未成交'],['Unfilled','Unfilled']],
   ]) {
     const sent = {'US-S':{qty,min_move_bps:bps},'HK-S':{qty:hkQty,min_move_bps:bps}}
-    const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i]}))
+    const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i],
+      drawdown_points:m.drawdown_points.map(point => ({...point,equity_minor:m.initial_minor}))}))
     const report = {...result,config:sent,metrics}
     const rows = await readBacktest(Response.json(report),sent)
     await rejectChangedMetric(report,'buy_outcome','FILLED')
@@ -213,6 +241,7 @@ test('identical zero metrics retain the buy outcome of each market in both langu
     await rejectChangedMetric(report,'max_drawdown_bps',21)
     for (const [t,labels] of [[zh,chinese],[en,english]]) {
       assert.deepEqual(rows.map(m => tradeRows(m,t)),[[],[]])
+      for (const m of rows) assert.deepEqual(equityRows(m,t).map(row => row[1]),Array(3).fill('10000.00 '+m.currency))
       assert.deepEqual(displayRows(rows,t),[
         ['US-S','USD',labels[0],'0.00','0.00%','0.00','0.00%',0,''],
         ['HK-S','HKD',labels[1],'0.00','0.00%','0.00','0.00%',0,''],
@@ -223,26 +252,38 @@ test('identical zero metrics retain the buy outcome of each market in both langu
 
 test('closed loss, no close and missing valuation have distinct cells',() => {
   const loss = {...us,net_minor:-4,return_bps:0,max_drawdown_bps:3,win_rate_bps:0,
-    trades:us.trades.map(trade => ({...trade,qty:1}))}
+    drawdown_points:usPoints(999698,999996),trades:us.trades.map(trade => ({...trade,qty:1}))}
   const empty = {...hk,buy_outcome:'NOT_TRIGGERED',net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,
-    closed_trades:0,win_rate_bps:null,trades:[]}
+    closed_trades:0,win_rate_bps:null,trades:[],drawdown_points:hkPoints(1000000,1000000)}
   const sent = {'US-S':{qty:1,min_move_bps:0},'HK-S':{qty:100,min_move_bps:102}}
   const rows = resultRows({...result,config:sent,metrics:[loss,empty]},sent)
   const late = {...empty,buy_outcome:'FILLED',net_minor:null,return_bps:null,max_drawdown_bps:null,
-    fees_minor:100,trades:[hk.trades[0]]}
+    fees_minor:100,trades:[hk.trades[0]],drawdown_points:hkPoints(998400,null)}
   const open = resultRows({...result,metrics:[us,late]},config)
+  // A higher bar becomes the denominator for the subsequent drop to the initial value.
+  const peak = {...late,net_minor:0,return_bps:0,max_drawdown_bps:196,drawdown_points:hkPoints(1020000,1000000)}
+  assert.equal(resultRows({...result,metrics:[us,peak]},config)[1].max_drawdown_bps,196)
+  assert.throws(() => resultRows({...result,metrics:[us,{...peak,max_drawdown_bps:200}]},config),/backtest row/)
   for (const [initial_minor,net_minor,expected,wrong] of [
     // Exact ties at ±2.5 and ±3.5 bps.
     [2000000,500,2,3],[2000000,700,4,3],[2000000,-500,-2,-3],[2000000,-700,-4,-3],
     // 2 * net * 10000 is one below 3 * initial. Floating division would give 1.5.
     [6_666_666_666_666_667,1_000_000_000_000,1,2],
   ]) {
-    const marked = {...late,initial_minor,net_minor,return_bps:expected}
+    const marked = {...late,initial_minor,net_minor,return_bps:expected,drawdown_points:hkPoints(null,initial_minor+net_minor)}
     assert.equal(resultRows({...result,metrics:[us,marked]},config)[1].return_bps,expected)
     assert.throws(() => resultRows({...result,metrics:[us,{...marked,return_bps:wrong}]},config),/backtest row/)
   }
-  const unknown = resultRows({...result,config:sent,metrics:[loss,{...empty,net_minor:null,return_bps:null}]},sent)
-  const noDrawdownMark = resultRows({...result,config:sent,metrics:[loss,{...empty,max_drawdown_bps:null}]},sent)
+  const unknown = resultRows({...result,config:sent,metrics:[loss,{...empty,net_minor:null,return_bps:null,
+    drawdown_points:hkPoints(1000000,null),max_drawdown_bps:null}]},sent)
+  const noDrawdownMark = resultRows({...result,config:sent,metrics:[loss,{...empty,max_drawdown_bps:null,
+    drawdown_points:hkPoints(null,1000000)}]},sent)
+  // A missing final bar prevents the sale, but the last quote still marks the open purchase.
+  const missingBar = resultRows({...result,metrics:[
+    {...us,trades:[us.trades[0]],closed_trades:0,win_rate_bps:null,fees_minor:100,net_minor:1880,
+      return_bps:19,max_drawdown_bps:null,drawdown_points:usPoints(null,1001880)},
+    {...late,net_minor:8900,return_bps:89,drawdown_points:hkPoints(null,1008900)},
+  ]},config)
   for (const row of [{...late,return_bps:0},{...late,fees_minor:200},{...late,win_rate_bps:0},{...late,trades:hk.trades}])
     assert.throws(() => resultRows({...result,metrics:[us,row]},config),/backtest row/)
   for (const metrics of [[loss,{...empty,fees_minor:100}],[{...loss,win_rate_bps:10000},empty]])
@@ -256,8 +297,23 @@ test('closed loss, no close and missing valuation have distinct cells',() => {
     assert.deepEqual(tradeRows(open[1],t),[
       [t === zh ? '买入' : 'Buy',100,'2026-01-05T05:00:01.002Z','10.10 HKD','1.00 HKD'],
     ])
-    assert.deepEqual(displayRows(unknown,t)[1],['HK-S','HKD',noSignal,'—','—','0.00','0.00%',0,''])
+    assert.deepEqual(displayRows(unknown,t)[1],['HK-S','HKD',noSignal,'—','—','0.00','—',0,''])
     assert.deepEqual(displayRows(noDrawdownMark,t)[1],['HK-S','HKD',noSignal,'0.00','0.00%','0.00','—',0,''])
+    assert.deepEqual(displayRows(missingBar,t).map(row => row.slice(3,7)),[
+      ['18.80','0.19%','1.00','—'],['89.00','0.89%','1.00','—'],
+    ])
+    const labels = t === zh ? ['起始资金','末根闭合线','末笔报价'] : ['Starting capital','Last closed bar','Last quote']
+    for (const [i,amount] of ['10018.80 USD','10089.00 HKD'].entries()) {
+      const m = missingBar[i]
+      assert.deepEqual(equityRows(m,t),[
+        [labels[0],'10000.00 '+m.currency],
+        [labels[1],'—',m.drawdown_points[0].at],
+        [labels[2],amount,m.drawdown_points[1].at],
+      ])
+    }
+    assert.deepEqual(equityRows(open[1],t).slice(1),[
+      [labels[1],'9984.00 HKD','2026-01-05T05:01:00.002Z'],[labels[2],'—','2026-01-05T05:01:01.002Z'],
+    ])
   }
 })
 
