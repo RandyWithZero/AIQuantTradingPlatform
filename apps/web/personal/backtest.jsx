@@ -3,7 +3,7 @@ import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
 import {BacktestEngineUnavailable,markets,runBacktest,validInputs} from './backtest.mjs'
 
-export function Backtest({t,source,busy,running}) {
+export function Backtest({t,source,busy,running,canPause}) {
   const [config,setConfig] = useState({
     'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0},
   })
@@ -86,7 +86,9 @@ export function Backtest({t,source,busy,running}) {
           </button>
         </fieldset>
       </form>
-      {running && <p id="backtest-pause" role="status">{t('backtestPause')}</p>}
+      {running && <p id="backtest-pause" role="status">
+        {canPause ? t('backtestPause') : t('backtestPauseUnavailable')}
+      </p>}
       {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
       {result?.rows && <>
         <Grid label={title} rows={result.rows} headers={[t('market'),t('currency'),

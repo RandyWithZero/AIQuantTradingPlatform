@@ -227,6 +227,8 @@ export const messages = {
   runBacktest:['Run backtest','运行回测'],
   backtestPause:['The simulation is running. Pause it manually, wait for “Paused”, then select “Run backtest”.',
     '模拟正在运行，请先手动暂停。确认状态为“已暂停”后，再点击“运行回测”。'],
+  backtestPauseUnavailable:['Pause is unavailable. Check the simulator status. Once it shows “Paused”, select “Run backtest” manually.',
+    '当前无法暂停，请核实模拟状态。确认状态为“已暂停”后，再手动点击“运行回测”。'],
   backtestError:['Backtest unavailable. Check the inputs and service.','回测结果不可用，请检查参数与服务状态。'],
   backtestEngineError:['Backtest failed. Neither market has a result. Check the simulator status. If it is running, wait for a confirmed pause before retrying manually.',
     '回测失败，美股和港股均无本次结果。请核实模拟状态。若仍在运行，请确认暂停后再手动重试。'],

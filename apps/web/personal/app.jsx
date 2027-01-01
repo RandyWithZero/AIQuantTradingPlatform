@@ -150,18 +150,14 @@ function ExitPosition({data,t,disabled}) {
   </Panel>
 }
 
-function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPending,exitUsed,exitCheck,draft,draftLost,t,source}) {
+function Workspace({data,readError,action,outcome,reason,busy,can,canPause,exitPending,exitUsed,exitCheck,draft,draftLost,t,source}) {
   const dirty = !!draft
-  const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
   const notice = exitNotice({data,action,outcome,exitPending,exitUsed,exitCheck},t)
   const status = runStatus({data,busy,action,outcome},t)
   const receipt = controlNotice({action,outcome,reason},t)
   const readFailure = readNotice(readError,t)
   const run = key => desk.update({action:key})
-  const can = key => (key === 'stop' ? stopAllowed : permitted(data,key)) && (!exitPending || key === 'stop') &&
-    (!pending || (key === 'stop' && action !== 'stop'))
-  const canPause = can('pause')
   return <>
     <aside className="desk-rail">
       <button type="button" className="stop" disabled={!can('stop')} onClick={() => run('stop')}>{t('stop')}</button>
@@ -202,11 +198,16 @@ function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPe
 const root = createRoot(document.getElementById('app'))
 const desk = controller(request,snapshot => {
   const source = confirmedInputs(snapshot)
+  const {data,stopAllowed,exitPending,action,outcome} = snapshot
+  const pending = outcome === 'pending'
+  const can = key => (key === 'stop' ? stopAllowed : permitted(data,key)) && (!exitPending || key === 'stop') &&
+    (!pending || (key === 'stop' && action !== 'stop'))
+  const canPause = can('pause')
   // Replace the whole workspace (including in-flight replay state) on a confirmed change.
   const key = JSON.stringify(snapshot.data?.config)
   flushSync(() => root.render(<Desk>{t => <>
-    <Workspace key={key} {...snapshot} t={t} source={source}/>
-    {snapshot.data && <Backtest t={t} source={source} busy={snapshot.busy} running={snapshot.data.status === 'RUNNING'}/>}
+    <Workspace key={key} {...snapshot} t={t} source={source} can={can} canPause={canPause}/>
+    {data && <Backtest t={t} source={source} busy={snapshot.busy} running={data.status === 'RUNNING'} canPause={canPause}/>}
     {snapshot.data && <BrokerReports t={t}/>}
     {snapshot.data && <OptionReplay t={t}/>}
   </>}</Desk>))

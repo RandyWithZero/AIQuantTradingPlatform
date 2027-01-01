@@ -221,6 +221,10 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     const view = await pause.evaluate(button => {
       const panel = button.closest('.state')
       const hint = panel.querySelector('#leave-running')
+      const submit = document.querySelector('#backtest button[type=submit]')
+      const guidance = document.querySelector('#backtest #backtest-pause')
+      const box = guidance.getBoundingClientRect()
+      const {fetches,reads,extra} = window.navReads
       const visible = node => {
         const box = node.getBoundingClientRect()
         return box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight &&
@@ -229,6 +233,10 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       }
       return {status:panel.querySelector('strong').textContent,disabled:button.matches(':disabled'),
         hint:hint.textContent,text:panel.textContent,together:visible(button) && visible(hint),
+        backtestDisabled:submit.matches(':disabled'),description:submit.getAttribute('aria-describedby'),
+        guidance:guidance.innerText,
+        rendered:box.width > 0 && box.height > 0 && getComputedStyle(guidance).visibility === 'visible',
+        otherFetches:fetches-reads,extra,
         narrow:innerWidth === 320 && document.documentElement.scrollWidth <= innerWidth}
     })
     assert.ok(view.narrow && view.together)
@@ -239,12 +247,25 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     const unavailable = en ? 'Pause is unavailable. Check the current status.' : '当前无法暂停，请核实状态。'
     assert.equal(view.hint,warning+(salePending ? unavailable : available))
     assert.doesNotMatch(view.text,salePending ? /select Pause|点“暂停”/ : /Pause is unavailable|当前无法暂停/)
+    assert.ok(view.backtestDisabled)
+    assert.ok(view.rendered)
+    assert.equal(view.description,'backtest-pause')
+    assert.equal(view.extra,0)
+    assert.equal(view.otherFetches,stopFrame ? 2 : salePending ? 1 : 0)
     if (salePending) {
+      assert.equal(view.guidance,en ?
+        'Pause is unavailable. Check the simulator status. Once it shows “Paused”, select “Run backtest” manually.' :
+        '当前无法暂停，请核实模拟状态。确认状态为“已暂停”后，再手动点击“运行回测”。')
       if (!stopFrame) await checkVerification(en,true)
       else assert.equal(await verify.count(),0)
       assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
         '卖出未核实，请核对订单与成交，勿重发。')
-    } else assert.equal(await verify.count(),0)
+    } else {
+      assert.equal(view.guidance,en ?
+        'The simulation is running. Pause it manually, wait for “Paused”, then select “Run backtest”.' :
+        '模拟正在运行，请先手动暂停。确认状态为“已暂停”后，再点击“运行回测”。')
+      assert.equal(await verify.count(),0)
+    }
     assert.equal(await stop.isEnabled(),stopFrame ? stopFrame.allowed_actions.includes('stop') : true)
     await checkStop()
   }
@@ -648,6 +669,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         } else {
           assert.equal(await title.textContent(),'SIMULATOR / A · '+(en ? 'Manual emergency stop' : '已手动急停'))
           assert.equal(await leave.count(),0)
+          assert.equal(await page.locator('#backtest-pause').count(),0)
           assert.equal(await verify.count(),0)
           assert.ok(await stop.isDisabled())
           assert.equal(await alert.textContent(),en ? 'Sale unverified. Check orders and fills. Do not resubmit.' :
