@@ -76,7 +76,7 @@ export function Ledger({data,t}) {
         <button type="button" onClick={() => showFills(null)}>{t('clearOrder')}</button>
       </div>}
       <Grid label={title} headers={headers} rows={rows}
-        empty={t(id === 'fills' && selected ? 'noOrderFills' : 'empty')}/>
+        empty={id === 'fills' && selected ? t('noOrderFills') : t('empty')}/>
       {icon === 'market' && <p className="quiet">{t('resultsHint')}</p>}
     </Panel>)}
   </div>
