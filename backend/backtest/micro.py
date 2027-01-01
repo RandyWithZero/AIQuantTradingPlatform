@@ -93,6 +93,7 @@ class Point:
 class Replay:
     initial: int
     points: tuple[Point, ...]
+    engine: tuple[str, str] | None = None
 
     @property
     def trades(self):

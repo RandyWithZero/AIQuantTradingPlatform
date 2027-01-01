@@ -135,18 +135,27 @@ def test_terminal_distribution(route, price):
 
 
 def test_offline_uses_two_real_bt_books(monkeypatch):
-    bt, _ = event_engine._dependencies()
+    bt, _, _ = event_engine._dependencies()
     original = bt.Backtest.run
     books = []
+    version = event_engine.version
+    checks = []
+
+    def checked_version(name):
+        checks.append(name)
+        return version(name)
 
     def record(trial):
         original(trial)
         books.append(trial.strategy)
 
+    monkeypatch.setattr(event_engine, "version", checked_version)
     monkeypatch.setattr(bt.Backtest, "run", record)
     monkeypatch.setattr(micro, "replay", lambda *a, **kw: pytest.fail("oracle in production"))
     monkeypatch.setattr(micro, "estimate", lambda *a, **kw: pytest.fail("legacy execution"))
     report = offline.run(settings())
+    assert checks == ["bt", "ffn", "bt", "ffn"]
+    assert report["engine"] == {"name": "bt", "version": "1.4.1"}
     assert len(books) == 2
     assert [list(book.children) for book in books] == [["US-S"], ["HK-S"]]
     for book, row, route, net in zip(books, report["metrics"], micro.MARKETS, (1760, 7800), strict=True):
@@ -166,13 +175,29 @@ def test_offline_uses_two_real_bt_books(monkeypatch):
         assert row["net_minor"] == net
 
 
+@pytest.mark.parametrize("attribute,value", [
+    ("__name__", "other"), ("__version__", "1.4.0"), ("__version__", None),
+])
+def test_second_module_conflict_omits_engine(monkeypatch, attribute, value):
+    from types import SimpleNamespace
+
+    bt, pd, checked = event_engine._dependencies()
+    second = SimpleNamespace(**vars(bt))
+    setattr(second, attribute, value)
+    loads = iter([(bt, pd, checked), (second, pd, checked)])
+    monkeypatch.setattr(event_engine, "_dependencies", lambda: next(loads))
+    report = offline.run(settings())
+    assert "engine" not in report
+    assert [row["net_minor"] for row in report["metrics"]] == [1760, 7800]
+
+
 @pytest.mark.parametrize("fault, failure", [
     ("commission", event_engine.ReconciliationFailed),
     ("skipped", event_engine.ReconciliationFailed),
     ("late-import", event_engine.DependencyUnavailable),
 ])
 def test_second_book_failure_rejects_entire_report(monkeypatch, fault, failure):
-    bt, _ = event_engine._dependencies()
+    bt, _, _ = event_engine._dependencies()
     original = bt.Backtest.run
 
     def disrupt(trial):

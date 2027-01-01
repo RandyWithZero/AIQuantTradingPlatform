@@ -5,6 +5,8 @@ from importlib.metadata import version
 
 from .micro import INITIAL, MARKETS, STRATEGY, Point, Replay, Trade, invalid, sample, validate_strategy
 
+BT_VERSION = "1.4.1"
+
 
 class BacktestUnavailable(RuntimeError):
     """The locked engine cannot supply a complete, reconciled replay."""
@@ -21,13 +23,14 @@ class ReconciliationFailed(BacktestUnavailable):
 def _dependencies():
     # Keep startup, control, and the saved-strategy replay independent of bt.
     try:
-        if version("bt") != "1.4.1" or version("ffn") != "1.4.1":
+        bt_version = version("bt")
+        if bt_version != BT_VERSION or version("ffn") != "1.4.1":
             raise ImportError("unexpected engine version")
         import bt
         import pandas as pd
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
         raise DependencyUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
-    return bt, pd
+    return bt, pd, bt_version
 
 
 def _integer(value):
@@ -130,7 +133,7 @@ def simulate(route, events, *, qty, min_move_bps, cost=1, benchmark=False):
     if type(cost) is not int or cost not in (0, 1, 2):
         raise ValueError("invalid experiment")
     rows, marks = _calendar(route, events)
-    bt, pd = _dependencies()
+    bt, pd, bt_version = _dependencies()
     try:
         data = pd.DataFrame({route: marks}, index=pd.DatetimeIndex(list(rows)), dtype=float)
         # bt charges half the full width per side: one tick spread + one tick slip.
@@ -152,4 +155,11 @@ def simulate(route, events, *, qty, min_move_bps, cost=1, benchmark=False):
     points = tuple(trial.strategy.perm.get("points", ()))
     if tuple(p.at for p in points) != tuple(rows):
         raise ReconciliationFailed("BACKTEST_INCOMPLETE")
-    return Replay(INITIAL, points)
+    # Reuse the checked distribution version. Read only the already loaded module.
+    module = vars(bt)
+    name = module.get("__name__")
+    declared = module.get("__version__", bt_version)
+    engine = None
+    if type(name) is str and name == "bt" and type(declared) is str and declared == bt_version:
+        engine = (name, bt_version)
+    return Replay(INITIAL, points, engine=engine)

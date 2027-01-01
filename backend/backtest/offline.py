@@ -3,7 +3,7 @@
 from datetime import timezone
 from fractions import Fraction
 
-from .event_engine import BacktestUnavailable, simulate
+from .event_engine import BT_VERSION, BacktestUnavailable, simulate
 from .micro import MARKETS, STRATEGY, sample, validate_strategy
 
 
@@ -81,9 +81,16 @@ def _metrics(route, result):
 def run(config):
     """Validate both markets before replay. Only the fixed tapes supply prices."""
     settings = validate_config(config)
-    metrics = [_metrics(route, simulate(route, sample(route), **params))
-               for route, params in settings.items()]
-    return dict(mode="BACKTEST", config=settings, metrics=metrics)
+    metrics, engines = [], []
+    for route, params in settings.items():
+        result = simulate(route, sample(route), **params)
+        metrics.append(_metrics(route, result))
+        engines.append(result.engine)
+    report = dict(mode="BACKTEST", config=settings, metrics=metrics)
+    if len(engines) == 2 and engines[0] == engines[1] == ("bt", BT_VERSION):
+        name, version = engines[0]
+        report["engine"] = dict(name=name, version=version)
+    return report
 
 
 if __name__ == "__main__":

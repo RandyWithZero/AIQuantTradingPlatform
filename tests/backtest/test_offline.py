@@ -20,7 +20,7 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
         pytest.fail("backtest touched external state")
 
     assert SAMPLE_SHA256 == "a876ffa091c40ae4b65671626c022a8359b2fee79f548aa0a496a29db8e4cfd2"
-    expected = dict(mode="BACKTEST", config=config, metrics=[
+    expected = dict(mode="BACKTEST", engine=dict(name="bt", version="1.4.1"), config=config, metrics=[
         dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760,
              initial_minor=1000000, trades=[
                  dict(side="BUY", qty=10, at="2026-03-06T14:32:01.002Z", price_minor=10102, fee_minor=100),
@@ -60,6 +60,28 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
     result["config"]["HK-S"]["qty"] = 1
     assert config["HK-S"]["qty"] == 100
     assert offline.run(config) == expected
+
+
+@pytest.mark.parametrize("us,hk", [
+    (None, None),
+    (None, ("bt", "1.4.1")),
+    (("bt", "1.4.1"), None),
+    (("bt", "1.4.1"), ("bt", "1.4.0")),
+    (("bt", "1.4.1"), ("other", "1.4.1")),
+    (("other", "1.4.1"), ("other", "1.4.1")),
+])
+def test_unconfirmed_engine_keeps_legacy_report(config, monkeypatch, us, hk):
+    books = {route: replay(route, sample(route)) for route in config}
+    sources = {"US-S": us, "HK-S": hk}
+
+    def simulate(route, events, **params):
+        return replace(books[route], engine=sources[route])
+
+    monkeypatch.setattr(offline, "simulate", simulate)
+    monkeypatch.setattr(event_engine, "version", lambda name: pytest.fail("extra version lookup"))
+    assert offline.run(config) == dict(mode="BACKTEST", config=config, metrics=[
+        offline._metrics(route, book) for route, book in books.items()
+    ])
 
 
 def test_independent_sizes_and_fee_adjusted_loss(config):

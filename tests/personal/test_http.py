@@ -700,12 +700,12 @@ def test_http_offline_backtest_second_market_construction(tmp_path, monkeypatch,
     from backend.backtest import event_engine, micro
     from test_demo import desk
 
-    bt, pd = event_engine._dependencies()
+    bt, pd, bt_version = event_engine._dependencies()
     # Patch only the adapter's second pair of factories, never pandas within bt.
     second_bt, second_pd = Mock(wraps=bt), Mock(wraps=pd)
     factory = getattr(second_pd if stage == "DataFrame" else second_bt, stage)
     factory.side_effect = error("RUNNING /private/second-market")
-    load = Mock(side_effect=[(bt, pd), (second_bt, second_pd)])
+    load = Mock(side_effect=[(bt, pd, bt_version), (second_bt, second_pd, bt_version)])
     monkeypatch.setattr(event_engine, "_dependencies", load)
     monkeypatch.setattr(micro, "replay", lambda *a, **kw: pytest.fail("legacy fallback"))
     config = backtest_config()
@@ -727,7 +727,7 @@ def test_http_offline_backtest_second_book(tmp_path, monkeypatch, fault):
     from backend.backtest import event_engine
     from test_demo import desk
 
-    bt, _ = event_engine._dependencies()
+    bt, _, _ = event_engine._dependencies()
     original = bt.Backtest.run
     markets = []
 
@@ -776,7 +776,7 @@ def test_http_offline_backtest_isolated(tmp_path):
             dict(side="BUY", qty=100, at="2026-01-05T05:00:01.002Z", price_minor=1010, fee_minor=100),
             dict(side="SELL", qty=100, at="2026-01-05T05:01:01.002Z", price_minor=1090, fee_minor=100),
         ]
-        assert result == dict(mode="BACKTEST", config=config, metrics=[
+        assert result == dict(mode="BACKTEST", engine=dict(name="bt", version="1.4.1"), config=config, metrics=[
             dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760, return_bps=18,
                  initial_minor=1000000, trades=us_trades, drawdown_points=us_points(997880, 1001760),
                  fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
@@ -802,7 +802,9 @@ def test_http_offline_backtest_isolated(tmp_path):
         assert hk["drawdown_points"] == hk_points(1000000, 1000000)
         assert all(hk[key] == 0 for key in ("fees_minor", "net_minor", "return_bps", "max_drawdown_bps"))
         rejected = {"US-S": {"qty": 100, "min_move_bps": 0}, "HK-S": {"qty": 1100, "min_move_bps": 0}}
-        rows = exchange(rejected, path=endpoint)["metrics"]
+        no_fills = exchange(rejected, path=endpoint)
+        assert no_fills["engine"] == {"name": "bt", "version": "1.4.1"}
+        rows = no_fills["metrics"]
         assert [(r["route"], r["buy_outcome"]) for r in rows] == [("US-S", "CASH"), ("HK-S", "DEPTH")]
         assert [r["drawdown_points"] for r in rows] == [us_points(1000000, 1000000), hk_points(1000000, 1000000)]
         for row in rows:

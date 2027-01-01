@@ -11,6 +11,7 @@
 ```json
 {
   "mode":"BACKTEST",
+  "engine":{"name":"bt","version":"1.4.1"},
   "config":{"US-S":{"qty":10,"min_move_bps":0},"HK-S":{"qty":100,"min_move_bps":0}},
   "metrics":[
     {"strategy":"trend-2-v1","route":"US-S","currency":"USD","initial_minor":1000000,
@@ -48,6 +49,12 @@
 | 10 / 100 股，阈值 0 bp | `FILLED` | `FILLED` |
 | 100 / 1100 股，阈值 0 bp | `CASH`，含费需 1010300 美分 | `DEPTH`，先超出 1000 股深度 |
 | 10 / 100 股，阈值 102 bp | `NOT_TRIGGERED` | `NOT_TRIGGERED` |
+
+### 执行引擎
+
+普通回测的 HTTP 和命令行成功结果可带顶层 `engine`。名称取自本次加载的模块，版本复用原有的 `version("bt")` 核验值。若模块另有版本声明，须与该值一致。两市都完成回放、核账且来源一致才附上该字段，未成交也可完成回放。`metrics[].strategy` 仍是策略名。
+
+旧结果或来源无法确认时省略 `engine`。缺失、异常或不匹配时不显示已使用 bt，也不另发请求核版。依赖核验或回放失败仍整批报错，不切换引擎。
 
 ### 三点回撤
 
