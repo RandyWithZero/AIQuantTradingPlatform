@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
-import {BacktestEngineUnavailable,markets,runBacktest,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,displayRows,markets,runBacktest,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy,running,canPause}) {
   const [config,setConfig] = useState({
@@ -91,7 +91,7 @@ export function Backtest({t,source,busy,running,canPause}) {
       </p>}
       {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
       {result?.rows && <>
-        <Grid label={title} rows={result.rows} headers={[t('market'),t('currency'),
+        <Grid label={title} rows={displayRows(result.rows,t)} headers={[t('market'),t('currency'),t('backtestBuy'),
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),
           t('backtestClosed'),t('winRate')]}/>
         <p className="quiet">trend-2-v1 · {t('winRateHint')}</p>

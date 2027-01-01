@@ -18,7 +18,7 @@ test('all desk labels have explicit keys and both translations',() => {
   const read = file => readFileSync(new URL(file,import.meta.url),'utf8')
   const used = new Set()
   const call = /\bt\(\s*'(\w+)'\s*\)/g
-  for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','broker-reports.jsx',
+  for (const file of ['app.jsx','shell.jsx','ledger.jsx','backtest.jsx','backtest.mjs','broker-reports.jsx',
     'option-replay.jsx','strategy-replay.jsx','state.mjs','exit.mjs','control.mjs']) {
     const source = read(file)
     assert.doesNotMatch(source,/\p{Script=Han}/u,file)

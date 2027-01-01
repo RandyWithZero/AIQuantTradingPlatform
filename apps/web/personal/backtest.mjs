@@ -36,6 +36,7 @@ export function resultRows(data,sent) {
     const m = data.metrics[i]
     if (input.qty !== sent[id].qty || input.min_move_bps !== sent[id].min_move_bps ||
         m?.route !== id || m.currency !== currency[id] || m.strategy !== 'trend-2-v1' ||
+        typeof m.buy_outcome !== 'string' || !m.buy_outcome.trim() ||
         (m.net_minor !== null && !Number.isSafeInteger(m.net_minor)) ||
         (m.return_bps !== null && !Number.isSafeInteger(m.return_bps)) ||
         (m.net_minor === null) !== (m.return_bps === null) ||
@@ -45,10 +46,24 @@ export function resultRows(data,sent) {
         (m.closed_trades === 0 ? m.win_rate_bps !== null : !bounded(m.win_rate_bps,10000)))
       throw new Error('backtest row')
     const percent = n => n === null ? '—' : hundredths(n)+'%'
-    return [id,m.currency,hundredths(m.net_minor),percent(m.return_bps),
+    return [id,m.currency,m.buy_outcome,hundredths(m.net_minor),percent(m.return_bps),
       hundredths(m.fees_minor),percent(m.max_drawdown_bps),m.closed_trades,
       m.win_rate_bps === null ? '' : percent(m.win_rate_bps)]
   })
+}
+
+// Keep the code until render so a language change needs no new backtest.
+export function displayRows(rows,t) {
+  function buyLabel(code) {
+    switch (code) {
+      case 'FILLED': return t('backtestBought')
+      case 'NOT_TRIGGERED': return t('backtestNoSignal')
+      case 'CASH': return t('backtestCash')
+      case 'DEPTH': return t('backtestDepth')
+      default: return t('backtestUnfilled')
+    }
+  }
+  return rows.map(([id,currency,code,...metrics]) => [id,currency,buyLabel(code),...metrics])
 }
 
 export class BacktestEngineUnavailable extends Error {}

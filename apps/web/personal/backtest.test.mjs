@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {BacktestEngineUnavailable,readBacktest,resultRows,validInputs} from './backtest.mjs'
+import {BacktestEngineUnavailable,displayRows,readBacktest,resultRows,validInputs} from './backtest.mjs'
+import {translator} from './messages.mjs'
 import {integerInput} from './state.mjs'
 import {readReplay} from './strategy-replay.mjs'
 
 const config = {'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0}}
-const us = {strategy:'trend-2-v1',route:'US-S',currency:'USD',net_minor:1760,return_bps:18,
+const us = {strategy:'trend-2-v1',route:'US-S',currency:'USD',buy_outcome:'FILLED',net_minor:1760,return_bps:18,
   fees_minor:200,max_drawdown_bps:21,closed_trades:1,win_rate_bps:10000}
 const hk = {...us,route:'HK-S',currency:'HKD',net_minor:7800,return_bps:78,max_drawdown_bps:16}
 const result = {mode:'BACKTEST',config,metrics:[us,hk]}
+const zh = translator('zh-CN')
+const en = translator('en')
 
 for (const route of ['US-S','HK-S']) {
   test(route+' strategy replay uses all saved fields and separates HOLD, limit rejection and fill',() => {
@@ -103,10 +106,12 @@ test('two local stock inputs only, no account settings or option routes',() => {
 })
 
 test('format both markets on success and distinguish engine failure from other responses',async () => {
-  assert.deepEqual(await readBacktest(Response.json(result),config),[
-    ['US-S','USD','17.60','0.18%','2.00','0.21%',1,'100.00%'],
-    ['HK-S','HKD','78.00','0.78%','2.00','0.16%',1,'100.00%'],
+  const rows = await readBacktest(Response.json(result),config)
+  assert.deepEqual(displayRows(rows,en),[
+    ['US-S','USD','Bought','17.60','0.18%','2.00','0.21%',1,'100.00%'],
+    ['HK-S','HKD','Bought','78.00','0.78%','2.00','0.16%',1,'100.00%'],
   ])
+  assert.deepEqual(displayRows(rows,zh).map(row => row[2]),['已买入','已买入'])
   const failure = {error:'BACKTEST_ENGINE_UNAVAILABLE'}
   await assert.rejects(readBacktest(Response.json(failure,{status:503}),config),BacktestEngineUnavailable)
   for (const response of [Response.json(failure,{status:400}),Response.json({error:'OTHER'},{status:503}),
@@ -114,21 +119,48 @@ test('format both markets on success and distinguish engine failure from other r
     await assert.rejects(readBacktest(response,config),error => !(error instanceof BacktestEngineUnavailable))
 })
 
+test('identical zero metrics retain the buy outcome of each market in both languages',() => {
+  const zero = {net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,closed_trades:0,win_rate_bps:null}
+  for (const [qty,hkQty,bps,codes,chinese,english] of [
+    [100,1100,0,['CASH','DEPTH'],['现金不足','深度不足'],['Insufficient cash','Insufficient market depth']],
+    [10,100,102,['NOT_TRIGGERED','NOT_TRIGGERED'],['未触发买入','未触发买入'],['Buy not triggered','Buy not triggered']],
+    [10,100,0,['MISSING','NOT_VISIBLE'],['未成交','未成交'],['Unfilled','Unfilled']],
+    [10,100,0,['UNFILLED','WRONG_SLOT'],['未成交','未成交'],['Unfilled','Unfilled']],
+  ]) {
+    const sent = {'US-S':{qty,min_move_bps:bps},'HK-S':{qty:hkQty,min_move_bps:bps}}
+    const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i]}))
+    const rows = resultRows({...result,config:sent,metrics},sent)
+    for (const [t,labels] of [[zh,chinese],[en,english]]) {
+      assert.deepEqual(displayRows(rows,t),[
+        ['US-S','USD',labels[0],'0.00','0.00%','0.00','0.00%',0,''],
+        ['HK-S','HKD',labels[1],'0.00','0.00%','0.00','0.00%',0,''],
+      ])
+    }
+  }
+})
+
 test('closed loss, no close and missing valuation have distinct cells',() => {
   const loss = {...us,net_minor:-4,return_bps:0,max_drawdown_bps:3,win_rate_bps:0}
-  const empty = {...hk,net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,closed_trades:0,win_rate_bps:null}
+  const empty = {...hk,buy_outcome:'NOT_TRIGGERED',net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,closed_trades:0,win_rate_bps:null}
   const sent = {'US-S':{qty:1,min_move_bps:0},'HK-S':{qty:100,min_move_bps:102}}
   const rows = resultRows({...result,config:sent,metrics:[loss,empty]},sent)
-  assert.deepEqual(rows[0],['US-S','USD','−0.04','0.00%','2.00','0.03%',1,'0.00%'])
-  assert.deepEqual(rows[1].slice(2),['0.00','0.00%','0.00','0.00%',0,''])
-  const late = {...empty,net_minor:null,return_bps:null,max_drawdown_bps:null,fees_minor:100}
-  assert.deepEqual(resultRows({...result,metrics:[us,late]},config)[1].slice(2),['—','—','1.00','—',0,''])
+  const late = {...empty,buy_outcome:'FILLED',net_minor:null,return_bps:null,max_drawdown_bps:null,fees_minor:100}
+  const open = resultRows({...result,metrics:[us,late]},config)
+  for (const [t,bought,noSignal] of [[zh,'已买入','未触发买入'],[en,'Bought','Buy not triggered']]) {
+    assert.deepEqual(displayRows(rows,t),[
+      ['US-S','USD',bought,'−0.04','0.00%','2.00','0.03%',1,'0.00%'],
+      ['HK-S','HKD',noSignal,'0.00','0.00%','0.00','0.00%',0,''],
+    ])
+    assert.deepEqual(displayRows(open,t)[1],['HK-S','HKD',bought,'—','—','1.00','—',0,''])
+  }
 })
 
 test('reject a mismatched echo, missing market or inconsistent closed sample as a whole',() => {
   const other = {...config,'HK-S':{qty:200,min_move_bps:0}}
   assert.throws(() => resultRows(result,other))
   assert.throws(() => resultRows({...result,mode:'SIMULATOR'},config))
+  for (const buy_outcome of [undefined,null,'',' ',0,['FILLED']])
+    assert.throws(() => resultRows({...result,metrics:[us,{...hk,buy_outcome}]},config),/backtest row/)
   for (const metrics of [[us],[hk,us],[us,us],[us,{...hk,currency:'USD'}],
     [us,{...hk,closed_trades:0}],[us,{...hk,win_rate_bps:null}],[us,{...hk,win_rate_bps:10001}],
     [us,{...hk,fees_minor:null}],[us,{...hk,return_bps:null}]])

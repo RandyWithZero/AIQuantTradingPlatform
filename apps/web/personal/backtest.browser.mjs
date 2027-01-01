@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import {checkResult as checkReplay} from './strategy-replay.browser.mjs'
 
+const bought = {en:'Bought','zh-CN':'已买入'}
+const notTriggered = {en:'Buy not triggered','zh-CN':'未触发买入'}
+const empty = ['0.00','0.00%','0.00','0.00%','0','']
+
 async function checkFieldError(input,message) {
   const id = (await input.getAttribute('id'))+'-error'
   const error = input.locator('..').locator('#'+id)
@@ -23,16 +27,18 @@ function backtestPanel(page) {
   const inputs = () => fields.evaluateAll(nodes => nodes.map(node => node.value))
   async function checkRows(locale,us,hk) {
     const headers = locale === 'en' ?
-      ['Market','Currency','Net P&L','Return','Fees','Max drawdown','Closed trades','Win rate'] :
-      ['市场','币种','净收益','收益率','费用','最大回撤','已平仓笔数','胜率']
+      ['Market','Currency','Buy outcome','Net P&L','Return','Fees','Max drawdown','Closed trades','Win rate'] :
+      ['市场','币种','买入结果','净收益','收益率','费用','最大回撤','已平仓笔数','胜率']
     assert.equal(await page.locator('html').getAttribute('lang'),locale)
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
     assert.deepEqual(await table.locator('th').allTextContents(),headers)
     const rows = table.locator('tbody tr')
     assert.equal(await rows.count(),2)
-    for (const [index,expected] of [us,hk].entries()) {
+    for (const [index,[market,currency,outcome,...metrics]] of [us,hk].entries()) {
       const cells = rows.nth(index).locator('td')
+      assert.ok(await cells.nth(2).isVisible())
       assert.deepEqual(await cells.evaluateAll(nodes => nodes.map(node => node.dataset.label)),headers)
-      assert.deepEqual(await cells.allTextContents(),expected)
+      assert.deepEqual(await cells.allTextContents(),[market,currency,outcome[locale],...metrics])
     }
   }
   // Each invalid edit clears a verified result until the next explicit submission.
@@ -118,16 +124,17 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
   const body = await response.json()
   assert.equal(body.mode,'BACKTEST')
   assert.deepEqual(body.config,config)
+  assert.equal(body.metrics[0].buy_outcome,'NOT_TRIGGERED')
   assert.deepEqual(body.metrics[1],{
-    strategy:'trend-2-v1',route:'HK-S',currency:'HKD',net_minor:15800,return_bps:158,
+    strategy:'trend-2-v1',route:'HK-S',currency:'HKD',buy_outcome:'FILLED',net_minor:15800,return_bps:158,
     fees_minor:200,max_drawdown_bps:31,closed_trades:1,win_rate_bps:10000,
   })
   await table.waitFor()
   for (const locale of ['zh-CN','en','zh-CN']) {
     if (await page.locator('html').getAttribute('lang') !== locale) await language(locale)
     assert.deepEqual(await inputs(),expected)
-    await checkRows(locale,['US-S','USD','0.00','0.00%','0.00','0.00%','0',''],
-      ['HK-S','HKD','158.00','1.58%','2.00','0.31%','1','100.00%'])
+    await checkRows(locale,['US-S','USD',notTriggered,...empty],
+      ['HK-S','HKD',bought,'158.00','1.58%','2.00','0.31%','1','100.00%'])
   }
   await checkInvalidEdit(3,'1e-400','0')
   await checkPaused(1)
@@ -193,7 +200,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   assert.equal(await hint.count(),0) // Explicit zero is already saved.
   assert.equal(await thresholdValue.textContent(),'已保存 · 0.00%')
   assert.equal(await table.count(),0)
-  async function run(qty,threshold,reply=null) {
+  async function run(qty,hkQty,threshold,reply=null) {
     // Only a deliberate submit may reach the service. Hold that one request
     // until the pending state is visible, even for a very fast local reply.
     interceptedReply = reply
@@ -205,7 +212,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     assert.equal(submitting,false)
     await checkLocal()
     assert.equal(response.status(),reply?.status ?? 200)
-    const config = {'US-S':{qty,min_move_bps:threshold},'HK-S':{qty:100,min_move_bps:threshold}}
+    const config = {'US-S':{qty,min_move_bps:threshold},'HK-S':{qty:hkQty,min_move_bps:threshold}}
     assert.deepEqual(response.request().postDataJSON(),config)
     const body = await response.json()
     if (reply) assert.deepEqual(body,reply.json)
@@ -213,22 +220,26 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     assert.equal(body.mode,'BACKTEST')
     assert.deepEqual(body.config,config)
     await table.waitFor()
-    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
     return body
   }
-  await run(10,0)
-  const ten = ['US-S','USD','17.60','0.18%','2.00','0.21%','1','100.00%']
-  const hk = ['HK-S','HKD','78.00','0.78%','2.00','0.16%','1','100.00%']
+  const first = await run(10,100,0)
+  assert.deepEqual(first.metrics.map(m => m.buy_outcome),['FILLED','FILLED'])
+  const ten = ['US-S','USD',bought,'17.60','0.18%','2.00','0.21%','1','100.00%']
+  const hk = ['HK-S','HKD',bought,'78.00','0.78%','2.00','0.16%','1','100.00%']
   await checkRows('zh-CN',ten,hk)
   await page.locator('button[lang="en"]').click()
   await checkRows('en',ten,hk)
   await checkInvalidEdit(2,'100.000000000000001','100')
   await checkLocal()
-  await fields.nth(0).fill('1')
+  await fields.nth(0).fill('100')
+  await fields.nth(2).fill('1100')
   assert.equal(await table.count(),0)
-  const second = await run(1,0)
-  const one = ['US-S','USD','−0.04','0.00%','2.00','0.03%','1','0.00%']
-  await checkRows('en',one,hk)
+  const second = await run(100,1100,0)
+  assert.deepEqual(second.metrics.map(m => m.buy_outcome),['CASH','DEPTH'])
+  const cash = ['US-S','USD',{en:'Insufficient cash','zh-CN':'现金不足'},...empty]
+  const depth = ['HK-S','HKD',{en:'Insufficient market depth','zh-CN':'深度不足'},...empty]
+  const secondInputs = ['100','0','1100','0']
+  await checkRows('en',cash,depth)
   // Keep the actual saved replay on screen. Only the next two ordinary
   // submissions are intercepted, with no intervening input edit.
   const replay = page.locator('#strategy-replay')
@@ -287,8 +298,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
       return submitted
     }))
     await checkNoSubmission()
-    assert.deepEqual(await inputs(),['1','0','100','0'])
-    await checkRows(lang,one,hk)
+    assert.deepEqual(await inputs(),secondInputs)
+    await checkRows(lang,cash,depth)
     await checkReplay(replay,saved,en)
   }
   // A real paused poll releases the guard without sending anything itself.
@@ -298,10 +309,10 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   assert.equal(await pauseHint.count(),0)
   assert.equal(await submit.getAttribute('aria-describedby'),null)
   assert.ok(await submit.isEnabled())
-  assert.deepEqual(await inputs(),['1','0','100','0'])
-  await checkRows('en',one,hk)
+  assert.deepEqual(await inputs(),secondInputs)
+  await checkRows('en',cash,depth)
   await checkNoSubmission()
-  await run(1,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
+  await run(100,1100,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
   await alert.waitFor()
   async function checkFailure(en) {
     assert.ok(await alert.isVisible())
@@ -310,7 +321,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
       '回测失败，美股和港股均无本次结果。请核实模拟状态。若仍在运行，请确认暂停后再手动重试。')
     assert.equal(await table.count(),0)
     assert.equal(await panel.locator('p.quiet').filter({hasText:'trend-2-v1 ·'}).count(),0)
-    assert.deepEqual(await inputs(),['1','0','100','0'])
+    assert.equal(await panel.getByText(/Insufficient cash|Insufficient market depth|现金不足|深度不足/).count(),0)
+    assert.deepEqual(await inputs(),secondInputs)
     assert.ok(await submit.isEnabled())
     await checkReplay(replay,saved,en)
     // Two real backtests, one saved replay and the intercepted failure.
@@ -325,50 +337,53 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await checkFailure(false)
   await language('en')
   await checkFailure(true)
-  await run(1,0,{status:200,json:second})
+  await run(100,1100,0,{status:200,json:second})
   assert.deepEqual(intercepted,[503,200])
   assert.equal(await alert.count(),0)
   await checkReplay(replay,saved,true)
-  await checkRows('en',one,hk)
+  await checkRows('en',cash,depth)
   await page.locator('button[lang="zh-CN"]').click()
-  await checkRows('zh-CN',one,hk)
+  await checkRows('zh-CN',cash,depth)
   await page.locator('button[lang="en"]').click()
-  await checkRows('en',one,hk)
+  await checkRows('en',cash,depth)
   // A different, unsaved market, lot and threshold must never become the source.
   await page.locator('select[name=route]').selectOption('HK-S')
   await draft.fill('300')
   await signal.fill('77')
   await language('zh-CN')
-  await checkRows('zh-CN',one,hk)
+  await checkRows('zh-CN',cash,depth)
   assert.equal(await source.textContent(),'US-S · 股数 10 · 涨幅阈值（基点） 0')
-  await copyOnly(false,['10','0','100','0'])
+  await copyOnly(false,['10','0','1100','0'])
   assert.equal(await source.locator('strong').count(),0)
   await language('en')
-  assert.deepEqual(await inputs(),['10','0','100','0'])
+  assert.deepEqual(await inputs(),['10','0','1100','0'])
   assert.equal(await draft.inputValue(),'300')
   assert.equal(await signal.inputValue(),'77')
   assert.equal(await page.locator('select[name=route]').inputValue(),'HK-S')
-  await fields.nth(0).fill('1')
+  await fields.nth(2).fill('100')
   await fields.nth(1).fill('102')
   assert.equal(await table.count(),0)
   await fields.nth(3).fill('102')
-  await run(1,102)
-  const empty = ['0.00','0.00%','0.00','0.00%','0','']
-  await checkRows('en',['US-S','USD',...empty],['HK-S','HKD',...empty])
+  const third = await run(10,100,102)
+  assert.deepEqual(third.metrics.map(m => m.buy_outcome),['NOT_TRIGGERED','NOT_TRIGGERED'])
+  const usIdle = ['US-S','USD',notTriggered,...empty]
+  const hkIdle = ['HK-S','HKD',notTriggered,...empty]
+  await checkRows('en',usIdle,hkIdle)
   await page.locator('button[lang="zh-CN"]').click()
-  await checkRows('zh-CN',['US-S','USD',...empty],['HK-S','HKD',...empty])
+  await checkRows('zh-CN',usIdle,hkIdle)
   // Only regular polls are intercepted below. No configure request or extra GET.
   sample = {...initial,config:{...initial.config,route:'HK-S',qty:200,min_move_bps:83}}
   await source.filter({hasText:'HK-S'}).waitFor()
-  assert.deepEqual(await inputs(),['1','102','100','102'])
+  assert.deepEqual(await inputs(),['10','102','100','102'])
   await draft.fill('400')
   await signal.fill('91')
   await language('en')
-  await checkRows('en',['US-S','USD',...empty],['HK-S','HKD',...empty])
+  await checkRows('en',usIdle,hkIdle)
   assert.equal(await source.textContent(),'HK-S · Shares 200 · Threshold (bps) 83')
-  await copyOnly(true,['1','102','200','83'])
+  await copyOnly(true,['10','102','200','83'])
   await language('zh-CN')
-  assert.deepEqual(await inputs(),['1','102','200','83'])
+  assert.deepEqual(await inputs(),['10','102','200','83'])
+  await fields.nth(0).fill('1')
   assert.equal(await draft.inputValue(),'400')
   assert.equal(await signal.inputValue(),'91')
   const apply = page.getByRole('button',{name:/^(应用配置|Apply settings)$/})
