@@ -123,21 +123,20 @@ def simulate(route, events, *, qty, min_move_bps, cost=1, benchmark=False):
         raise ValueError("invalid experiment")
     rows, marks = _calendar(route, events)
     bt, pd = _dependencies()
-    data = pd.DataFrame({route: marks}, index=pd.DatetimeIndex(list(rows)), dtype=float)
-    # bt charges half the full width per side: one tick spread + one tick slip.
-    width = pd.DataFrame(4 * MARKETS[route].tick * cost, index=data.index, columns=data.columns)
-    algo = _algo(route, rows, qty, min_move_bps, cost, benchmark)
-    strategy = bt.Strategy(STRATEGY, [algo], children=[bt.Security(route)])
-    trial = bt.Backtest(strategy, data, initial_capital=INITIAL, integer_positions=True,
-                        commissions=lambda shares, price: 100 * cost,
-                        additional_data={"bidoffer": width}, progress_bar=False)
     try:
+        data = pd.DataFrame({route: marks}, index=pd.DatetimeIndex(list(rows)), dtype=float)
+        # bt charges half the full width per side: one tick spread + one tick slip.
+        width = pd.DataFrame(4 * MARKETS[route].tick * cost, index=data.index, columns=data.columns)
+        algo = _algo(route, rows, qty, min_move_bps, cost, benchmark)
+        strategy = bt.Strategy(STRATEGY, [algo], children=[bt.Security(route)])
+        trial = bt.Backtest(strategy, data, initial_capital=INITIAL, integer_positions=True,
+                            commissions=lambda shares, price: 100 * cost,
+                            additional_data={"bidoffer": width}, progress_bar=False)
         trial.run()
     except BacktestUnavailable:
         raise
-    except (ImportError, OSError, ArithmeticError, ValueError, RuntimeError) as exc:
-        # A late dependency failure or a rejected engine valuation is not a
-        # malformed client config. Never publish one completed market alone.
+    except (ImportError, OSError, ArithmeticError, TypeError, ValueError, RuntimeError) as exc:
+        # Config was validated before construction. Fail the whole report.
         raise BacktestUnavailable("BACKTEST_ENGINE_UNAVAILABLE") from exc
     points = tuple(trial.strategy.perm.get("points", ()))
     if tuple(p.at for p in points) != tuple(rows):

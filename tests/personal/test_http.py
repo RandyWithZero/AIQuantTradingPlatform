@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
 from os.path import samestat
 
@@ -452,6 +452,108 @@ def test_http_broker_reports_isolated(tmp_path):
         assert data_version(observer) == version
 
 
+def backtest_config():
+    return {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
+
+
+@pytest.mark.parametrize("stop", [True, False], ids=["queued-stop", "normal-tick"])
+def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
+    """Drive main's serial loop with two real queued requests and no wall-clock sleeps."""
+    from http.server import HTTPServer
+    from types import SimpleNamespace
+
+    from backend.backtest import event_engine
+    from backend.personal import __main__ as cli
+
+    class Finished(Exception):
+        pass
+
+    now = 0.0
+    loads = []
+
+    def cold_import():
+        nonlocal now
+        loads.append(now)
+        now = 2.1  # old path: even a failed import could outlast the first deadline
+        raise event_engine.BacktestUnavailable()
+
+    monkeypatch.setattr(event_engine, "_dependencies", cold_import)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(sys, "argv", ["desk", "--api-only", "--db", str(tmp_path / "desk.db"), "--db-mode", "new"])
+    with ExitStack() as clients:
+        server = HTTPServer((HOST, 0), cli.Desk)
+        handle = server.handle_request
+        monkeypatch.setattr(cli, "HTTPServer", lambda address, handler: server)
+
+        def queue(path, body):
+            client = clients.enter_context(closing(HTTPConnection(*server.server_address, timeout=3)))
+            headers = {"Host": cli.AUTHORITY, "Origin": ORIGIN, "Content-Type": "application/json"}
+            client.request("POST", path, json.dumps(body), headers)
+            return client
+
+        def requests():
+            nonlocal now
+            before = server.engine.state()
+            start = queue("/api/control", dict(action="start", config=before["config"]))
+            handle()
+            assert json.loads(start.getresponse().read())["status"] == "RUNNING"
+            yield
+            assert server.timeout == 2
+            now = 1.8
+            report = queue("/api/backtest", backtest_config())
+            now = 1.9
+            if stop:
+                pending = queue("/api/control", {"action": "stop"})
+            handle()
+            response = report.getresponse()
+            assert response.status == 503
+            assert json.loads(response.read()) == {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
+            yield
+            # The next dispatch crosses t=2. A cold import in the previous
+            # dispatch would already have triggered the opening BUY.
+            now = 2.1
+            if stop:
+                handle()
+                assert json.loads(pending.getresponse().read())["stop_reason"] == "STOP"
+            yield
+            state = server.engine.state()
+            if stop:
+                assert state["status"] == "STOPPED" and state["first_frame"] is None
+                assert state["orders"] == state["fills"] == state["quotes"] == []
+                assert state["accounts"] == before["accounts"]
+            else:
+                assert state["first_frame"]["action"] == "BUY"
+                assert len(state["orders"]) == len(state["fills"]) == 1
+            assert loads == []
+            raise Finished
+
+        script = requests()
+        monkeypatch.setattr(server, "handle_request", lambda: next(script))
+        with pytest.raises(Finished):
+            cli.main()
+
+
+def test_http_offline_backtest_retry_after_pause(tmp_path, monkeypatch):
+    from backend.backtest import offline
+    from test_demo import desk
+
+    config = backtest_config()
+    with desk(tmp_path) as (demo, request):
+        command = dict(action="start", config=demo.state()["config"])
+        code, running = request("POST", "/api/control", command)
+        assert code == 200 and running["status"] == "RUNNING"
+        with monkeypatch.context() as guard:
+            guard.setattr(offline, "run", lambda _: pytest.fail("started backtest while running"))
+            assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
+            assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+            assert demo.state() == running
+        code, paused = request("POST", "/api/control", {"action": "pause"})
+        assert code == 200 and paused["status"] == "PAUSED"
+        code, report = request("POST", "/api/backtest", config)
+        assert code == 200 and [row["net_minor"] for row in report["metrics"]] == [1760, 7800]
+        assert demo.state() == paused
+
+
 def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
     from importlib.metadata import PackageNotFoundError
 
@@ -461,7 +563,7 @@ def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
     def missing(name):
         raise PackageNotFoundError(name)
 
-    config = {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
+    config = backtest_config()
     with desk(tmp_path) as (demo, request):
         before = demo.state()
         assert request("POST", "/api/backtest", config)[0] == 200
@@ -471,10 +573,37 @@ def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
         assert request("GET", "/api/state") == (200, before)
 
 
+@pytest.mark.parametrize("stage", ["DataFrame", "Strategy", "Backtest"])
+@pytest.mark.parametrize("error", [ImportError, ValueError])
+def test_http_offline_backtest_second_market_construction(tmp_path, monkeypatch, stage, error):
+    from unittest.mock import Mock
+
+    from backend.backtest import event_engine, micro
+    from test_demo import desk
+
+    bt, pd = event_engine._dependencies()
+    # Patch only the adapter's second pair of factories, never pandas within bt.
+    second_bt, second_pd = Mock(wraps=bt), Mock(wraps=pd)
+    factory = getattr(second_pd if stage == "DataFrame" else second_bt, stage)
+    factory.side_effect = error("second market")
+    load = Mock(side_effect=[(bt, pd), (second_bt, second_pd)])
+    monkeypatch.setattr(event_engine, "_dependencies", load)
+    monkeypatch.setattr(micro, "replay", lambda *a, **kw: pytest.fail("legacy fallback"))
+    config = backtest_config()
+    with desk(tmp_path) as (demo, request):
+        before = demo.state()
+        assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+        factory.assert_called_once()
+        config["HK-S"]["qty"] = 101
+        assert request("POST", "/api/backtest", config) == (400, {"error": "INVALID_BACKTEST"})
+        assert load.call_count == 2
+        assert demo.state() == before
+
+
 def test_http_offline_backtest_isolated(tmp_path):
     path = tmp_path / "separate.sqlite3"
     endpoint = "/api/backtest"
-    config = {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
+    config = backtest_config()
     with service(path, "new"), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as observer:
         before = exchange()
         assert before["status"] == "PAUSED"

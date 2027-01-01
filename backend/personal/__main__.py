@@ -107,9 +107,14 @@ class Desk(BaseHTTPRequestHandler):
                 return self._send(400, {})
             command = json.loads(raw.decode(), object_pairs_hook=unique)
             if backtest:
-                from backend.backtest.offline import BacktestUnavailable, run
+                from backend.backtest.offline import BacktestUnavailable, run, validate_config
 
                 try:
+                    # Controls share this thread. Don't let a cold engine import
+                    # hold a queued STOP past the next trading deadline.
+                    if self.server.engine.state()["status"] == "RUNNING":
+                        validate_config(command)  # malformed requests still get 400
+                        return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
                     result = run(command)
                 except BacktestUnavailable:
                     return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})

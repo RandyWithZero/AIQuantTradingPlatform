@@ -6,7 +6,8 @@ from .event_engine import BacktestUnavailable, simulate
 from .micro import MARKETS, STRATEGY, sample, validate_strategy
 
 
-def _settings(config):
+def validate_config(config):
+    """Check both markets without loading the backtest engine."""
     if type(config) is not dict or config.keys() != MARKETS.keys():
         raise ValueError("INVALID_BACKTEST_CONFIG")
     settings = {}
@@ -45,7 +46,7 @@ def _metrics(route, result):
 
 def run(config):
     """Validate both markets before replay. Only the fixed tapes supply prices."""
-    settings = _settings(config)
+    settings = validate_config(config)
     metrics = [_metrics(route, simulate(route, sample(route), **params))
                for route, params in settings.items()]
     return dict(mode="BACKTEST", config=settings, metrics=metrics)

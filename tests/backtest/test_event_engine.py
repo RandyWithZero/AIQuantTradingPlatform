@@ -53,6 +53,23 @@ def test_threshold_prefixes_and_rejections(route):
         assert all((p.cash, p.shares) == (micro.INITIAL, 0) for p in trial.points)
 
 
+@pytest.mark.parametrize("route,qty,mid", [("US-S", 100, 9998), ("HK-S", 1000, 990)])
+def test_buy_needs_cash_for_fee_as_well_as_principal(route, qty, mid):
+    tape = list(micro.sample(route))
+    tick = micro.MARKETS[route].tick
+    tape[2] = replace(tape[2], price=mid)
+    assert (mid + 2 * tick) * qty == micro.INITIAL
+    rejected = compare(route, tape, qty=qty)
+    assert rejected.points[2].reason == "CASH" and not rejected.trades
+    assert all((p.cash, p.shares) == (micro.INITIAL, 0) for p in rejected.points)
+    assert offline._metrics(route, rejected)["fees_minor"] == 0
+
+    # One tick lower covers the fee exactly in USD, with HKD 49 left in HK.
+    tape[2] = replace(tape[2], price=mid - tick)
+    bought = compare(route, tape, qty=qty).trades[0]
+    assert (bought.shares, bought.fee, bought.cash) == (qty, 100, qty * tick - 100)
+
+
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
 @pytest.mark.parametrize("i", [2, 4])
 def test_only_one_opportunity(route, i):

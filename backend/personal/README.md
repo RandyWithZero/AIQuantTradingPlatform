@@ -136,7 +136,7 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
 
 ## 独立离线回测
 
-同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，直接返回 `mode="BACKTEST"`、原配置和分币指标。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计。模拟退出仅复用撮合计算，不采用回测订单。回测请求不暂停正在运行的模拟器。
+同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，成功返回 `mode="BACKTEST"`、原配置和分币指标。服务端在 `RUNNING` 时对有效请求直接返回 503 `BACKTEST_ENGINE_UNAVAILABLE`，避免冷加载回测依赖阻塞急停。坏参仍为 400。回测请求不会暂停模拟器，确认暂停后可手动重试。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计。模拟退出仅复用撮合计算，不采用回测订单。
 
 `test_http_offline_backtest_isolated` 在暂停状态分别核两市盈利、美股闭合亏损与港股无闭合样本。回测与控制的请求体互换均应拒绝。用独立只读连接的 `PRAGMA data_version` 与前后 HTTP 快照核此窗口无账户提交。读证只覆盖提交变化，代码中的调用边界另作静审。
 
