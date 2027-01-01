@@ -269,30 +269,34 @@ Before submission, a mismatch leaves the exit ID unused. Refresh never submits a
 
 **Emergency stop** requires a current snapshot that passes the other checks and explicitly allows `stop`. The button is disabled in `REVIEW` or `STOPPED` and while a stop request is in flight. A pending sale alone does not block an emergency stop.
 
-下列为获准后在 `apps/web` 的独立入口。浏览器两案分别用新库启动同版完整服务，沿用上文隔离条件。首帧买入后必须在第二帧前暂停，错过即停，不重试。先检查超量禁提交，再收紧单笔限额，整仓卖出预期被拒，双语核拒因及账不变。之后美股卖 4、6 股，港股各卖 100 股。首卖后分别余 6、100 股，已实现 −0.68 USD、28.50 HKD。最终各币费用 3.00、已实现 −3.00、完整平仓一次、胜率 0.00%。以上仅为合成预期。
+下列为获准后在 `apps/web` 的独立入口。每条浏览器路径分别用新库启动同版完整服务，沿用上文隔离条件。首帧自动模拟买入后必须在第二帧前暂停，错过即停，不重试。先检查超量禁提交，再收紧单笔限额，整仓卖出预期被拒，双语核拒因及账不变。之后美股卖 4、6 股，港股各卖 100 股。首卖后分别余 6、100 股，已实现 −0.68 USD、28.50 HKD。最终各币费用 3.00、已实现 −3.00、完整平仓一次、胜率 0.00%。以上仅为合成预期。
 
 ```sh
 node --test personal/state.test.mjs
 node personal/browser.mjs US-S EXIT
+node personal/browser.mjs HK-S EXIT --base
 node personal/browser.mjs HK-S EXIT
 ```
+
+浏览器启动前按参数选定路径。仅港股首段可加一次 `--base`，误参即停。基础路径适用于无 `bt` 的环境，跳过带入和回测，任何回测请求均拦截并判失败。美股沿用原零回测入口。两条港股路径均先确认 200 股、0 基点的暂停配置，再沿用原启动计时。港股控制请求依次为 `configure → start → pause → configure → exit → exit → exit`，美股省去首次 `configure`。
 
 两市 `EXIT` 预期各三笔现金变动，按买入、首次减仓、清仓顺序，美分为 −10100、+3972、+5828，港分为 −400100、+202900、+196900。各自清仓后本币总现金为 999700 分，另一币不变。320 像素宽下换语复核三行的列名、方向、金额和币种。
 
 仅 `HK-S EXIT` 在首次配置确收后、启动计时前增加一次原服务回测。模拟仍暂停，美股回测输入保留 1 股、102 基点。点击「带入已确认参数」将港股从 100 股、83 基点改为实收配置的 200 股、0 基点。此步只允许原定状态轮询。另点「运行回测」才允许一次 `POST /api/backtest`，核两市请求、配置回显及中英结果。港股预期净收益 158.00 HKD、收益率 1.58%、费用 2.00 HKD、最大回撤 0.31%、平仓一笔、胜率 100.00%。美股预期零笔，胜率留空。
 
-带入后和回测换语后各取下一次自然轮询的完整快照，与首次配置回执逐项核对。随后仍从新的暂停态轮询开始计时，原控制序列不变。独立 `BACKTEST` 仍仅向服务提交三次普通回测、零控制请求。
+完整路径要求真实回测返回 HTTP 200 并通过结果核对。503 或其他失败即停，不自动降级，基础路径不能替代完整验收。带入后和回测换语后各取下一次自然轮询的完整快照，与首次配置回执逐项核对。随后仍从新的暂停态轮询开始计时，原控制序列不变。独立 `BACKTEST` 仍仅向服务提交三次普通回测、零控制请求。
 
-两案启动前检查可切换市场。首条行情锁市，即使开仓被拒也不能换市。仅有成交时才以最近确认的止损基点数为上限，清仓后仍生效。暂停后尝试填 501，预期双语提示上限 500，保留草稿且不发控制请求，急停仍可用。改限额时美股保持 500，港股收紧至 400，按原流程减仓。清仓后再试上限加一，仍须拦截。控制器用例另核仅报价无成交、确认后旧草稿及服务端拒绝清屏。
+各路径启动前检查可切换市场。首条行情锁市，即使开仓被拒也不能换市。仅有成交时才以最近确认的止损基点数为上限，清仓后仍生效。暂停后尝试填 501，预期双语提示上限 500，保留草稿且不发控制请求，急停仍可用。改限额时美股保持 500，港股收紧至 400，按原流程减仓。清仓后再试上限加一，仍须拦截。控制器用例另核仅报价无成交、确认后旧草稿及服务端拒绝清屏。
 
 ### 清仓后首次重开原库
 
-本段、上述 EXIT 及构建均 **NOT RUN**，须另获同版实页授权并满足前述隔离条件。每市独立执行一行的两段，命令在 `/src/apps/web` 下使用已核 `CHROME_PATH`。第一段即上文原 EXIT，不重复执行。
+本段、上述 EXIT 及构建均 **NOT RUN**，须另获同版实页授权并满足前述隔离条件。按获准路径选同一行的两段，命令在 `/src/apps/web` 下使用已核 `CHROME_PATH`。第一段即上文对应的 EXIT，不重复执行。港股两条路径各用各自的原库和摘要，重开均只读、零回测、零控制请求。
 
 |市场|空目录新建并就绪后|验明原库并首次重开就绪后|
 |---|---|---|
 |美股| `node personal/browser.mjs US-S EXIT` | `node personal/browser.mjs US-S EXIT_REOPEN "$US_EXIT_DIGEST"` |
-|港股| `node personal/browser.mjs HK-S EXIT` | `node personal/browser.mjs HK-S EXIT_REOPEN "$HK_EXIT_DIGEST"` |
+|港股基础| `node personal/browser.mjs HK-S EXIT --base` | `node personal/browser.mjs HK-S EXIT_REOPEN "$HK_BASE_EXIT_DIGEST"` |
+|港股完整| `node personal/browser.mjs HK-S EXIT` | `node personal/browser.mjs HK-S EXIT_REOPEN "$HK_EXIT_DIGEST"` |
 
 1. 按上文从 `/src` 执行 `sh ops/personal/offline.sh start-new`。第一段取最后一次卖出 POST 的实收清仓快照，核下一次自然轮询完整一致。将成功末行最后一项（两个 SHA-256 以英文句点相连）原样保存到本市变量，保留原输出。
 2. 由获准流程结束服务，确认原进程退出、目录持续独占并验明同市原库 `/work/demo.sqlite3`。从 `/src` 执行一次 `sh ops/personal/offline.sh start-existing`，就绪后执行第二段。摘要缺失、原库不符或任一步失败即停，保全原件，不换库、不补跑。

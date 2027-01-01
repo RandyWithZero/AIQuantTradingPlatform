@@ -23,10 +23,11 @@ const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
 const replay = route === 'US_OPTIONS' || route === 'HK_OPTIONS'
 const strategy = reason === 'STRATEGY_REPLAY'
 const shots = ['BROKER_REPORTS','NAVIGATION'].includes(route) && reason === '--screenshots' ? argument : null
-const reopen = reports || navigation || strategy ? undefined : argument
 const exiting = reason === 'EXIT'
 const exitReopen = reason === 'EXIT_REOPEN'
 const hkExit = exiting && route === 'HK-S'
+const baseExit = hkExit && argument === '--base'
+const reopen = reports || navigation || strategy || exiting ? undefined : argument
 const buyLimit = reason === 'BUY_LIMIT'
 const hold = reason === 'HOLD' || reason === 'HOLD_ONLY'
 const delayed = reason === 'DELAYED_REOPEN'
@@ -38,13 +39,16 @@ else if (saveConflict) {
 } else if (strategy) {
   assert.equal(process.argv.length,5)
   assert.ok(['US-S','HK-S'].includes(route) && ['FILLED','HOLD','HOLD_ONLY','REJECTED'].includes(argument))
+} else if (exiting) {
+  assert.ok(['US-S','HK-S'].includes(route))
+  assert.equal(process.argv.length,baseExit ? 5 : 4,'Expected US-S EXIT or HK-S EXIT [--base]')
 } else if (exitReopen) {
   assert.ok(['US-S','HK-S'].includes(route))
   assert.equal(process.argv.length,5)
   assert.match(reopen,/^[a-f0-9]{64}\.[a-f0-9]{64}$/)
 } else {
-  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','EXIT','BUY_LIMIT','HOLD','HOLD_ONLY','DELAYED_REOPEN'].includes(reason))
-  if (exiting || buyLimit || hold || delayed) assert.equal(process.argv.length,4)
+  assert.ok(['US-S','HK-S'].includes(route) && ['STOP','STOP_LOSS','BUY_LIMIT','HOLD','HOLD_ONLY','DELAYED_REOPEN'].includes(reason))
+  if (buyLimit || hold || delayed) assert.equal(process.argv.length,4)
   assert.ok(process.argv.length === 4 || (process.argv.length === 5 && /^[a-f0-9]{64}$/.test(reopen)))
 }
 assert.ok(process.env.CHROME_PATH)
@@ -701,6 +705,11 @@ async function exercise(page) {
     const {installReportCases} = await import('./broker-reports.synthetic.mjs')
     exerciseSynthetic = await installReportCases(page,origin)
   }
+  if (baseExit) await page.route('**/api/backtest*',async intercepted => {
+    faults.push('unexpected backtest on HK-S EXIT --base')
+    await intercepted.abort()
+    await page.close()
+  })
   let closingFault
   if (exitReopen) await page.route('**/*',intercepted => {
     if (closingFault && isStateRead(intercepted.request())) return intercepted.fulfill({json:closingFault})
@@ -855,7 +864,12 @@ async function exercise(page) {
       data = await press('应用配置')
     }
     assert.deepEqual([data.config.route,data.config.qty,data.config.stop_loss_bps],[route,qty,500])
-    if (hkExit) {
+    if (baseExit) {
+      assert.deepEqual([data.status,data.config.min_move_bps],['PAUSED',0])
+      assert.equal(hkRuns,0)
+      assert.deepEqual(writes,['configure'])
+      assert.deepEqual(faults,[])
+    } else if (hkExit) {
       // Sample a fresh scheduled GET after each step, outside the EXIT timing window.
       await exerciseConfirmedHK(page,origin,data,async expectedRuns => {
         await checkPausedPoll(data)
@@ -904,7 +918,7 @@ async function exercise(page) {
       const digest = checkFlat(flat)
       await checkNextSnapshot(flat)
       await page.close()
-      if (hkExit) assert.equal(hkRuns,1)
+      if (hkExit) assert.equal(hkRuns,baseExit ? 0 : 1)
       assert.deepEqual(writes,[...(us ? [] : ['configure']),'start','pause','configure','exit','exit','exit'])
       assert.deepEqual(faults,[])
       return digest
@@ -957,6 +971,6 @@ else if (saveConflict) console.log('SAVE_CONFLICT',reason,'· lower cap preserve
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
 else if (buyLimit) console.log(route,'BUY_LIMIT · 1 rejection, no fills')
 else if (hold) console.log(route,reason,'· no orders or fills')
-else if (exiting) console.log(route,'EXIT · 2 sales',digest)
+else if (exiting) console.log(route,baseExit ? 'EXIT --base · 2 sales' : 'EXIT · 2 sales',digest)
 else if (exitReopen) console.log(route,'EXIT_REOPEN · PAUSED, 1 reconciliation, no writes')
 else console.log(route,reason,reopen ? 'reopened' : 'stopped',digest)
