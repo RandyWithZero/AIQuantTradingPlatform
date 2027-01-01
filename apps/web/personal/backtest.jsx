@@ -3,7 +3,7 @@ import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
 import {BacktestEngineUnavailable,markets,runBacktest,validInputs} from './backtest.mjs'
 
-export function Backtest({t,source,busy}) {
+export function Backtest({t,source,busy,running}) {
   const [config,setConfig] = useState({
     'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0},
   })
@@ -36,9 +36,10 @@ export function Backtest({t,source,busy}) {
         value={String(value)} onChange={change}/>
     </div>
   }
+  const canRun = !running && validInputs(config)
   async function submit(event) {
     event.preventDefault()
-    if (!validInputs(config) || active.current) return
+    if (!canRun || active.current) return
     const request = new AbortController()
     active.current = request
     setResult({pending:true})
@@ -79,11 +80,13 @@ export function Backtest({t,source,busy}) {
               {field(id,'min_move_bps',t('threshold'),0,10000,1)}
             </fieldset>
           })}
-          <button type="submit" className="primary" disabled={!validInputs(config)}>
+          <button type="submit" className="primary" disabled={!canRun}
+            aria-describedby={running ? 'backtest-pause' : undefined}>
             {result?.pending ? t('testing') : t('runBacktest')}
           </button>
         </fieldset>
       </form>
+      {running && <p id="backtest-pause" role="status">{t('backtestPause')}</p>}
       {result?.failed && <p role="alert">{result.engineUnavailable ? t('backtestEngineError') : t('backtestError')}</p>}
       {result?.rows && <>
         <Grid label={title} rows={result.rows} headers={[t('market'),t('currency'),

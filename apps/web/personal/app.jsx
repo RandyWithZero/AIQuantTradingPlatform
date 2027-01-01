@@ -206,7 +206,7 @@ const desk = controller(request,snapshot => {
   const key = JSON.stringify(snapshot.data?.config)
   flushSync(() => root.render(<Desk>{t => <>
     <Workspace key={key} {...snapshot} t={t} source={source}/>
-    {snapshot.data && <Backtest t={t} source={source} busy={snapshot.busy}/>}
+    {snapshot.data && <Backtest t={t} source={source} busy={snapshot.busy} running={snapshot.data.status === 'RUNNING'}/>}
     {snapshot.data && <BrokerReports t={t}/>}
     {snapshot.data && <OptionReplay t={t}/>}
   </>}</Desk>))

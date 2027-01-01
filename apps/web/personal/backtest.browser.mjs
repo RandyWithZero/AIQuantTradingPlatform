@@ -245,9 +245,63 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   const status = page.locator('.state strong')
   sample = {...initial,status:'RUNNING',allowed_actions:['pause','stop']}
   await status.filter({hasText:'SIMULATOR / A · Running'}).waitFor()
-  await checkRows('en',one,hk)
-  await run(1,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
+  const pauseHint = panel.locator('#backtest-pause')
   const alert = panel.getByRole('alert')
+  async function checkNoSubmission() {
+    // Only the two real backtests and one saved replay, plus scheduled polls.
+    assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),3)
+    assert.equal(await alert.count(),0)
+    await checkLocal()
+  }
+  for (const lang of ['en','zh-CN','en']) {
+    if (await page.locator('html').getAttribute('lang') !== lang) await language(lang)
+    const en = lang === 'en'
+    assert.equal(await status.textContent(),en ? 'SIMULATOR / A · Running' : 'SIMULATOR / A · 自动运行中')
+    assert.ok(await submit.isDisabled())
+    assert.equal(await submit.getAttribute('aria-describedby'),'backtest-pause')
+    assert.ok(await pauseHint.isVisible())
+    assert.equal(await pauseHint.textContent(),en ?
+      'The simulation is running. Pause it manually, wait for “Paused”, then select “Run backtest”.' :
+      '模拟正在运行，请先手动暂停。确认状态为“已暂停”后，再点击“运行回测”。')
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
+    assert.ok(await page.locator('button.stop').isVisible())
+    assert.ok(await page.locator('button.stop').isEnabled())
+    // Hit the disabled button without waiting for it to become enabled.
+    const point = await submit.evaluate(button => {
+      button.scrollIntoView({block:'center'})
+      const rect = button.getBoundingClientRect()
+      const x = rect.left + rect.width/2, y = rect.top + rect.height/2
+      return {x,y,hit:document.elementFromPoint(x,y) === button}
+    })
+    assert.ok(point.hit)
+    await page.mouse.click(point.x,point.y)
+    await checkNoSubmission()
+    assert.ok(await fields.first().isEditable())
+    await fields.first().press('Enter')
+    await checkNoSubmission()
+    // A disabled default button can suppress Enter before React sees submit.
+    assert.ok(await panel.locator('form').evaluate(form => {
+      let submitted = false
+      form.addEventListener('submit',() => { submitted = true },{once:true})
+      form.requestSubmit()
+      return submitted
+    }))
+    await checkNoSubmission()
+    assert.deepEqual(await inputs(),['1','0','100','0'])
+    await checkRows(lang,one,hk)
+    await checkReplay(replay,saved,en)
+  }
+  // A real paused poll releases the guard without sending anything itself.
+  sample = null
+  await checkPausedPoll(initial)
+  await status.filter({hasText:'SIMULATOR / A · Paused'}).waitFor()
+  assert.equal(await pauseHint.count(),0)
+  assert.equal(await submit.getAttribute('aria-describedby'),null)
+  assert.ok(await submit.isEnabled())
+  assert.deepEqual(await inputs(),['1','0','100','0'])
+  await checkRows('en',one,hk)
+  await checkNoSubmission()
+  await run(1,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
   await alert.waitFor()
   async function checkFailure(en) {
     assert.ok(await alert.isVisible())
@@ -265,11 +319,9 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   }
   await checkFailure(true)
   await language('zh-CN')
-  assert.equal(await status.textContent(),'SIMULATOR / A · 自动运行中')
+  assert.equal(await status.textContent(),'SIMULATOR / A · 已暂停')
   await checkFailure(false)
-  sample = null
   await checkPausedPoll(initial)
-  await status.filter({hasText:'SIMULATOR / A · 已暂停'}).waitFor()
   await checkFailure(false)
   await language('en')
   await checkFailure(true)
