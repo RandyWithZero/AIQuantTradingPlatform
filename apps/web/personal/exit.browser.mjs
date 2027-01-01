@@ -351,6 +351,61 @@ export async function exerciseExit(page,paused,press,writes) {
   assert.ok(await start.isEnabled())
   const viewport = page.viewportSize()
   await page.setViewportSize({width:320,height:viewport.height})
+  const beforeLookup = writes.slice()
+  async function orderRow(id,en) {
+    const table = page.getByRole('table',{name:en ? 'Orders and risk checks' : '订单与风控',exact:true})
+    const rows = table.locator('tbody tr')
+    // Read the rendered ID text itself, independently of the adjacent button's name and value.
+    const ids = await rows.evaluateAll(nodes => nodes.map(row => {
+      const cell = row.cells[0].querySelector('span')
+      const text = cell.firstChild
+      if (text?.nodeType !== Node.TEXT_NODE || !cell.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+        return null
+      const range = document.createRange()
+      range.selectNodeContents(text)
+      const box = range.getBoundingClientRect()
+      return box.width && box.height ? text.data : null
+    }))
+    assert.equal(ids.length,4)
+    assert.equal(ids.filter(value => value === id).length,1,'Expected one visible order ID in the first column')
+    return rows.nth(ids.indexOf(id))
+  }
+  // The two sales can have the same size. Match by order ID even across language changes.
+  for (const i of [2,3,1]) {
+    const id = before.orders[i].order_id
+    const fill = before.fills.find(f => f.order_id === id)
+    assert.equal(!!fill,i !== 1)
+    const row = await orderRow(id,false)
+    const lookup = row.getByRole('button',{name:'查看成交 · 订单号 '+id,exact:true})
+    assert.equal(await lookup.count(),1,'View fills must belong to the displayed order')
+    await lookup.click()
+    assert.equal(await page.evaluate(() => document.activeElement.id),'fills-title')
+    for (const lang of ['en','zh-CN']) {
+      const en = lang === 'en'
+      await page.locator('button[lang="'+lang+'"]').click()
+      const selected = await orderRow(id,en)
+      const panel = page.getByRole('region',{name:en ? 'Booked fills' : '已入账成交',exact:true})
+      assert.ok(await selected.getByRole('button',{name:(en ? 'View fills · Order ID ' : '查看成交 · 订单号 ')+id,
+        exact:true,pressed:true}).isVisible())
+      assert.equal(await panel.getByRole('status').innerText(),(en ? 'Showing fills for order ' : '仅显示此订单的成交 · ')+id)
+      if (fill) {
+        assert.equal(await panel.locator('tbody tr').count(),1)
+        assert.deepEqual((await panel.locator('td').allTextContents()).slice(0,2),[fill.execution_id,id])
+      } else {
+        assert.equal(await panel.locator('table').count(),0)
+        assert.ok(await panel.getByText(en ? 'No fills booked for this order yet.' :
+          '此订单暂无已入账成交。',{exact:true}).isVisible())
+      }
+      assert.ok(await panel.getByRole('button',{name:en ? 'Clear selection and show all fills' :
+        '清除选择，显示全部成交',exact:true}).isVisible())
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      assert.equal(await book.locator('dd').first().textContent(),'9997.00')
+      assert.ok(await stop.isEnabled())
+    }
+  }
+  await page.getByRole('button',{name:'清除选择，显示全部成交'}).click()
+  assert.equal(await page.locator('.show-fills[aria-pressed=true]').count(),0)
+  assert.deepEqual(writes,beforeLookup)
   for (const lang of ['en','zh-CN']) {
     await page.locator('button[lang="'+lang+'"]').click()
     await checkFillCash(page,before,lang === 'en',3)

@@ -313,6 +313,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     const input = sellQuantity(false)
     const ledgerWarning = page.locator('.state p[role=status]:not(#verify-run)')
     async function checkLedgerBaseline(en) {
+      assert.equal(await page.locator('.show-fills[aria-pressed=true],#fills-title + .sample-controls').count(),0)
       assert.equal(await ledgerWarning.count(),0)
       assert.equal(await verify.count(),0)
       assert.equal(await alert.count(),0)
@@ -338,6 +339,10 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       assert.deepEqual(faults,[])
     }
     async function checkMismatch(bad,zhText,enText) {
+      await page.getByRole('button',{name:'查看成交 · 订单号 nav-buy',exact:true}).press('Enter')
+      assert.equal(await page.locator('#fills-title + .sample-controls [role=status]').innerText(),'仅显示此订单的成交 · nav-buy')
+      assert.equal(await page.getByText('nav-fill',{exact:true}).count(),1)
+      await checkStop()
       // Keep the same discrepancy while revoking and restoring only stop permission.
       let en = false
       for (const authorized of [true,false,true]) {
@@ -356,6 +361,10 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       await checkLedgerBaseline(false)
     }
     await checkLedgerBaseline(false)
+    await page.getByRole('button',{name:'查看成交 · 订单号 nav-buy',exact:true}).click()
+    await page.getByRole('button',{name:'清除选择，显示全部成交',exact:true}).click()
+    await checkLedgerBaseline(false)
+    assert.equal(await page.evaluate(() => window.navReads.extra),0)
     const badFees = structuredClone(sample)
     assert.equal(badFees.fills[0].fee_minor,100)
     badFees.metrics[0].fees_minor = 101

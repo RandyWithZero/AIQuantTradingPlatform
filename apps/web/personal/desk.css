@@ -108,6 +108,8 @@ th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:any
 th { font-weight:500; color:var(--muted); background:#f5f8fa }
 td { font-family:var(--mono) }
 td span { display:block; max-width:26ch }
+.show-fills { width:auto; cursor:pointer; font:600 14px "Liberation Sans",sans-serif; color:var(--accent) }
+.show-fills:hover,.show-fills[aria-pressed=true] { background:var(--tint); border-color:var(--accent) }
 .metric-change { display:inline-block; padding:4px 7px; border-radius:5px; font-size:16px }
 .metric-change small { display:block; color:inherit; font:600 13px/1.4 "Liberation Sans",sans-serif }
 .metric-change[data-tone=gain] { color:var(--accent); background:var(--tint) }
