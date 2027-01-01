@@ -107,9 +107,12 @@ class Desk(BaseHTTPRequestHandler):
                 return self._send(400, {})
             command = json.loads(raw.decode(), object_pairs_hook=unique)
             if backtest:
-                from backend.backtest.offline import run
+                from backend.backtest.offline import BacktestUnavailable, run
 
-                result = run(command)
+                try:
+                    result = run(command)
+                except BacktestUnavailable:
+                    return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
             else:
                 result = self.server.engine.control(command)
         except ConfigChanged:

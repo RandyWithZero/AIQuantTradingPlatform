@@ -1,6 +1,6 @@
 ## 个人版离线股票回测
 
-Relay 可直接将独立的 JSON 请求体交给 `backend.backtest.offline.run(config)`，原样返回结果。建议同源 `POST /api/backtest`，由 Relay 接线，失败时捕获 `ValueError` 并返回 400。与 `/api/control`、模拟账户和模拟器完全分离。输入只含两市参数，无需读取当前账户或会话配置。
+同源 `POST /api/backtest` 将独立的 JSON 请求体交给 `backend.backtest.offline.run(config)`，原样返回结果。两市先一起校验，参数错误返回 400。仅普通版使用 bt，与 `/api/control`、已保存策略的 `GET /api/strategy-replay`、只读期权回放和模拟账户分离。输入只含两市参数。
 
 ```json
 {"US-S":{"qty":10,"min_move_bps":0},"HK-S":{"qty":100,"min_move_bps":0}}
@@ -21,6 +21,18 @@ Relay 可直接将独立的 JSON 请求体交给 `backend.backtest.offline.run(c
 
 按顺序展示两行，不换汇。金额为原币分，比例四舍六入、恰半取偶到整数基点。胜率只计已完成买入且已全部卖出的往返，扣除双边费用后严格盈利才算赢。无闭合样本返回 `closed_trades=0`、`win_rate_bps=null`，页面留空。阈值都改为 102 时两市均无交易，其他四项为真零。美股 1 股、阈值 0 时净亏 4 分，1 笔闭合、胜率为数值 0。
 
+### 引擎与离线依赖
+
+采用 [pmorissette/bt v1.4.1](https://github.com/pmorissette/bt/tree/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca)（[MIT](https://github.com/pmorissette/bt/blob/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca/LICENSE)，[PyPI](https://pypi.org/project/bt/1.4.1/) 要求 Python ≥3.9）。[Backtrader 1.9.78.123](https://pypi.org/project/backtrader/1.9.78.123/) 标明 GPLv3+，分类器到 Python 3.7，无法从本仓库确认分发兼容性。[vnpy_ctastrategy 1.5.1](https://pypi.org/pypi/vnpy_ctastrategy/1.5.1/json) 要求 vnpy ≥4.4，[vnpy 4.6](https://pypi.org/pypi/vnpy/4.6.0/json) 要求 Python ≥3.13，[4.4](https://pypi.org/pypi/vnpy/4.4.0/json) 带 PySide6 和 TA-Lib。bt 可直接接收内存行情，无需交易网关。项目许可不变。
+
+1. `event_engine.simulate` 按固定 UTC 可见时刻向每市独立的 [Backtest.run](https://github.com/pmorissette/bt/blob/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca/bt/backtest.py#L408-L452) 提供单列价格表。引擎逐行更新组合，调用 `Strategy.run → AlgoStack → on_event`。回调仅按 `book.now` 取本行及已见前一根线。缺价时仅为保持引擎内部持仓连续而沿用既往记账价，首行空仓占位为 0。该行不能决策或成交，对外权益为 NA。
+2. 报价仅消费一次待估量。通过时点及深度检查后，[Security.outlay / transact](https://github.com/pmorissette/bt/blob/24633de9cc1b1cf6d61195b43ab9a8ac3e484cca/bt/core.py#L1754-L1838) 分别计算资金需求和记账。引擎按全宽的一半计价，基础档全宽为四个最小跳动。价差和滑点只拆列，现金另扣佣金。对账取引擎实际现金、仓位、费用、价差和权益，分币或股数有小数、超出安全整数范围、核账不符或漏行即拒绝。用原 `_metrics` 计算展示指标，不取引擎的日频统计。
+3. 缺包、bt 或 ffn 版本不符、对账失败均整单返回 HTTP 503 `{"error":"BACKTEST_ENGINE_UNAVAILABLE"}`，不带旧值或单市结果。命令行非零退出。无旧引擎回退。页面应丢弃上次指标，清旧验收另列。
+
+[候选锁](requirements.txt) 对齐现有测试依赖的 CPython 3.12、Linux x86_64。摘要来自 PyPI 各版本 JSON 的 wheel 元数据，例如 [bt](https://pypi.org/pypi/bt/1.4.1/json) 和 [ffn](https://pypi.org/pypi/ffn/1.4.1/json)。尚未取件或验证解析。另批核来源、授权、传递依赖、原件完整性、逐件 SHA-256、离线索引和许可声明，由非制包方复核。仅用已审二进制轮子，不在启动时下载或安装。保留上游版权及许可。
+
+bt 导入时会加载绘图库，虽无绘图调用，仍须复核冷启动、临时缓存、字体发现及原生库成本。预置无界面 `MPLBACKEND=Agg` 和隔离的临时 `MPLCONFIGDIR`，勿指向账户目录。复核 [Pillow 13.0.0 的 ImageMath 通告](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)，本入口只接整数参数和固定行情，不读图像或调用 ImageMath。候选锁不代表风险已获豁免。
+
 ### 回放与复核
 
 固定使用 #34 `3fa86ac0` 的 `micro-129-v1` 合成分钟样本、种子 129，每市一日一只股票，初资各 1000000 原币分。沿用买入持有对照，不做训练、调参或样本外推断。两根连续闭合线涨幅严格超过阈值时目标为配置股数，否则为 0。只在下一指定报价估算一次，港股跨午休。每边价格已包含一档半价差和一档滑点，另计每笔 100 分。回撤沿用初资、末根闭合线、末笔报价三点的峰谷跌幅。估算卖出只更新本次内存回测，不发交易指令。
@@ -28,10 +40,15 @@ Relay 可直接将独立的 JSON 请求体交给 `backend.backtest.offline.run(c
 - USD 预期 10 股，买 10102 分、卖 10298 分，扣两笔费用后净 1760 分。权益低点 997880 分，回撤 21.2 基点。
 - HKD 预期 100 股，买 1010 分、卖 1090 分，扣两笔费用后净 7800 分。权益低点 998400 分，回撤 16 基点。
 
-仅在获准的指定断网隔离环境和独立监护下从仓库根目录执行。命令行仅输出 JSON，无数据库、网页或服务依赖。第二条命令同时对照零胜率与空胜率。
+默认档双边成交额除以初资，USD 换手 20.4%，HKD 换手 21%。成本倍数 0、1、2 的策略净额手算分别为 USD 2000、1760、1520 分和 HKD 10000、7800、5600 分。各一笔闭合。差分以 `micro.replay` 为独立参照，任一点输入依据、信号、拒绝原因、逐笔、现金、持仓、权益、换手、分币指标或截断及扰动前缀不同即失败。持有基准与成本倍数仅用于测试。
+
+以下均 **NOT RUN**。仅在本版获准、指定断网只读容器、双关及独立监护就绪后，从仓库根目录使用已核环境。先预置上述依赖。专项另需[原测试依赖](../../tests/data/requirements.txt)。命令行仅输出 JSON，无数据库、网页或服务依赖。第二条命令同时对照零胜率与空胜率。
 
 ```sh
 python -B -m backend.backtest.offline
 python -B -m backend.backtest.offline --us-qty 1 --hk-min-move-bps 102
-python -B -m pytest -q -p no:cacheprovider tests/backtest/test_offline.py
+python -B -m pytest -q -p no:cacheprovider tests/backtest/test_offline.py tests/backtest/test_event_engine.py
+python -B -m pytest -q -p no:cacheprovider tests/personal/test_http.py -k offline_backtest
 ```
+
+HTTP 专项自行启动回环服务，勿与工作台并行。带页面启动沿用[原入口](../../ops/personal/README.md)，获准后在独占空目录挂载的新案执行 `sh ops/personal/offline.sh start-new`，暂停态提交文首参数。回滚撤销本次代码提交及该版独立依赖，不改账户或库。

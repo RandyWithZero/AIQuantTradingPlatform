@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from backend.backtest import offline
+from backend.backtest import event_engine, offline
 from backend.backtest.micro import SAMPLE_SHA256, replay, sample
 
 
@@ -29,6 +29,8 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
     with monkeypatch.context() as guard:
         guard.setattr("sqlite3.connect", forbidden)
         guard.setattr("socket.socket.connect", forbidden)
+        # Permit the locked libraries to read their own package data on import.
+        event_engine._dependencies()
         guard.setattr("builtins.open", forbidden)
         result = offline.run(config)
     assert json.loads(json.dumps(result, allow_nan=False)) == expected

@@ -2,7 +2,8 @@
 
 from fractions import Fraction
 
-from .micro import MARKETS, STRATEGY, replay, sample, validate_strategy
+from .event_engine import BacktestUnavailable, simulate
+from .micro import MARKETS, STRATEGY, sample, validate_strategy
 
 
 def _settings(config):
@@ -45,7 +46,7 @@ def _metrics(route, result):
 def run(config):
     """Validate both markets before replay. Only the fixed tapes supply prices."""
     settings = _settings(config)
-    metrics = [_metrics(route, replay(route, sample(route), **params))
+    metrics = [_metrics(route, simulate(route, sample(route), **params))
                for route, params in settings.items()]
     return dict(mode="BACKTEST", config=settings, metrics=metrics)
 
@@ -60,7 +61,11 @@ if __name__ == "__main__":
     parser.add_argument("--us-min-move-bps", type=int, default=0)
     parser.add_argument("--hk-min-move-bps", type=int, default=0)
     args = parser.parse_args()
-    print(json.dumps(run({
-        "US-S": dict(qty=args.us_qty, min_move_bps=args.us_min_move_bps),
-        "HK-S": dict(qty=args.hk_qty, min_move_bps=args.hk_min_move_bps),
-    }), allow_nan=False))
+    try:
+        result = run({
+            "US-S": dict(qty=args.us_qty, min_move_bps=args.us_min_move_bps),
+            "HK-S": dict(qty=args.hk_qty, min_move_bps=args.hk_min_move_bps),
+        })
+    except BacktestUnavailable as exc:
+        raise SystemExit(str(exc)) from None
+    print(json.dumps(result, allow_nan=False))

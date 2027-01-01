@@ -1,0 +1,136 @@
+"""Compare the bt-driven portfolio to the frozen stock oracle, including every fill."""
+
+import sys
+from dataclasses import replace
+from datetime import timedelta
+
+import pytest
+
+from backend.backtest import event_engine, micro, offline
+
+
+def settings():
+    return {route: dict(qty=market.size, min_move_bps=0) for route, market in micro.MARKETS.items()}
+
+
+def compare(route, tape, **changes):
+    params = {**settings()[route], **changes}
+    reference = micro.replay(route, tape, **params)
+    actual = event_engine.simulate(route, tape, **params)
+    assert actual.trades == reference.trades
+    assert actual.points == reference.points
+    assert actual.turnover == reference.turnover
+    assert offline._metrics(route, actual) == offline._metrics(route, reference)
+    return actual
+
+
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+@pytest.mark.parametrize("cost", [0, 1, 2])
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_round_trip_and_hold(route, cost, benchmark):
+    tape = micro.sample(route)
+    result = compare(route, tape, cost=cost, benchmark=benchmark)
+    assert len(result.trades) == (1 if benchmark else 2)
+    assert result.trades[0].at == tape[2].available
+    assert result.trades[0].at - tape[1].available == timedelta(seconds=3601 if route == "HK-S" else 1)
+    assert all(type(n) is int for t in result.trades for n in
+               (t.shares, t.price, t.fee, t.spread, t.slippage, t.cash))
+
+
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+def test_threshold_prefixes_and_rejections(route):
+    tape = micro.sample(route)
+    ref = compare(route, tape, min_move_bps=101)
+    assert len(ref.trades) == 2
+    assert not compare(route, tape, min_move_bps=102).trades
+    for n in range(1, len(tape)):
+        for suffix in ((), tuple(replace(e, price=e.price * 2) for e in tape[n:])):
+            trial = compare(route, tape[:n] + suffix, min_move_bps=101)
+            assert trial.points[:n] == ref.points[:n]
+    for qty, reason in ((1000, "CASH"), (1100, "DEPTH")):
+        trial = compare(route, tape, qty=qty)
+        assert not trial.trades and trial.points[2].reason == reason
+        assert all((p.cash, p.shares) == (micro.INITIAL, 0) for p in trial.points)
+
+
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+@pytest.mark.parametrize("i", [2, 4])
+def test_only_one_opportunity(route, i):
+    tape = micro.sample(route)
+    q = tape[i]
+    for replacement, reason in (
+        ((), "MISSING"),
+        ((replace(q, depth=0),), "DEPTH"),
+        ((replace(q, available=q.available + timedelta(milliseconds=1)),), "NOT_VISIBLE"),
+        ((replace(q, source=tape[i - 1].available),), "WRONG_SLOT"),
+    ):
+        result = compare(route, tape[:i] + replacement + tape[i + 1:])
+        assert result.points[i].reason == reason
+        assert (result.points[i].equity is None) == (reason != "DEPTH")
+        assert len(result.trades) == (0 if i == 2 else 1)
+        assert offline._metrics(route, result)["win_rate_bps"] is None
+
+
+@pytest.mark.parametrize("route", ["US-S", "HK-S"])
+@pytest.mark.parametrize("price", [None, 0, 500])
+def test_terminal_distribution(route, price):
+    tape = list(micro.sample(route))
+    tape[3] = replace(tape[3], kind="D", price=price)
+    result = compare(route, tape)
+    assert len(result.points) == 4 and len(result.trades) == 1
+
+
+def test_offline_uses_two_real_bt_books(monkeypatch):
+    bt, _ = event_engine._dependencies()
+    original = bt.Backtest.run
+    books = []
+
+    def record(trial):
+        original(trial)
+        books.append(trial.strategy)
+
+    monkeypatch.setattr(bt.Backtest, "run", record)
+    monkeypatch.setattr(micro, "replay", lambda *a, **kw: pytest.fail("oracle in production"))
+    monkeypatch.setattr(micro, "estimate", lambda *a, **kw: pytest.fail("legacy execution"))
+    report = offline.run(settings())
+    assert len(books) == 2
+    for book, row, route, net in zip(books, report["metrics"], micro.MARKETS, (1760, 7800), strict=True):
+        tape = micro.sample(route)
+        assert list(book.cash.index[1:]) == [e.available for e in tape]
+        size = micro.MARKETS[route].size
+        assert list(book.children[route].positions.iloc[1:]) == [0, 0, size, size, 0]
+        assert list(book.fees.iloc[1:]) == [0, 0, 100, 0, 100]
+        assert book.capital == book.value == micro.INITIAL + net
+        assert row["net_minor"] == net
+
+
+@pytest.mark.parametrize("fault", ["commission", "skipped", "late-import"])
+def test_second_book_failure_rejects_entire_report(monkeypatch, fault):
+    bt, _ = event_engine._dependencies()
+    original = bt.Backtest.run
+
+    def disrupt(trial):
+        if "HK-S" in trial.data.columns:
+            if fault == "skipped":
+                return
+            if fault == "late-import":
+                raise ImportError("unavailable")
+            trial.strategy.set_commissions(lambda q, p: 101)
+        original(trial)
+
+    monkeypatch.setattr(bt.Backtest, "run", disrupt)
+    with pytest.raises(event_engine.BacktestUnavailable):
+        offline.run(settings())
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong-version"])
+def test_no_fallback(monkeypatch, fault):
+    monkeypatch.setattr(event_engine, "version", lambda name: "1.4.1" if fault == "missing" else "1.4.0")
+    if fault == "missing":
+        monkeypatch.setitem(sys.modules, "bt", None)
+    with pytest.raises(event_engine.BacktestUnavailable, match="BACKTEST_ENGINE_UNAVAILABLE"):
+        offline.run(settings())
+    bad = settings()
+    bad["HK-S"]["qty"] = 101
+    with pytest.raises(ValueError, match="INVALID_BACKTEST_CONFIG"):
+        offline.run(bad)

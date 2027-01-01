@@ -452,6 +452,25 @@ def test_http_broker_reports_isolated(tmp_path):
         assert data_version(observer) == version
 
 
+def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+
+    from backend.backtest import event_engine
+    from test_demo import desk
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    config = {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
+    with desk(tmp_path) as (demo, request):
+        before = demo.state()
+        assert request("POST", "/api/backtest", config)[0] == 200
+        monkeypatch.setattr(event_engine, "version", missing)
+        assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+        assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
+        assert request("GET", "/api/state") == (200, before)
+
+
 def test_http_offline_backtest_isolated(tmp_path):
     path = tmp_path / "separate.sqlite3"
     endpoint = "/api/backtest"
