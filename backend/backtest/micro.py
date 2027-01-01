@@ -108,11 +108,15 @@ class Replay:
         return Decimal(sum(abs(t.shares) * t.price for t in self.trades)) / self.initial
 
     @property
+    def drawdown_points(self):
+        """Timed observations after initial capital on the fixed drawdown grid."""
+        return self.points[-2:]
+
+    @property
     def drawdown(self):
-        # Planned grid: initial value, last closed bar, terminal quote.
         peak = self.initial
         worst = Decimal(0)
-        for p in self.points[-2:]:
+        for p in self.drawdown_points:
             if p.equity is None:
                 return None
             peak = max(peak, p.equity)

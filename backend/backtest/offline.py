@@ -41,6 +41,10 @@ def _buy_outcome(points):
     return outcome
 
 
+def _utc_ms(at):
+    return at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _metrics(route, result):
     # Count flat-to-flat cycles from actual estimates only. A target of zero,
     # a mark or an unresolved position is never a completed round trip.
@@ -49,7 +53,7 @@ def _metrics(route, result):
     for trade in result.trades:
         trades.append(dict(
             side="BUY" if trade.shares > 0 else "SELL", qty=abs(trade.shares),
-            at=trade.at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            at=_utc_ms(trade.at),
             price_minor=trade.price, fee_minor=trade.fee,
         ))
         shares += trade.shares
@@ -67,6 +71,7 @@ def _metrics(route, result):
         buy_outcome=_buy_outcome(result.points),
         net_minor=net, fees_minor=fees,
         return_bps=None if net is None else round(Fraction(net * 10_000, result.initial)),
+        drawdown_points=[dict(at=_utc_ms(p.at), equity_minor=p.equity) for p in result.drawdown_points],
         max_drawdown_bps=None if drawdown is None else round(drawdown * 10_000),
         closed_trades=closed,
         win_rate_bps=round(Fraction(wins * 10_000, closed)) if closed else None,

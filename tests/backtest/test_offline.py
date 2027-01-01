@@ -26,11 +26,19 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
                  dict(side="BUY", qty=10, at="2026-03-06T14:32:01.002Z", price_minor=10102, fee_minor=100),
                  dict(side="SELL", qty=10, at="2026-03-06T14:33:01.002Z", price_minor=10298, fee_minor=100),
              ],
+             drawdown_points=[
+                 dict(at="2026-03-06T14:33:00.002Z", equity_minor=997880),
+                 dict(at="2026-03-06T14:33:01.002Z", equity_minor=1001760),
+             ],
              return_bps=18, fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
         dict(strategy="trend-2-v1", route="HK-S", currency="HKD", buy_outcome="FILLED", net_minor=7800,
              initial_minor=1000000, trades=[
                  dict(side="BUY", qty=100, at="2026-01-05T05:00:01.002Z", price_minor=1010, fee_minor=100),
                  dict(side="SELL", qty=100, at="2026-01-05T05:01:01.002Z", price_minor=1090, fee_minor=100),
+             ],
+             drawdown_points=[
+                 dict(at="2026-01-05T05:01:00.002Z", equity_minor=998400),
+                 dict(at="2026-01-05T05:01:01.002Z", equity_minor=1007800),
              ],
              return_bps=78, fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
     ])
@@ -45,6 +53,7 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
     for row in result["metrics"]:
         buy, sell = row["trades"]
         assert type(row["initial_minor"]) is int
+        assert all(type(p["equity_minor"]) is int for p in row["drawdown_points"])
         assert all(type(t[k]) is int for t in row["trades"] for k in ("qty", "price_minor", "fee_minor"))
         assert buy["fee_minor"] + sell["fee_minor"] == row["fees_minor"]
         assert (sell["price_minor"] - buy["price_minor"]) * buy["qty"] - row["fees_minor"] == row["net_minor"]
@@ -85,6 +94,7 @@ def test_no_entry_has_zero_cost_and_no_win_sample(route, outcome, config):
     row = rows.pop(route)
     assert row["buy_outcome"] == outcome
     assert row["initial_minor"] == 1000000 and row["trades"] == []
+    assert [p["equity_minor"] for p in row["drawdown_points"]] == [1000000, 1000000]
     assert row["win_rate_bps"] is None and row["closed_trades"] == 0
     assert row["net_minor"] == row["return_bps"] == row["fees_minor"] == row["max_drawdown_bps"] == 0
     other, = rows.values()
@@ -105,6 +115,10 @@ def test_open_gain_and_unfilled_exit_are_not_wins(route):
     late = replace(events[-1], available=events[-1].available + timedelta(milliseconds=1))
     row = offline._metrics(route, replay(route, (*events[:-1], late)))
     assert row["net_minor"] is row["return_bps"] is row["max_drawdown_bps"] is None
+    bar, quote = row["drawdown_points"]
+    assert bar["equity_minor"] == (997880 if route == "US-S" else 998400)
+    assert quote == dict(at="2026-03-06T14:33:01.002Z" if route == "US-S" else "2026-01-05T05:01:01.002Z",
+                         equity_minor=None)
     assert row["fees_minor"] == 100 and row["win_rate_bps"] is None
 
 

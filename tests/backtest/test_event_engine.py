@@ -98,12 +98,31 @@ def test_only_one_opportunity(route, i):
         assert row["buy_outcome"] == (reason if i == 2 else "FILLED")
         if i == 2:
             assert row["trades"] == []
+            # A missing buy quote is outside the three-point drawdown grid.
+            assert row["max_drawdown_bps"] == 0
         else:
+            assert (row["drawdown_points"][-1]["equity_minor"] is None) == (reason != "DEPTH")
+            assert (row["max_drawdown_bps"] is None) == (reason != "DEPTH")
             buy, = row["trades"]
             assert buy == dict(side="BUY", qty=micro.MARKETS[route].size,
                                at=tape[2].available.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                                price_minor=10102 if route == "US-S" else 1010, fee_minor=100)
             assert row["closed_trades"] == 0 and row["fees_minor"] == 100
+
+
+@pytest.mark.parametrize("route,bar_at,net", [
+    ("US-S", "2026-03-06T14:33:00.002Z", 1880),
+    ("HK-S", "2026-01-05T05:01:00.002Z", 8900),
+])
+def test_missing_last_bar_preserves_terminal_mark(route, bar_at, net):
+    tape = micro.sample(route)
+    result = compare(route, tape[:3] + tape[4:])
+    row = offline._metrics(route, result)
+    bar, quote = row["drawdown_points"]
+    assert bar == dict(at=bar_at, equity_minor=None)
+    assert result.drawdown is row["max_drawdown_bps"] is None
+    assert quote["equity_minor"] == micro.INITIAL + net
+    assert row["net_minor"] == net
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
@@ -138,6 +157,9 @@ def test_offline_uses_two_real_bt_books(monkeypatch):
         assert list(book.fees.iloc[1:]) == [0, 0, 100, 0, 100]
         assert book.capital == book.value == micro.INITIAL + net
         assert row["initial_minor"] == book.cash.iloc[0]
+        assert [p["equity_minor"] for p in row["drawdown_points"]] == [
+            p.equity for p in book.perm["points"][-2:]
+        ]
         assert [t["price_minor"] for t in row["trades"]] == [
             p.trade.price for p in book.perm["points"] if p.trade
         ]
