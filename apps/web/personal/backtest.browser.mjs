@@ -4,6 +4,10 @@ import {checkResult as checkReplay} from './strategy-replay.browser.mjs'
 const bought = {en:'Bought','zh-CN':'已买入'}
 const notTriggered = {en:'Buy not triggered','zh-CN':'未触发买入'}
 const empty = ['0.00','0.00%','0.00','0.00%','0','']
+const dependencyError = [
+  'A backtest dependency is unavailable. Neither market has a result. Check the offline dependency versions. Strategy replay is separate. The desk will not switch engines or start a replay automatically.',
+  '回测依赖不可用，本次两市均无回测结果。请核对离线依赖版本。策略回放是独立功能，工作台不会自动切换引擎或启动回放。',
+]
 
 // Same missing-bar case as test_missing_last_bar_preserves_terminal_mark.
 function withoutLastBar(first) {
@@ -228,6 +232,82 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
   await page.unroute('**/*',guard)
 }
 
+// Fresh BACKTEST page with no prior replay. Only the three static assets reach the service.
+export async function checkUnknownPause(page,origin,paused) {
+  const {panel,results,submit,language} = backtestPanel(page)
+  const assets = new Set(['/','/app.js','/app.css'].map(path => origin+path))
+  const faults = [], posts = []
+  let frame = {...paused,status:'RUNNING',allowed_actions:['pause','stop']}
+  let expected = null
+  let replayReads = 0
+  page.on('pageerror',error => faults.push(error.name))
+  page.on('request',r => {
+    if (r.method() === 'GET' && r.url() === origin+'/api/strategy-replay') replayReads++
+  })
+  await page.route('**/*',route => {
+    const request = route.request()
+    const url = request.url()
+    if (request.method() === 'GET') {
+      if (assets.delete(url)) return route.continue()
+      if (url === origin+'/api/state') return route.fulfill({json:frame})
+    }
+    if (request.method() === 'POST' && expected && url === origin+expected) {
+      expected = null
+      posts.push(request.postDataJSON())
+      if (url === origin+'/api/control') {
+        frame = paused
+        return route.abort('failed')
+      }
+      return route.fulfill({status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE',reason:'DEPENDENCY_UNAVAILABLE'}})
+    }
+    faults.push(request.method()+' '+url)
+    return route.abort()
+  })
+  await page.goto(origin)
+  const state = page.locator('.state')
+  const replay = page.locator('#strategy-replay')
+  await replay.locator('button').waitFor()
+  await page.evaluate(() => { window.navReads.armed = true })
+  expected = '/api/control'
+  await state.getByRole('button',{name:'暂停',exact:true}).click()
+  await state.getByText('暂停 · 结果未知，请先核对状态。',{exact:true}).waitFor()
+  await state.getByText('SIMULATOR / A · 已暂停',{exact:true}).waitFor()
+  assert.equal(await replay.count(),0)
+  assert.deepEqual(posts,[{action:'pause'}])
+  expected = '/api/backtest'
+  await submit.click()
+  const error = panel.getByRole('alert')
+  await error.waitFor()
+  for (const [i,lang] of ['zh-CN','en','zh-CN'].entries()) {
+    if (i) await language(lang)
+    if (i === 2) {
+      // Keep the guard active through a fresh scheduled read after the failure.
+      const poll = await page.waitForRequest(r => r.method() === 'GET' && r.url() === origin+'/api/state')
+      const response = await poll.response()
+      assert.equal(response?.status(),200)
+      assert.deepEqual(await response.json(),paused)
+      await state.locator('.actions button:first-child:enabled').waitFor()
+    }
+    const en = lang === 'en'
+    assert.equal(await state.locator('strong').textContent(),'SIMULATOR / A · '+(en ? 'Paused' : '已暂停'))
+    assert.ok(await state.getByText(en ? 'Pause · Outcome unknown. Check the state before continuing.' :
+      '暂停 · 结果未知，请先核对状态。',{exact:true}).isVisible())
+    assert.equal(await replay.count(),0)
+    assert.equal(await panel.getByText(/Replay saved strategy|回放已确认策略/).count(),0)
+    assert.ok(await error.isVisible())
+    assert.equal(await error.innerText(),dependencyError[en ? 0 : 1])
+    assert.equal(await results.count(),0)
+    assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth))
+    const stats = await page.evaluate(() => window.navReads)
+    assert.equal(stats.extra,0)
+    assert.equal(stats.fetches-stats.reads,2)
+  }
+  await page.close()
+  assert.equal(replayReads,0)
+  assert.deepEqual(posts,[{action:'pause'},{'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0}}])
+  assert.deepEqual(faults,[])
+}
+
 export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   const {panel,results,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit} = backtestPanel(page)
   const draft = page.locator('#order-size')
@@ -399,8 +479,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
       'Backtest failed. The service could not verify the simulator status. Check the status first.',
       '回测失败。服务无法确认模拟状态，请先核实状态。']],
     [{reason:'DEPENDENCY_UNAVAILABLE'},[
-      'A backtest dependency is unavailable. Neither market has a result. Check the offline dependency versions. The desk will not switch engines or start a replay automatically. To run a separate replay, select “Replay saved strategy”.',
-      '回测依赖不可用，本次两市均无回测结果。请核对离线依赖版本。工作台不会自动切换引擎或启动回放。如需单独回放，请手动点击「回放已确认策略」。']],
+      dependencyError[0]+' When available, select “Replay saved strategy” to start a replay manually.',
+      dependencyError[1]+' 如需回放，请在「回放已确认策略」按钮可用时手动点击。']],
     [{reason:'RECONCILIATION_FAILED'},[
       'Backtest reconciliation failed. Neither market has a verified result. Check the backtest service before retrying.',
       '回测核算未通过，两市均无可信结果。请先检查回测服务再手动重试。']],

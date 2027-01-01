@@ -87,7 +87,10 @@ export function Backtest({t,source,busy,status,canPause}) {
           </button>
         </fieldset>
       </form>
-      {result?.failed && <p role="alert">{backtestFailure(result.reason,status,t)}</p>}
+      {result?.failed && <p role="alert">
+        {backtestFailure(result.reason,status,t)}
+        {result.reason === 'DEPENDENCY_UNAVAILABLE' && source && ' '+t('backtestManualReplay')}
+      </p>}
       {running && <p id="backtest-pause" role="status">
         {result?.failed && result.reason !== 'RUNNING' ? t('backtestBlocked') :
           canPause ? t('backtestPause') : t('backtestPauseUnavailable')}

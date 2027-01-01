@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
-import {exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
+import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
@@ -810,6 +810,10 @@ async function exercise(page) {
     assert.equal(replayReads,1)
     assert.deepEqual(writes,Array(17).fill('backtest')) // Three forwarded, seven intercepted failure/recovery pairs.
     assert.deepEqual(faults,[])
+    await page.close()
+    const isolated = await browser.newPage({viewport:{width:320,height:900}})
+    await isolated.addInitScript(observePolling)
+    await checkUnknownPause(isolated,origin,data)
     return
   }
   if (reopen) {
@@ -947,7 +951,7 @@ else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, interce
 else if (navigation) console.log(route,'· 8 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted reads, 7 clears and recoveries, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
-else if (offline) console.log('BACKTEST · 3 service responses, 14 intercepted, 1 saved replay, no controls')
+else if (offline) console.log('BACKTEST · 3 service responses, 14 intercepted, 1 saved replay, no controls · separate mock pause and 503, no replay or forwarded writes')
 else if (startConflict) console.log('START_CONFLICT · 2 pages, 1 start, 409 CONFIG_CHANGED, paused, no retry')
 else if (saveConflict) console.log('SAVE_CONFLICT',reason,'· lower cap preserved, fresh edit confirmed, no retry')
 else if (delayed) console.log(route,'DELAYED_REOPEN · PAUSED, 4999 ms, 1 fill, 2 languages, no write requests')
