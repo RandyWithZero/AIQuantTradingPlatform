@@ -9,7 +9,7 @@ import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,
-  integerInput,invalidIntegerText,modelLabel,stoppedLabel} from './state.mjs'
+  integerInput,integerFieldError,orderSizeError,modelLabel,stoppedLabel} from './state.mjs'
 import {controller,controlNotice,readNotice,request} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
 
@@ -45,17 +45,17 @@ function Configuration({data,t,disabled,draft}) {
   function change(key,value) {
     desk.edit(current,key,value)
   }
+  // Display the engine default without adding a key to the saved settings or draft.
+  const displayed = key => key === 'min_move_bps' && legacyThreshold ? 0 : form[key]
   function field(key) {
-    // Display the engine default without adding a key to the saved settings or draft.
-    const displayed = key === 'min_move_bps' && legacyThreshold ? 0 : form[key]
     // Compare text on restore, even if the browser would coerce the old edit to the same number.
-    return {name:key,value:String(displayed),onChange:event => {
+    return {name:key,value:String(displayed(key)),onChange:event => {
       const value = event.target.value
       change(key,event.target.type === 'number' ? integerInput(value) : value)
     }}
   }
   const lot = form.route === 'HK-S' ? 100 : 1
-  const invalidLot = !Number.isInteger(form.qty) || form.qty < lot || form.qty % lot !== 0
+  const sizeError = orderSizeError(form.qty,form.route,t)
   const numbers = [
     ['max_shares',t('positionLimit'),MAX_CONFIG_INTEGER],
     ['max_order_minor',t('orderCap')+' · '+currency[form.route],MAX_CONFIG_INTEGER],
@@ -85,23 +85,25 @@ function Configuration({data,t,disabled,draft}) {
         </select></label>
         <div>
           <label htmlFor="order-size">{t('orderSize')} · {t('lot')} {lot}</label>
-          {invalidLot && <p id="order-lot-error" className="position-warning" role="status">{t('wholeShares')}</p>}
+          {sizeError && <p id="order-lot-error" className="position-warning" role="status">{sizeError}</p>}
           <input id="order-size" type="number" min={lot} step={lot} required max={MAX_CONFIG_INTEGER}
-            aria-describedby={invalidLot ? 'order-lot-error' : undefined}
-            aria-invalid={invalidLot || undefined} {...field('qty')}/>
+            aria-describedby={sizeError ? 'order-lot-error' : undefined}
+            aria-invalid={sizeError ? true : undefined} {...field('qty')}/>
         </div>
         {numbers.map(([key,label,max,description]) => {
           const id = 'config-'+key
           const hint = conversions[key] && id+'-converted'
-          const error = invalidIntegerText(form[key]) && id+'-error'
+          const capped = key === 'stop_loss_bps' && aboveLimit
+          const message = !capped && integerFieldError(key,displayed(key),form.route,t,stopCap)
+          const error = message ? id+'-error' : undefined
           return <div key={key}>
             <label htmlFor={id}>{label}</label>
             {hint && <small id={hint} className="config-value">{conversions[key]}</small>}
-            {error && <p id={error} className="position-warning" role="status">{t('integerFormat')}</p>}
+            {message && <p id={error} className="position-warning" role="status">{message}</p>}
             <input id={id} type="number" min={key === 'min_move_bps' ? 0 : 1} step={1} required max={max}
               aria-describedby={[description,hint].filter(Boolean).join(' ') || undefined}
-              aria-errormessage={error || undefined}
-              aria-invalid={!!error || (key === 'stop_loss_bps' && aboveLimit) || undefined}
+              aria-errormessage={error}
+              aria-invalid={capped || !!error || undefined}
               {...field(key)}/>
           </div>
         })}

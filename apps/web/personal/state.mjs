@@ -8,8 +8,6 @@ export function integerInput(raw) {
   return /^0*[0-9]{1,9}$/.test(raw) ? Number(raw) : raw
 }
 
-export const invalidIntegerText = value => typeof value === 'string' && value !== ''
-
 export const actions = ['configure','start','pause','stop','exit']
 const integer = Number.isSafeInteger
 const natural = n => integer(n) && n >= 0
@@ -133,6 +131,35 @@ export function modelLabel(model,t) {
 
 const validThreshold = value => natural(value) && value <= 10000
 const validStopLoss = value => positive(value) && value <= 10000
+
+// integerInput leaves digit-only overflow as text. A whole lot can still exceed the cap.
+export function orderSizeError(value,market,t) {
+  const hk = market === 'HK-S'
+  if (positiveSetting(value) && (!hk || value % 100 === 0)) return null
+  if ((typeof value === 'string' && /^[0-9]+$/.test(value)) || (integer(value) && value > MAX_CONFIG_INTEGER))
+    return hk ? t('hkShareRange').replace('{max}',MAX_CONFIG_INTEGER - MAX_CONFIG_INTEGER % 100) :
+      t('shareRange').replace('{max}',MAX_CONFIG_INTEGER)
+  return t('wholeShares')
+}
+
+// Display only. Never coerce an unfinished edit or change the submit checks.
+export function integerFieldError(key,value,market,t,stopCap = null) {
+  if (typeof value === 'string' && value !== '' && !/^[0-9]+$/.test(value)) return t('integerFormat')
+  switch (key) {
+    case 'qty':
+      return orderSizeError(value,market,t)
+    case 'max_shares':
+      return positiveSetting(value) ? null : t('shareRange').replace('{max}',MAX_CONFIG_INTEGER)
+    case 'max_order_minor':
+      return positiveSetting(value) ? null :
+        t('orderCapRange').replace('{max}',MAX_CONFIG_INTEGER).replace('{currency}',currency[market])
+    case 'min_move_bps':
+      return validThreshold(value) ? null : t('bpsRange').replace('{min}',0).replace('{max}',10000)
+    case 'stop_loss_bps':
+      return validStopLoss(value) && (stopCap === null || value <= stopCap) ? null :
+        t('bpsRange').replace('{min}',1).replace('{max}',stopCap ?? 10000)
+  }
+}
 
 export function validConfig(config) {
   return !!config && config.strategy === 'demo' && builtInModel(config.model) &&

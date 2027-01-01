@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict'
 
+async function checkFieldError(input,message) {
+  const id = (await input.getAttribute('id'))+'-error'
+  const error = input.locator('..').locator('#'+id)
+  assert.equal(await input.getAttribute('aria-invalid'),message ? 'true' : null)
+  assert.equal(await input.getAttribute('aria-errormessage'),message ? id : null)
+  if (message) {
+    assert.ok(await error.isVisible())
+    assert.equal(await error.textContent(),message)
+  } else assert.equal(await error.count(),0)
+}
+
 function backtestPanel(page) {
   const panel = page.locator('#backtest')
   const table = panel.locator('table')
@@ -43,8 +54,7 @@ function backtestPanel(page) {
       assert.equal(await page.locator('html').getAttribute('lang'),lang)
       assert.equal(await table.count(),0)
       assert.equal(await input.inputValue(),raw)
-      assert.equal(await input.getAttribute('aria-errormessage'),'backtest-integer-error')
-      assert.equal(await panel.locator('#backtest-integer-error').textContent(),lang === 'en' ?
+      await checkFieldError(input,lang === 'en' ?
         'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
       assert.ok(await submit.isDisabled())
       assert.ok(await page.locator('button.stop').isEnabled())
@@ -52,8 +62,7 @@ function backtestPanel(page) {
     }
     await input.fill(valid)
     assert.equal(await input.inputValue(),valid)
-    assert.equal(await input.getAttribute('aria-errormessage'),null)
-    assert.equal(await panel.locator('#backtest-integer-error').count(),0)
+    await checkFieldError(input,null)
     assert.ok(await submit.isEnabled())
     assert.equal(await table.count(),0)
     assert.deepEqual(await traffic(),before)
@@ -250,6 +259,8 @@ export async function exerciseBacktest(page,origin,initial) {
     assert.ok(await signal.isEditable())
     assert.equal(await signal.evaluate(node => node.labels[0].textContent),en ? 'Signal threshold (bps)' : '信号阈值（基点）')
     assert.equal(await signal.inputValue(),edited ? '102' : '0')
+    assert.equal(await signal.getAttribute('aria-invalid'),null)
+    assert.equal(await signal.getAttribute('aria-errormessage'),null)
     assert.equal(await signal.getAttribute('aria-describedby'),(edited ? '' : 'legacy-threshold ')+'config-min_move_bps-converted')
     assert.equal(await thresholdValue.textContent(),edited ?
       (en ? 'Draft · 1.02%' : '草稿 · 1.02%') :
@@ -298,10 +309,35 @@ export async function exerciseBacktest(page,origin,initial) {
   sample = null
   await source.filter({hasText:'US-S'}).waitFor()
   assert.deepEqual(await inputs(),['1','102','200','0'])
-  await fields.nth(2).fill('99')
+  const hkShares = fields.nth(2)
+  const usThreshold = fields.nth(1)
+  const lotMessage = '请输入正整数股，港股须为 100 股的整数倍。'
+  await hkShares.fill('99')
+  await checkFieldError(hkShares,lotMessage)
   assert.equal(await table.count(),0)
   assert.ok(await submit.isDisabled())
   await copyOnly(false,['10','0','99','0'])
   assert.ok(await submit.isDisabled())
+  await checkFieldError(hkShares,lotMessage)
+  await usThreshold.fill('10001')
+  for (const lang of ['en','zh-CN']) {
+    await language(lang)
+    assert.deepEqual(await inputs(),['10','10001','99','0'])
+    await checkFieldError(hkShares,lang === 'en' ? 'Use whole shares, in lots of 100 for Hong Kong.' : lotMessage)
+    await checkFieldError(usThreshold,lang === 'en' ? 'Enter 0 to 10000 basis points.' : '请输入 0 至 10000 基点。')
+    await checkFieldError(fields.nth(0),null)
+    await checkFieldError(fields.nth(3),null)
+    assert.ok(await submit.isDisabled())
+    assert.ok(await page.locator('button.stop').isEnabled())
+    await checkLocal()
+  }
+  await usThreshold.fill('0')
+  await checkFieldError(usThreshold,null)
+  await checkFieldError(hkShares,lotMessage)
+  assert.ok(await submit.isDisabled())
+  await hkShares.fill('100')
+  await checkFieldError(hkShares,null)
+  assert.ok(await submit.isEnabled())
+  assert.equal(await table.count(),0)
   await checkLocal()
 }

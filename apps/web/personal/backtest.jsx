@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {Panel,Grid} from './shell.jsx'
-import {integerInput,invalidIntegerText} from './state.mjs'
+import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
 import {markets,runBacktest,validInputs} from './backtest.mjs'
 
 export function Backtest({t,source,busy}) {
@@ -19,20 +19,22 @@ export function Backtest({t,source,busy}) {
     setConfig(current => ({...current,[source.route]:source.inputs}))
   }
 
-  const formatError = markets.some(id => Object.values(config[id]).some(invalidIntegerText))
-  function field(id,key) {
-    const value = config[id][key]
-    const invalid = invalidIntegerText(value)
-    return {
-      value:String(value),
-      'aria-invalid':invalid || undefined,
-      'aria-errormessage':invalid ? 'backtest-integer-error' : undefined,
-      onChange:event => {
-        const next = integerInput(event.target.value)
-        setResult(null)
-        setConfig({...config,[id]:{...config[id],[key]:next}})
-      },
+  function field(market,key,label,min,max,step) {
+    const value = config[market][key]
+    const id = 'backtest-'+market+'-'+key
+    const message = integerFieldError(key,value,market,t)
+    function change(event) {
+      const next = integerInput(event.target.value)
+      setResult(null)
+      setConfig({...config,[market]:{...config[market],[key]:next}})
     }
+    return <div>
+      <label htmlFor={id}>{label}</label>
+      {message && <p id={id+'-error'} className="position-warning" role="status">{message}</p>}
+      <input id={id} required type="number" min={min} max={max} step={step}
+        aria-invalid={message ? true : undefined} aria-errormessage={message ? id+'-error' : undefined}
+        value={String(value)} onChange={change}/>
+    </div>
   }
   async function submit(event) {
     event.preventDefault()
@@ -68,18 +70,13 @@ export function Backtest({t,source,busy}) {
         </span>
       </div>
       <form onSubmit={submit}>
-        {formatError && <p id="backtest-integer-error" className="position-warning" role="status">{t('integerFormat')}</p>}
         <fieldset disabled={!!result?.pending}>
           {markets.map(id => {
             const lot = id === 'US-S' ? 1 : 100
             return <fieldset key={id}>
               <legend>{lot === 1 ? t('usStocks') : t('hkStocks')} · {id}</legend>
-              <label>{t('shares')}
-                <input required type="number" min={lot} step={lot} max={999999999} {...field(id,'qty')}/>
-              </label>
-              <label>{t('threshold')}
-                <input required type="number" min="0" max="10000" step="1" {...field(id,'min_move_bps')}/>
-              </label>
+              {field(id,'qty',t('shares'),lot,MAX_CONFIG_INTEGER,lot)}
+              {field(id,'min_move_bps',t('threshold'),0,10000,1)}
             </fieldset>
           })}
           <button type="submit" className="primary" disabled={!validInputs(config)}>

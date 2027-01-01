@@ -5,7 +5,7 @@ import {languageNames,messages,translator} from './messages.mjs'
 import {controller,controlNotice,readNotice,readResponse} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
-import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerInput,
+import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerFieldError,integerInput,
   metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
@@ -2148,6 +2148,21 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
   assert.deepEqual(['0','001','100','999999999'].map(integerInput),[0,1,100,999999999])
   for (const raw of ['','1.0','1e2','-0','1000000000','9007199254740993'])
     assert.equal(integerInput(raw),raw)
+  for (const t of [zh,en]) {
+    assert.equal(integerFieldError('qty',99,'HK-S',t),t('wholeShares'))
+    assert.equal(integerFieldError('qty',99,'US-S',t),null)
+    assert.equal(integerFieldError('qty',integerInput('1000000000'),'HK-S',t),t === zh ?
+      '请输入 100 至 999999900 股，须为 100 股的整数倍。' : 'Enter 100 to 999999900 shares in lots of 100.')
+    assert.equal(integerFieldError('max_shares',99,'HK-S',t),null)
+    assert.equal(integerFieldError('max_order_minor',0,'US-S',t),t === zh ?
+      '请输入 1 至 999999999 分（USD）。' : 'Enter 1 to 999999999 cents (USD).')
+    assert.equal(integerFieldError('stop_loss_bps',0,'HK-S',t,500),t === zh ?
+      '请输入 1 至 500 基点。' : 'Enter 1 to 500 basis points.')
+    assert.equal(integerFieldError('min_move_bps',integerInput('1e-400'),'US-S',t),t('integerFormat'))
+    for (const [key,value] of [['qty',100],['max_shares',1],['max_order_minor',999999999],
+      ['min_move_bps',0],['min_move_bps',10000],['stop_loss_bps',500]])
+      assert.equal(integerFieldError(key,value,'HK-S',t,500),null)
+  }
   const config = {...snapshot().config,route:'HK-S',qty:200,min_move_bps:102}
   assert.equal(validConfig(config),true)
   assert.equal(validConfig({...config,qty:10}),false)

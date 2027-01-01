@@ -723,18 +723,49 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         assert.ok(await apply.isEnabled())
         assert.ok(await page.locator('.actions .primary').isDisabled())
       }
-      for (const [i,[invalid,valid]] of [['1000000000','500000'],['0','500'],['10001','101']].entries()) {
-        const input = page.locator('#config-'+converted[i])
-        for (const value of ['',invalid]) {
+      const ranges = [
+        ['0','500000','请输入 1 至 999999999 分（HKD）。','Enter 1 to 999999999 cents (HKD).'],
+        ['0','500','请输入 1 至 10000 基点。','Enter 1 to 10000 basis points.'],
+        ['10001','101','请输入 0 至 10000 基点。','Enter 0 to 10000 basis points.'],
+      ]
+      for (const [i,[invalid,valid,zh,en]] of ranges.entries()) {
+        const id = 'config-'+converted[i]
+        const input = page.locator('#'+id)
+        const error = page.locator('#'+id+'-error')
+        for (const value of ['',...(i === 0 ? ['1000000000'] : []),invalid]) {
           await input.fill(value)
           await checkConversions('en',true,values.map((v,j) => j === i ? null : v))
+          assert.equal(await input.getAttribute('aria-invalid'),'true')
+          assert.equal(await input.getAttribute('aria-errormessage'),id+'-error')
+          assert.equal(await error.textContent(),en)
           assert.ok(await apply.isDisabled())
           assert.ok(await page.locator('.actions .primary').isDisabled())
         }
+        await page.locator('button[lang="zh-CN"]').click()
+        assert.equal(await input.inputValue(),invalid)
+        assert.equal(await input.getAttribute('aria-errormessage'),id+'-error')
+        assert.equal(await error.textContent(),zh)
+        assert.ok(await error.isVisible())
+        assert.ok(await apply.isDisabled())
+        assert.ok(await stop.isEnabled())
+        await page.locator('button[lang="en"]').click()
         await input.fill(valid)
+        assert.equal(await error.count(),0)
+        assert.equal(await input.getAttribute('aria-errormessage'),null)
+        assert.equal(await input.getAttribute('aria-invalid'),null)
+        assert.ok(await apply.isEnabled())
         await checkConversions('en',true,values)
       }
+      const limit = page.locator('#config-max_shares')
+      await limit.fill('0')
+      assert.equal(await limit.getAttribute('aria-errormessage'),'config-max_shares-error')
+      assert.equal(await page.locator('#config-max_shares-error').textContent(),'Enter 1 to 999999999 shares.')
+      assert.ok(await apply.isDisabled())
       await discard.click()
+      assert.equal(await limit.inputValue(),String(data.config.max_shares))
+      assert.equal(await limit.getAttribute('aria-errormessage'),null)
+      assert.equal(await limit.getAttribute('aria-invalid'),null)
+      assert.equal(await page.locator('#config-max_shares-error').count(),0)
       await checkSize('US-S','10',false)
     }
     // Wait for a new page poll after both widths, not a late response to an earlier GET.
