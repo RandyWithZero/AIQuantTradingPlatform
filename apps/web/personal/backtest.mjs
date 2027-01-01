@@ -32,6 +32,9 @@ export function validInputs(config) {
 function validBuyMetrics(m) {
   if (typeof m.buy_outcome !== 'string' || !m.buy_outcome.trim()) return false
   const bought = m.buy_outcome === 'FILLED'
+  // The tape starts flat and has no other cash flows. Missing marks stay unknown.
+  if (!bought && [m.net_minor,m.return_bps,m.max_drawdown_bps].some(value => value !== null && value !== 0))
+    return false
   if (m.closed_trades === 0)
     return m.fees_minor === (bought ? 100 : 0) && m.win_rate_bps === null
   if (m.closed_trades !== 1 || !bought || m.fees_minor !== 200) return false

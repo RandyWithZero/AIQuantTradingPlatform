@@ -105,11 +105,12 @@ test('two local stock inputs only, no account settings or option routes',() => {
   assert.equal(validInputs({...config,'US-C':config['US-S']}),false)
 })
 
-async function rejectChangedOutcome(valid,code) {
+async function rejectChangedMetric(valid,field,value) {
   for (const index of [0,1]) {
     const changed = structuredClone(valid)
-    changed.metrics[index].buy_outcome = code
-    await assert.rejects(readBacktest(Response.json(changed),valid.config),/backtest row/,valid.metrics[index].route)
+    changed.metrics[index][field] = value
+    await assert.rejects(readBacktest(Response.json(changed),valid.config),/backtest row/,
+      valid.metrics[index].route+' '+field)
   }
 }
 
@@ -120,7 +121,7 @@ test('format both markets on success and distinguish engine failure from other r
     ['HK-S','HKD','Bought','78.00','0.78%','2.00','0.16%',1,'100.00%'],
   ])
   assert.deepEqual(displayRows(rows,zh).map(row => row[2]),['已买入','已买入'])
-  await rejectChangedOutcome(result,'CASH')
+  await rejectChangedMetric(result,'buy_outcome','CASH')
   const failure = {error:'BACKTEST_ENGINE_UNAVAILABLE'}
   await assert.rejects(readBacktest(Response.json(failure,{status:503}),config),BacktestEngineUnavailable)
   for (const response of [Response.json(failure,{status:400}),Response.json({error:'OTHER'},{status:503}),
@@ -140,7 +141,10 @@ test('identical zero metrics retain the buy outcome of each market in both langu
     const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i]}))
     const report = {...result,config:sent,metrics}
     const rows = await readBacktest(Response.json(report),sent)
-    await rejectChangedOutcome(report,'FILLED')
+    await rejectChangedMetric(report,'buy_outcome','FILLED')
+    await rejectChangedMetric(report,'net_minor',1760)
+    await rejectChangedMetric(report,'return_bps',18)
+    await rejectChangedMetric(report,'max_drawdown_bps',21)
     for (const [t,labels] of [[zh,chinese],[en,english]]) {
       assert.deepEqual(displayRows(rows,t),[
         ['US-S','USD',labels[0],'0.00','0.00%','0.00','0.00%',0,''],
@@ -157,6 +161,8 @@ test('closed loss, no close and missing valuation have distinct cells',() => {
   const rows = resultRows({...result,config:sent,metrics:[loss,empty]},sent)
   const late = {...empty,buy_outcome:'FILLED',net_minor:null,return_bps:null,max_drawdown_bps:null,fees_minor:100}
   const open = resultRows({...result,metrics:[us,late]},config)
+  const unknown = resultRows({...result,config:sent,metrics:[loss,{...empty,net_minor:null,return_bps:null}]},sent)
+  const noDrawdownMark = resultRows({...result,config:sent,metrics:[loss,{...empty,max_drawdown_bps:null}]},sent)
   for (const row of [{...late,fees_minor:200},{...late,win_rate_bps:0}])
     assert.throws(() => resultRows({...result,metrics:[us,row]},config),/backtest row/)
   for (const metrics of [[loss,{...empty,fees_minor:100}],[{...loss,win_rate_bps:10000},empty]])
@@ -167,6 +173,8 @@ test('closed loss, no close and missing valuation have distinct cells',() => {
       ['HK-S','HKD',noSignal,'0.00','0.00%','0.00','0.00%',0,''],
     ])
     assert.deepEqual(displayRows(open,t)[1],['HK-S','HKD',bought,'—','—','1.00','—',0,''])
+    assert.deepEqual(displayRows(unknown,t)[1],['HK-S','HKD',noSignal,'—','—','0.00','0.00%',0,''])
+    assert.deepEqual(displayRows(noDrawdownMark,t)[1],['HK-S','HKD',noSignal,'0.00','0.00%','0.00','—',0,''])
   }
 })
 
