@@ -1,6 +1,6 @@
 ## 个人版离线股票回测
 
-同源 `POST /api/backtest` 先检查模拟器状态。`RUNNING` 时仅校验两市参数，合法请求立即返回 503 `BACKTEST_ENGINE_UNAVAILABLE`，不加载 bt 或执行回测。请确认暂停后手动重试。参数错误仍返回 400。暂停态将独立的 JSON 请求体交给 `backend.backtest.offline.run(config)`，原样返回结果。仅普通版使用 bt，与 `/api/control`、已保存策略的 `GET /api/strategy-replay`、只读期权回放和模拟账户分离。输入只含两市参数。
+同源 `POST /api/backtest` 先校验两市参数。参数错误时返回 400 `INVALID_BACKTEST`，不读库。参数合法后才读取并核验模拟器运行状态。若状态为 `RUNNING` 或无法判定，服务在加载 bt 前返回 503 `BACKTEST_ENGINE_UNAVAILABLE`。若模拟仍在运行，请确认暂停后手动重试。状态检查通过后，服务仅将本次两市参数交给 `backend.backtest.offline.run(config)`，原样返回结果。仅普通版使用 bt，与 `/api/control`、已保存策略的 `GET /api/strategy-replay`、只读期权回放和模拟账户分离。
 
 ```json
 {"US-S":{"qty":10,"min_move_bps":0},"HK-S":{"qty":100,"min_move_bps":0}}
