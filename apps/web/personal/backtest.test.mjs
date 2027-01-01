@@ -105,6 +105,14 @@ test('two local stock inputs only, no account settings or option routes',() => {
   assert.equal(validInputs({...config,'US-C':config['US-S']}),false)
 })
 
+async function rejectChangedOutcome(valid,code) {
+  for (const index of [0,1]) {
+    const changed = structuredClone(valid)
+    changed.metrics[index].buy_outcome = code
+    await assert.rejects(readBacktest(Response.json(changed),valid.config),/backtest row/,valid.metrics[index].route)
+  }
+}
+
 test('format both markets on success and distinguish engine failure from other responses',async () => {
   const rows = await readBacktest(Response.json(result),config)
   assert.deepEqual(displayRows(rows,en),[
@@ -112,6 +120,7 @@ test('format both markets on success and distinguish engine failure from other r
     ['HK-S','HKD','Bought','78.00','0.78%','2.00','0.16%',1,'100.00%'],
   ])
   assert.deepEqual(displayRows(rows,zh).map(row => row[2]),['已买入','已买入'])
+  await rejectChangedOutcome(result,'CASH')
   const failure = {error:'BACKTEST_ENGINE_UNAVAILABLE'}
   await assert.rejects(readBacktest(Response.json(failure,{status:503}),config),BacktestEngineUnavailable)
   for (const response of [Response.json(failure,{status:400}),Response.json({error:'OTHER'},{status:503}),
@@ -119,7 +128,7 @@ test('format both markets on success and distinguish engine failure from other r
     await assert.rejects(readBacktest(response,config),error => !(error instanceof BacktestEngineUnavailable))
 })
 
-test('identical zero metrics retain the buy outcome of each market in both languages',() => {
+test('identical zero metrics retain the buy outcome of each market in both languages',async () => {
   const zero = {net_minor:0,return_bps:0,fees_minor:0,max_drawdown_bps:0,closed_trades:0,win_rate_bps:null}
   for (const [qty,hkQty,bps,codes,chinese,english] of [
     [100,1100,0,['CASH','DEPTH'],['现金不足','深度不足'],['Insufficient cash','Insufficient market depth']],
@@ -129,7 +138,9 @@ test('identical zero metrics retain the buy outcome of each market in both langu
   ]) {
     const sent = {'US-S':{qty,min_move_bps:bps},'HK-S':{qty:hkQty,min_move_bps:bps}}
     const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i]}))
-    const rows = resultRows({...result,config:sent,metrics},sent)
+    const report = {...result,config:sent,metrics}
+    const rows = await readBacktest(Response.json(report),sent)
+    await rejectChangedOutcome(report,'FILLED')
     for (const [t,labels] of [[zh,chinese],[en,english]]) {
       assert.deepEqual(displayRows(rows,t),[
         ['US-S','USD',labels[0],'0.00','0.00%','0.00','0.00%',0,''],
@@ -146,6 +157,10 @@ test('closed loss, no close and missing valuation have distinct cells',() => {
   const rows = resultRows({...result,config:sent,metrics:[loss,empty]},sent)
   const late = {...empty,buy_outcome:'FILLED',net_minor:null,return_bps:null,max_drawdown_bps:null,fees_minor:100}
   const open = resultRows({...result,metrics:[us,late]},config)
+  for (const row of [{...late,fees_minor:200},{...late,win_rate_bps:0}])
+    assert.throws(() => resultRows({...result,metrics:[us,row]},config),/backtest row/)
+  for (const metrics of [[loss,{...empty,fees_minor:100}],[{...loss,win_rate_bps:10000},empty]])
+    assert.throws(() => resultRows({...result,config:sent,metrics},sent),/backtest row/)
   for (const [t,bought,noSignal] of [[zh,'已买入','未触发买入'],[en,'Bought','Buy not triggered']]) {
     assert.deepEqual(displayRows(rows,t),[
       ['US-S','USD',bought,'−0.04','0.00%','2.00','0.03%',1,'0.00%'],
@@ -162,6 +177,8 @@ test('reject a mismatched echo, missing market or inconsistent closed sample as 
   for (const buy_outcome of [undefined,null,'',' ',0,['FILLED']])
     assert.throws(() => resultRows({...result,metrics:[us,{...hk,buy_outcome}]},config),/backtest row/)
   for (const metrics of [[us],[hk,us],[us,us],[us,{...hk,currency:'USD'}],
+    [us,{...hk,fees_minor:199}],[us,{...hk,closed_trades:2}],[us,{...hk,win_rate_bps:5000}],
+    [us,{...hk,win_rate_bps:0}],
     [us,{...hk,closed_trades:0}],[us,{...hk,win_rate_bps:null}],[us,{...hk,win_rate_bps:10001}],
     [us,{...hk,fees_minor:null}],[us,{...hk,return_bps:null}]])
     assert.throws(() => resultRows({...result,metrics},config))

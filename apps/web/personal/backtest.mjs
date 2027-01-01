@@ -28,6 +28,17 @@ export function validInputs(config) {
   })
 }
 
+// The fixed tape has at most one round trip, with 100 minor units per fill.
+function validBuyMetrics(m) {
+  if (typeof m.buy_outcome !== 'string' || !m.buy_outcome.trim()) return false
+  const bought = m.buy_outcome === 'FILLED'
+  if (m.closed_trades === 0)
+    return m.fees_minor === (bought ? 100 : 0) && m.win_rate_bps === null
+  if (m.closed_trades !== 1 || !bought || m.fees_minor !== 200) return false
+  if (m.net_minor === null) return m.win_rate_bps === 0 || m.win_rate_bps === 10000
+  return m.win_rate_bps === (m.net_minor > 0 ? 10000 : 0)
+}
+
 export function resultRows(data,sent) {
   if (!validInputs(sent) || data?.mode !== 'BACKTEST' || !validInputs(data.config) ||
       !Array.isArray(data.metrics) || data.metrics.length !== markets.length) throw new Error('backtest')
@@ -36,14 +47,11 @@ export function resultRows(data,sent) {
     const m = data.metrics[i]
     if (input.qty !== sent[id].qty || input.min_move_bps !== sent[id].min_move_bps ||
         m?.route !== id || m.currency !== currency[id] || m.strategy !== 'trend-2-v1' ||
-        typeof m.buy_outcome !== 'string' || !m.buy_outcome.trim() ||
         (m.net_minor !== null && !Number.isSafeInteger(m.net_minor)) ||
         (m.return_bps !== null && !Number.isSafeInteger(m.return_bps)) ||
         (m.net_minor === null) !== (m.return_bps === null) ||
-        !Number.isSafeInteger(m.fees_minor) || m.fees_minor < 0 ||
         (m.max_drawdown_bps !== null && (!Number.isSafeInteger(m.max_drawdown_bps) || m.max_drawdown_bps < 0)) ||
-        !Number.isSafeInteger(m.closed_trades) || m.closed_trades < 0 ||
-        (m.closed_trades === 0 ? m.win_rate_bps !== null : !bounded(m.win_rate_bps,10000)))
+        !validBuyMetrics(m))
       throw new Error('backtest row')
     const percent = n => n === null ? '—' : hundredths(n)+'%'
     return [id,m.currency,m.buy_outcome,hundredths(m.net_minor),percent(m.return_bps),
