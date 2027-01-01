@@ -241,6 +241,10 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   assert.equal(saved.mode,'STRATEGY_REPLAY')
   assert.deepEqual(saved.config,initial.config)
   await checkReplay(replay,saved,true)
+  // Only the displayed status changes. Never start or pause the service.
+  const status = page.locator('.state strong')
+  sample = {...initial,status:'RUNNING',allowed_actions:['pause','stop']}
+  await status.filter({hasText:'SIMULATOR / A · Running'}).waitFor()
   await checkRows('en',one,hk)
   await run(1,0,{status:503,json:{error:'BACKTEST_ENGINE_UNAVAILABLE'}})
   const alert = panel.getByRole('alert')
@@ -248,8 +252,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   async function checkFailure(en) {
     assert.ok(await alert.isVisible())
     assert.equal(await alert.textContent(),en ?
-      'Backtest failed. The offline engine is unavailable. Neither market has a result.' :
-      '回测失败，离线引擎不可用，美股和港股均无本次结果。')
+      'Backtest failed. Neither market has a result. Check the simulator status. If it is running, wait for a confirmed pause before retrying manually.' :
+      '回测失败，美股和港股均无本次结果。请核实模拟状态。若仍在运行，请确认暂停后再手动重试。')
     assert.equal(await table.count(),0)
     assert.equal(await panel.locator('p.quiet').filter({hasText:'trend-2-v1 ·'}).count(),0)
     assert.deepEqual(await inputs(),['1','0','100','0'])
@@ -261,7 +265,11 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   }
   await checkFailure(true)
   await language('zh-CN')
+  assert.equal(await status.textContent(),'SIMULATOR / A · 自动运行中')
+  await checkFailure(false)
+  sample = null
   await checkPausedPoll(initial)
+  await status.filter({hasText:'SIMULATOR / A · 已暂停'}).waitFor()
   await checkFailure(false)
   await language('en')
   await checkFailure(true)
