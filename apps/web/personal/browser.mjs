@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
-import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK} from './backtest.browser.mjs'
+import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK,hkExitGuard} from './backtest.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
@@ -648,7 +648,7 @@ async function checkSaveConflict(b,initial,press) {
   return updated
 }
 
-async function exercise(page) {
+async function exercise(page,hkGuard) {
   const writes = []
   const delayedReads = []
   const faults = []
@@ -693,7 +693,10 @@ async function exercise(page) {
     return next
   }
   const poll = (action,options) => read('/api/state',action,options)
-  const press = (name,options) => read('/api/control',() => page.getByRole('button',{name,exact:true}).click(options))
+  const press = (name,options) => {
+    hkGuard?.check()
+    return read('/api/control',() => page.getByRole('button',{name,exact:true}).click(options))
+  }
   const until = by => {
     if (by === undefined) return undefined
     const timeout = Math.floor(by-performance.now())
@@ -871,7 +874,7 @@ async function exercise(page) {
       assert.deepEqual(faults,[])
     } else if (hkExit) {
       // Sample a fresh scheduled GET after each step, outside the EXIT timing window.
-      await exerciseConfirmedHK(page,origin,data,async expectedRuns => {
+      await exerciseConfirmedHK(page,origin,data,hkGuard,async expectedRuns => {
         await checkPausedPoll(data)
         assert.equal(hkRuns,expectedRuns)
         assert.deepEqual(writes,['configure'])
@@ -954,11 +957,17 @@ const browser = await chromium.launch({
   executablePath:process.env.CHROME_PATH,
   env:{HOME:process.env.HOME,PATH:process.env.PATH,LD_LIBRARY_PATH:process.env.CHROME_LIBS || ''},
 })
-let digest
+let digest, hkGuard
 try {
-  digest = await exercise(await browser.newPage({viewport:{width:offline ? 320 : 1280,height:900}}))
+  const page = await browser.newPage({viewport:{width:offline ? 320 : 1280,height:900}})
+  if (hkExit && !baseExit) {
+    hkGuard = hkExitGuard(origin,() => page.close())
+    await page.route('**/*',hkGuard.route)
+  }
+  digest = await exercise(page,hkGuard)
 } finally {
   await browser.close()
+  hkGuard?.check() // Preserve the first blocked request even if closing interrupted a wait.
 }
 if (strategy) console.log(route,reason,argument,'· read only, 2 languages, 2 widths')
 else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')

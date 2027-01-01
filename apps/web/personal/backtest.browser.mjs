@@ -153,27 +153,83 @@ function backtestPanel(page) {
   return {panel,results,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit}
 }
 
-// HK-S EXIT only. Forward real polls and a single deliberate backtest, never a control.
-export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
+// Full HK-S EXIT. Keep the same route installed through the timed start and both sales.
+export function hkExitGuard(origin,stop) {
+  let controls = true
+  let permit, sent, failure
+  const check = () => { if (failure) throw failure }
+  return {
+    check,
+    begin() { controls = false },
+    arm(config,clicked) {
+      check()
+      assert.ok(!controls && !permit && !sent)
+      permit = {body:JSON.stringify(config),clicked}
+    },
+    finish(request) {
+      check()
+      assert.equal(sent,request)
+      controls = true
+    },
+    async route(intercepted) {
+      if (failure) return intercepted.abort()
+      const request = intercepted.request()
+      const url = request.url()
+      const post = request.method() === 'POST'
+      if (request.method() === 'GET' && (url === origin+'/api/state' ||
+          (controls && ['/','/app.js','/app.css'].some(path => url === origin+path))))
+        return intercepted.continue()
+      if (controls && post && url === origin+'/api/control') return intercepted.continue()
+      if (permit && post && url === origin+'/api/backtest' &&
+          request.headers()['content-type'] === 'application/json' && request.postData() === permit.body) {
+        const {clicked} = permit
+        permit = null // Consume before yielding, even if a duplicate arrives during the click check.
+        if (await clicked() && !failure) {
+          sent = request
+          return intercepted.continue()
+        }
+      }
+      if (failure) return intercepted.abort()
+      failure = new Error(sent && url === origin+'/api/backtest' ?
+        'Duplicate backtest on HK-S EXIT' : 'Unexpected request on HK-S EXIT')
+      try { await intercepted.abort() } finally { await stop() }
+    },
+  }
+}
+
+// Replay the accepted request against an isolated guard. Never send the duplicate or start.
+async function checkDuplicateHK(origin,request,config) {
+  const forwarded = [], blocked = []
+  let stops = 0
+  const guard = hkExitGuard(origin,() => stops++)
+  const attempt = r => guard.route({
+    request:() => r,continue:() => forwarded.push(r),abort:() => blocked.push(r),
+  })
+  guard.begin()
+  guard.arm(config,() => true)
+  await attempt(request)
+  guard.finish(request)
+  assert.deepEqual(forwarded,[request])
+  const start = {method:() => 'POST',url:() => origin+'/api/control',postDataJSON:() => ({action:'start'})}
+  // Race the next control against the abort, before the page has closed.
+  const duplicate = attempt(request)
+  assert.throws(guard.check,/Duplicate backtest on HK-S EXIT/)
+  await attempt(start)
+  await duplicate
+  assert.throws(guard.check,/Duplicate backtest on HK-S EXIT/)
+  assert.deepEqual(forwarded,[request])
+  assert.deepEqual(blocked,[request,start])
+  assert.equal(stops,1)
+}
+
+export async function exerciseConfirmedHK(page,origin,paused,guard,checkPaused) {
   const {panel,results,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit} = backtestPanel(page)
   const {route,qty,min_move_bps} = paused.config
   assert.deepEqual([paused.status,route,qty,min_move_bps],['PAUSED','HK-S',200,0])
   const config = {'US-S':{qty:1,min_move_bps:102},'HK-S':{qty,min_move_bps}}
   const expected = ['1','102',String(qty),String(min_move_bps)]
   const endpoint = origin+'/api/backtest'
-  let submitting = false
-  const unexpected = []
-  const guard = intercepted => {
-    const request = intercepted.request()
-    if (request.method() === 'GET' && request.url() === origin+'/api/state') return intercepted.continue()
-    if (submitting && request.method() === 'POST' && request.url() === endpoint) {
-      submitting = false
-      return intercepted.continue()
-    }
-    unexpected.push(request.method())
-    return intercepted.abort()
-  }
-  await page.route('**/*',guard)
+  guard.begin()
   await page.evaluate(() => { window.navReads.armed = true })
   await source.filter({hasText:'HK-S'}).waitFor()
   assert.equal(await source.textContent(),'HK-S · 股数 200 · 涨幅阈值（基点） 0')
@@ -184,17 +240,21 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
   await copy.click()
   assert.deepEqual(await inputs(),expected)
   await checkPaused(0)
-  assert.deepEqual(unexpected,[])
+  guard.check()
   assert.equal(await results.count(),0)
   assert.equal(await panel.locator('[role=alert]').count(),0)
   assert.deepEqual(await inputs(),expected)
 
-  submitting = true
+  // Before the trusted click the only non-poll fetch must be the initial configure.
+  await submit.evaluate(button => button.addEventListener('click',event => {
+    const stats = window.navReads
+    stats.hkClicked = event.isTrusted && stats.fetches-stats.reads === 1
+  },{capture:true,once:true}))
+  guard.arm(config,() => page.evaluate(() => window.navReads.hkClicked).catch(() => false))
   const [response] = await Promise.all([
     page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST'),
     submit.click(),
   ])
-  assert.equal(submitting,false)
   assert.equal(response.status(),200)
   assert.deepEqual(response.request().postDataJSON(),config)
   const body = await response.json()
@@ -228,8 +288,8 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
   await checkPaused(1)
   assert.equal(await results.count(),0)
   assert.deepEqual(await inputs(),expected)
-  assert.deepEqual(unexpected,[])
-  await page.unroute('**/*',guard)
+  guard.finish(response.request())
+  await checkDuplicateHK(origin,response.request(),config)
 }
 
 // Fresh BACKTEST page with no prior replay. Only the three static assets reach the service.
