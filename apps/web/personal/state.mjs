@@ -136,7 +136,8 @@ const validStopLoss = value => positive(value) && value <= 10000
 export function orderSizeError(value,market,t) {
   const hk = market === 'HK-S'
   if (positiveSetting(value) && (!hk || value % 100 === 0)) return null
-  if ((typeof value === 'string' && /^[0-9]+$/.test(value)) || (integer(value) && value > MAX_CONFIG_INTEGER))
+  if ((market === 'US-S' && value === 0) || (typeof value === 'string' && /^[0-9]+$/.test(value)) ||
+      (integer(value) && value > MAX_CONFIG_INTEGER))
     return hk ? t('hkShareRange').replace('{max}',MAX_CONFIG_INTEGER - MAX_CONFIG_INTEGER % 100) :
       t('shareRange').replace('{max}',MAX_CONFIG_INTEGER)
   return t('wholeShares')

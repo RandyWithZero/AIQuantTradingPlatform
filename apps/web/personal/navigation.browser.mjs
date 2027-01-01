@@ -646,7 +646,8 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       assert.equal(await hint.count(),invalid ? 1 : 0)
       if (invalid) {
         assert.ok(await hint.isVisible())
-        assert.equal(await hint.textContent(),lotText[lang])
+        assert.equal(await hint.textContent(),route === 'US-S' ?
+          (lang === 'en' ? 'Enter 1 to 999999999 shares.' : '请输入 1 至 999999999 股。') : lotText[lang])
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       }
       const dirty = route !== data.config.route || qty !== String(data.config.qty)
@@ -663,6 +664,15 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
     await discard.click()
     for (const width of widths) {
       await page.setViewportSize({width,height:900})
+      await checkSize('US-S','10',false)
+      await draft.fill('0')
+      for (const lang of ['zh-CN','en']) {
+        await page.locator('button[lang="'+lang+'"]').click()
+        await checkSize('US-S','0',true,lang)
+      }
+      await draft.fill('1')
+      await checkSize('US-S','1',false)
+      await discard.click()
       await checkSize('US-S','10',false)
       // Start each edit from the saved form. A rounded match must not retire the draft.
       for (const [i,raw] of [[0,'500000.00000000001'],[2,'1e-400']]) {
@@ -723,49 +733,67 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         assert.ok(await apply.isEnabled())
         assert.ok(await page.locator('.actions .primary').isDisabled())
       }
-      const ranges = [
-        ['0','500000','请输入 1 至 999999999 分（HKD）。','Enter 1 to 999999999 cents (HKD).'],
-        ['0','500','请输入 1 至 10000 基点。','Enter 1 to 10000 basis points.'],
-        ['10001','101','请输入 0 至 10000 基点。','Enter 0 to 10000 basis points.'],
-      ]
-      for (const [i,[invalid,valid,zh,en]] of ranges.entries()) {
-        const id = 'config-'+converted[i]
+      const ranges = {
+        max_order_minor:{invalid:'0',valid:'500000','zh-CN':'请输入 1 至 999999999 分（HKD）。',en:'Enter 1 to 999999999 cents (HKD).'},
+        stop_loss_bps:{invalid:'0',valid:'500','zh-CN':'请输入 1 至 10000 基点。',en:'Enter 1 to 10000 basis points.'},
+        min_move_bps:{invalid:'10001',valid:'101','zh-CN':'请输入 0 至 10000 基点。',en:'Enter 0 to 10000 basis points.'},
+      }
+      async function checkRange(key,value,message) {
+        const id = 'config-'+key
         const input = page.locator('#'+id)
         const error = page.locator('#'+id+'-error')
+        assert.equal(await input.inputValue(),value)
+        assert.equal(await input.getAttribute('aria-invalid'),message ? 'true' : null)
+        assert.equal(await input.getAttribute('aria-errormessage'),message ? id+'-error' : null)
+        if (message) {
+          assert.ok(await error.isVisible())
+          assert.equal(await error.textContent(),message)
+          assert.ok(await apply.isDisabled())
+          assert.ok(await page.locator('.actions .primary').isDisabled())
+        } else assert.equal(await error.count(),0)
+      }
+      for (const [i,key] of converted.entries()) {
+        const {invalid,valid,en} = ranges[key]
+        const input = page.locator('#config-'+key)
         for (const value of ['',...(i === 0 ? ['1000000000'] : []),invalid]) {
           await input.fill(value)
           await checkConversions('en',true,values.map((v,j) => j === i ? null : v))
-          assert.equal(await input.getAttribute('aria-invalid'),'true')
-          assert.equal(await input.getAttribute('aria-errormessage'),id+'-error')
-          assert.equal(await error.textContent(),en)
-          assert.ok(await apply.isDisabled())
-          assert.ok(await page.locator('.actions .primary').isDisabled())
+          await checkRange(key,value,en)
         }
         await page.locator('button[lang="zh-CN"]').click()
-        assert.equal(await input.inputValue(),invalid)
-        assert.equal(await input.getAttribute('aria-errormessage'),id+'-error')
-        assert.equal(await error.textContent(),zh)
-        assert.ok(await error.isVisible())
-        assert.ok(await apply.isDisabled())
+        await checkRange(key,invalid,ranges[key]['zh-CN'])
         assert.ok(await stop.isEnabled())
         await page.locator('button[lang="en"]').click()
         await input.fill(valid)
-        assert.equal(await error.count(),0)
-        assert.equal(await input.getAttribute('aria-errormessage'),null)
-        assert.equal(await input.getAttribute('aria-invalid'),null)
+        await checkRange(key,valid,null)
         assert.ok(await apply.isEnabled())
         await checkConversions('en',true,values)
       }
-      const limit = page.locator('#config-max_shares')
-      await limit.fill('0')
-      assert.equal(await limit.getAttribute('aria-errormessage'),'config-max_shares-error')
-      assert.equal(await page.locator('#config-max_shares-error').textContent(),'Enter 1 to 999999999 shares.')
-      assert.ok(await apply.isDisabled())
+      const cap = page.locator('#config-max_order_minor')
+      const threshold = page.locator('#config-min_move_bps')
+      await cap.fill('0')
+      await threshold.fill('10001')
+      for (const lang of ['zh-CN','en']) {
+        await page.locator('button[lang="'+lang+'"]').click()
+        await checkRange('max_order_minor','0',ranges.max_order_minor[lang])
+        await checkRange('min_move_bps','10001',ranges.min_move_bps[lang])
+        await checkConversions(lang,true,[null,'5.00%',null])
+      }
+      await cap.fill('500000')
+      await checkRange('max_order_minor','500000',null)
+      await checkRange('min_move_bps','10001',ranges.min_move_bps.en)
+      await threshold.fill('101')
+      await checkRange('min_move_bps','101',null)
+      assert.ok(await apply.isEnabled())
+      await cap.fill('0')
+      await threshold.fill('10001')
+      await page.locator('#config-max_shares').fill('0')
+      await checkRange('max_order_minor','0',ranges.max_order_minor.en)
+      await checkRange('min_move_bps','10001',ranges.min_move_bps.en)
+      await checkRange('max_shares','0','Enter 1 to 999999999 shares.')
       await discard.click()
-      assert.equal(await limit.inputValue(),String(data.config.max_shares))
-      assert.equal(await limit.getAttribute('aria-errormessage'),null)
-      assert.equal(await limit.getAttribute('aria-invalid'),null)
-      assert.equal(await page.locator('#config-max_shares-error').count(),0)
+      for (const key of ['max_order_minor','min_move_bps','max_shares'])
+        await checkRange(key,String(data.config[key]),null)
       await checkSize('US-S','10',false)
     }
     // Wait for a new page poll after both widths, not a late response to an earlier GET.

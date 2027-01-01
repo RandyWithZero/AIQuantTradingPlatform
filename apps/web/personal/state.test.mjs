@@ -2149,6 +2149,9 @@ test('preserve risk inputs and enforce the configured market lot and threshold',
   for (const raw of ['','1.0','1e2','-0','1000000000','9007199254740993'])
     assert.equal(integerInput(raw),raw)
   for (const t of [zh,en]) {
+    assert.equal(integerFieldError('qty',integerInput('0'),'US-S',t),t === zh ?
+      '请输入 1 至 999999999 股。' : 'Enter 1 to 999999999 shares.')
+    assert.equal(integerFieldError('qty',1,'US-S',t),null)
     assert.equal(integerFieldError('qty',99,'HK-S',t),t('wholeShares'))
     assert.equal(integerFieldError('qty',99,'US-S',t),null)
     assert.equal(integerFieldError('qty',integerInput('1000000000'),'HK-S',t),t === zh ?

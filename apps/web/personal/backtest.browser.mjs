@@ -340,4 +340,19 @@ export async function exerciseBacktest(page,origin,initial) {
   assert.ok(await submit.isEnabled())
   assert.equal(await table.count(),0)
   await checkLocal()
+  const usShares = fields.nth(0)
+  await usShares.fill('0')
+  for (const lang of ['en','zh-CN']) {
+    await language(lang)
+    assert.deepEqual(await inputs(),['0','0','100','0'])
+    await checkFieldError(usShares,lang === 'en' ? 'Enter 1 to 999999999 shares.' : '请输入 1 至 999999999 股。')
+    await checkFieldError(hkShares,null)
+    assert.ok(await submit.isDisabled())
+    await checkLocal()
+  }
+  await usShares.fill('1')
+  await checkFieldError(usShares,null)
+  assert.ok(await submit.isEnabled())
+  assert.equal(await table.count(),0)
+  await checkLocal()
 }
