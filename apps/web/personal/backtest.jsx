@@ -54,9 +54,9 @@ function BacktestForm({t,source,busy,status,canPause,edits,setEdits}) {
     setResult({pending:true})
     const timeout = setTimeout(() => request.abort(),5000)
     try {
-      const rows = await runBacktest(config,request.signal)
+      const report = await runBacktest(config,request.signal)
       request.signal.throwIfAborted()
-      setResult({rows})
+      setResult(report)
     } catch (error) {
       setResult({failed:true,reason:error instanceof BacktestEngineUnavailable ? error.reason : null})
     } finally {
@@ -104,10 +104,14 @@ function BacktestForm({t,source,busy,status,canPause,edits,setEdits}) {
           canPause ? t('backtestPause') : t('backtestPauseUnavailable')}
       </p>}
       {result?.rows && <div id="backtest-results">
+        <p id="backtest-source" className="quiet">
+          {t('strategy')} <strong>{result.rows[0].strategy}</strong> · {t('backtestEngine')}{' '}
+          <strong>{result.engine ? result.engine.name+' '+result.engine.version : t('unknown')}</strong>
+        </p>
         <Grid label={title} rows={displayRows(result.rows,t)} headers={[t('market'),t('currency'),t('backtestBuy'),
           t('backtestNet'),t('returns'),t('fees'),t('drawdown'),
           t('backtestClosed'),t('winRate')]}/>
-        <p className="quiet">trend-2-v1 · {t('winRateHint')}</p>
+        <p className="quiet">{t('winRateHint')}</p>
         <p className="quiet">{t('backtestDrawdownHint')}</p>
         <p className="quiet">{t('backtestTradeHint')}</p>
         {result.rows.map(m => <article key={m.route}>

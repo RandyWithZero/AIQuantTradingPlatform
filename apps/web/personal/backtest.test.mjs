@@ -24,6 +24,7 @@ const hk = {...us,route:'HK-S',currency:'HKD',net_minor:7800,return_bps:78,max_d
   {side:'SELL',qty:100,at:'2026-01-05T05:01:01.002Z',price_minor:1090,fee_minor:100},
 ]}
 const result = {mode:'BACKTEST',config,metrics:[us,hk]}
+const engine = {name:'bt',version:'1.4.1'}
 const zh = translator('zh-CN')
 const en = translator('en')
 
@@ -129,7 +130,15 @@ async function rejectChangedMetric(valid,field,value) {
 }
 
 test('format both markets on success and distinguish engine failure from other responses',async () => {
-  const rows = await readBacktest(Response.json(result),config)
+  const {rows,engine:source} = await readBacktest(Response.json({...result,engine}),config)
+  assert.deepEqual(source,engine)
+  for (const invalid of [undefined,null,'bt',[engine],{},{name:'bt'},{version:'1.4.1'},
+    {...engine,name:'trend-2-v1'},{...engine,version:'1.4.0'},{...engine,version:['1.4.1']},
+    {...engine,extra:true}]) {
+    const report = await readBacktest(Response.json({...result,engine:invalid}),config)
+    assert.deepEqual(report,{rows:result.metrics,engine:null})
+  }
+  await assert.rejects(readBacktest(Response.json({...result,engine,metrics:[us]}),config),/backtest/)
   assert.deepEqual(displayRows(rows,en),[
     ['US-S','USD','Bought','17.60','0.18%','2.00','0.21%',1,'100.00%'],
     ['HK-S','HKD','Bought','78.00','0.78%','2.00','0.16%',1,'100.00%'],
@@ -149,7 +158,7 @@ test('format both markets on success and distinguish engine failure from other r
     Object.assign(changed.metrics[index],{initial_minor:200000,max_drawdown_bps:drawdown,drawdown_points:points})
     await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/)
     changed.metrics[index].return_bps = bps
-    assert.deepEqual(await readBacktest(Response.json(changed),config),changed.metrics)
+    assert.deepEqual(await readBacktest(Response.json(changed),config),{rows:changed.metrics,engine:null})
   }
   const even = {...us,initial_minor:200000,net_minor:0,return_bps:0,win_rate_bps:0,
     drawdown_points:usPoints(197880,200000),max_drawdown_bps:106,
@@ -198,7 +207,7 @@ test('format both markets on success and distinguish engine failure from other r
     }
     const open = structuredClone(result)
     Object.assign(open.metrics[index],missingQuote,{trades:[buy],fees_minor:100,closed_trades:0,win_rate_bps:null})
-    assert.deepEqual(await readBacktest(Response.json(open),config),open.metrics)
+    assert.deepEqual(await readBacktest(Response.json(open),config),{rows:open.metrics,engine:null})
     const offQuote = new Date(Date.parse(buy.at)+1).toISOString()
     assert.ok(Date.parse(offQuote) < Date.parse(sell.at))
     for (const [base,at,reason] of [
@@ -259,8 +268,9 @@ test('identical zero metrics retain the buy outcome of each market in both langu
     const sent = {'US-S':{qty,min_move_bps:bps},'HK-S':{qty:hkQty,min_move_bps:bps}}
     const metrics = [us,hk].map((m,i) => ({...m,...zero,buy_outcome:codes[i],
       drawdown_points:m.drawdown_points.map(point => ({...point,equity_minor:m.initial_minor}))}))
-    const report = {...result,config:sent,metrics}
-    const rows = await readBacktest(Response.json(report),sent)
+    const report = {...result,config:sent,metrics,engine}
+    const {rows,engine:source} = await readBacktest(Response.json(report),sent)
+    assert.deepEqual(source,engine)
     await rejectChangedMetric(report,'buy_outcome','FILLED')
     await rejectChangedMetric(report,'trades',[us.trades[0]])
     await rejectChangedMetric(report,'net_minor',1760)

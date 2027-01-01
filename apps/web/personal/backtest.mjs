@@ -178,7 +178,13 @@ export async function readBacktest(response,config) {
     if (body?.error === 'BACKTEST_ENGINE_UNAVAILABLE') throw new BacktestEngineUnavailable(body.reason)
   }
   if (response.status !== 200) throw new Error('backtest')
-  return resultRows(await response.json(),config)
+  const data = await response.json()
+  const rows = resultRows(data,config)
+  // Optional for older reports. Only the service identifies the engine used for both markets.
+  const {engine} = data
+  const known = Object.hasOwn(data,'engine') && exact(engine,['name','version']) &&
+    engine.name === 'bt' && engine.version === '1.4.1'
+  return {rows,engine:known ? engine : null}
 }
 
 export async function runBacktest(config,signal) {

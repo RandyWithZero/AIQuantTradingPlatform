@@ -249,6 +249,7 @@ export const messages = {
     '如需回放，请在「回放已确认策略」按钮可用时手动点击。'],
   backtestReconciliationError:['Backtest reconciliation failed. Neither market has a verified result. Check the backtest service before retrying.',
     '回测核算未通过，两市均无可信结果。请先检查回测服务再手动重试。'],
+  backtestEngine:['Execution engine','执行引擎'],
   backtestBuy:['Buy outcome','买入结果'],
   backtestBought:['Bought','已买入'],
   backtestNoSignal:['Buy not triggered','未触发买入'],
