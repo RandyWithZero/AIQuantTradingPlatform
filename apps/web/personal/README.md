@@ -239,7 +239,9 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 | 完整平仓次数或胜率与已入账成交不符，当前无法减仓。请刷新核实。 | Closed trade count or win rate does not match booked fills. Exits unavailable. Refresh and verify. |
 | 卖出未核实，请核对订单与成交，勿重发。 | Sale unverified. Check orders and fills. Do not resubmit. |
 
-账值不符时，工作台撤下账值和减仓表单。点「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。USD、HKD 总现金各从 1,000,000 分起算，扣买入额、加卖出额、扣成交费，只计已入账成交。预留仍在总现金内。
+账值不符时，工作台撤下账值和减仓表单。点「刷新」或等待轮询。有效快照恢复后，按同一策略和币种核对累计费用与已入账成交费之和。
+
+「已入账成交」的「现金变动（含费）」按原币显示。买入扣货款和费用，卖出收货款再扣费用。按净额显示流入、流出或无变动。USD、HKD 总现金各从 1,000,000 分起算，逐笔加上本币变动即可核账。费用已扣一次，拒单和预留不产生现金流。盈亏另见「策略表现」。
 
 仅当同一策略和币种有配对成交且买卖股数相抵时，用卖出额减买入额再减逐笔费用，分别核已实现盈亏和有值的净盈亏。估值未知时净盈亏仍显示「未知」。
 
@@ -249,7 +251,9 @@ node personal/browser.mjs US-S STOP "$STOP_DIGEST"
 
 只有当次快照通过其余检查并明确允许 `stop` 时，才能使用「紧急停止」。处于 `REVIEW`、`STOPPED` 或急停请求处理中时，按钮禁用。卖出未决本身不阻止急停。
 
-On a mismatch, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with booked fees by strategy and currency. USD and HKD each start at 1,000,000 cents. For booked fills only, subtract purchases, add sales and subtract fees. Total cash includes reserves.
+On a mismatch, the desk removes the ledger and sale form. Select **Refresh** or wait for the next poll. Once a valid snapshot returns, compare cumulative fees with booked fees by strategy and currency.
+
+In **Booked fills**, **Cash change (after fees)** shows the inflow, outflow or zero change in the fill currency. Purchases debit cost plus fees. Sales credit proceeds less fees. Add these signed amounts to the opening 1,000,000 cents for each currency separately. Each fee is already included once. Rejections and reservations leave total cash unchanged. See **Strategy results** for P&L.
 
 For each strategy and currency with matched fills and equal shares bought and sold, compare sales less purchases and all fill fees against realized P&L and, when available, net P&L. Missing valuations keep net P&L marked **Unknown**.
 
@@ -266,6 +270,8 @@ node --test personal/state.test.mjs
 node personal/browser.mjs US-S EXIT
 node personal/browser.mjs HK-S EXIT
 ```
+
+两市 `EXIT` 预期各三笔现金变动，按买入、首次减仓、清仓顺序，美分为 −10100、+3972、+5828，港分为 −400100、+202900、+196900。各自清仓后本币总现金为 999700 分，另一币不变。320 像素宽下换语复核三行的列名、方向、金额和币种。
 
 仅 `HK-S EXIT` 在首次配置确收后、启动计时前增加一次原服务回测。模拟仍暂停，美股回测输入保留 1 股、102 基点。点击「带入已确认参数」将港股从 100 股、83 基点改为实收配置的 200 股、0 基点。此步只允许原定状态轮询。另点「运行回测」才允许一次 `POST /api/backtest`，核两市请求、配置回显及中英结果。港股预期净收益 158.00 HKD、收益率 1.58%、费用 2.00 HKD、最大回撤 0.31%、平仓一笔、胜率 100.00%。美股预期零笔，胜率留空。
 

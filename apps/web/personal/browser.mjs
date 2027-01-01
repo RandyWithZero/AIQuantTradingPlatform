@@ -55,6 +55,7 @@ const us = route === 'US-S'
 const qty = us ? 10 : 200
 const currency = us ? 'USD' : 'HKD'
 const cash = us ? 989900 : 599900
+const openingCashText = en => (en ? 'Outflow ' : '流出 ')+(us ? '−101.00 USD' : '−4001.00 HKD')
 const tape = (us ? [1000,1020,990,950] : [2000,2040,1980,1900]).map((price_minor,i) =>
   ({route,price_minor,at:'2026-03-09T'+(us ? '13:30' : '05:00')+':0'+i+'.000Z'}))
 
@@ -175,6 +176,7 @@ async function checkPage(page,data,en) {
   assert.equal(await fills.locator('tbody tr').count(),1)
   assert.deepEqual((await fills.locator('td').allTextContents()).slice(0,2),
     [data.fills[0].execution_id,data.orders[0].order_id])
+  assert.equal(await fills.locator('td').nth(9).textContent(),openingCashText(en))
 }
 
 // Sample the DOM on every animation callback, including while a GET is busy.
@@ -351,7 +353,7 @@ async function checkDelayedReopen(page,data,reads) {
       orders:[order.order_id,order.strategy,order.route,order.currency,side,String(order.qty),
         money(order.price_minor),en ? 'Filled' : '已成交','—',stamp(order.at)],
       fills:[fill.execution_id,fill.order_id,fill.strategy,fill.route,fill.currency,side,String(fill.qty),
-        money(fill.price_minor),money(fill.fee_minor),stamp(fill.at)],
+        money(fill.price_minor),money(fill.fee_minor),openingCashText(en),stamp(fill.at)],
     }
   }
   const books = data.accounts.map(a => {

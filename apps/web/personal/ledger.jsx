@@ -1,5 +1,5 @@
 import {Panel,Grid} from './shell.jsx'
-import {accountView,eventLabel,hundredths as amount,metricRow} from './state.mjs'
+import {accountView,eventLabel,fillRows,hundredths as amount,metricRow} from './state.mjs'
 import {orderLabel,reasonLabel} from './exit.mjs'
 
 const stamp = iso => <time dateTime={iso}>{iso.replace('T',' ').replace('Z',' UTC')}</time>
@@ -11,7 +11,7 @@ function changeCell(text,tone,label) {
 }
 
 export function Ledger({data,t}) {
-  const {accounts,orders,fills,metrics,logs} = data
+  const {accounts,orders,metrics,logs} = data
   const strategy = t('strategy')
   const money = t('currency')
   const shares = t('shares')
@@ -31,9 +31,8 @@ export function Ledger({data,t}) {
       orders.map(o => [o.order_id,o.strategy,o.route,o.currency,direction(o),o.qty,amount(o.price_minor),
         orderLabel(o.status,t),o.reason ? reasonLabel(o.reason,t)+' · '+o.reason : '—',stamp(o.at)])],
     ['fills',t('fills'),'account',
-      [t('executionId'),order,strategy,route,money,side,shares,price,fees,'UTC'],
-      fills.map(f => [f.execution_id,f.order_id,f.strategy,f.route,f.currency,direction(f),f.qty,
-        amount(f.price_minor),amount(f.fee_minor),stamp(f.at)])],
+      [t('executionId'),order,strategy,route,money,side,shares,price,fees,t('cashChange'),'UTC'],
+      fillRows(data,t,stamp)],
     ['events',t('log'),'info',[t('code'),t('meaning'),'UTC'],
       logs.map(l => [l.code,eventLabel(l.code,t),stamp(l.at)])],
   ]

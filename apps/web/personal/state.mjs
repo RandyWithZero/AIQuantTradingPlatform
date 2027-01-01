@@ -29,7 +29,12 @@ const transaction = row => stock(row) && name(row.order_id) && name(row.strategy
 export function hundredths(value) {
   if (value === null) return '—'
   if (!integer(value)) throw new RangeError('Invalid minor units')
-  const digits = String(Math.abs(value)).padStart(3,'0')
+  return formatHundredths(value)
+}
+
+// Keep exact fill products as BigInt through the decimal split.
+function formatHundredths(value) {
+  const digits = String(value < 0 ? -value : value).padStart(3,'0')
   return (value < 0 ? '−' : '')+digits.slice(0,-2)+'.'+digits.slice(-2)
 }
 
@@ -273,6 +278,18 @@ export function feesMatch({fees_minor,fills}) {
 
 const shareChange = fill => fill.side === 'SELL' ? -BigInt(fill.qty) : BigInt(fill.qty)
 const cashChange = fill => -shareChange(fill) * BigInt(fill.price_minor) - BigInt(fill.fee_minor)
+
+function fillCashText(fill,t) {
+  const change = cashChange(fill)
+  const direction = change < 0n ? t('outflow') : change > 0n ? t('inflow') : t('noCashChange')
+  return direction+' '+(change > 0n ? '+' : '')+formatHundredths(change)+' '+fill.currency
+}
+
+export function fillRows({fills},t,stamp = at => at) {
+  return fills.map(f => [f.execution_id,f.order_id,f.strategy,f.route,f.currency,
+    f.side === 'SELL' ? t('sell') : t('buy'),f.qty,hundredths(f.price_minor),hundredths(f.fee_minor),
+    fillCashText(f,t),stamp(f.at)])
+}
 
 // Match the ledger's exact Fraction rounding to the nearest even basis point on ties.
 function winRateBps(wins,closed) {

@@ -6,10 +6,11 @@ import {controller,controlNotice,readNotice,readResponse} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerFieldError,integerInput,
-  metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
+  fillRows,metricRow,readState,permitted,stoppedLabel,validConfig} from './state.mjs'
 
 const zh = translator('zh-CN')
 const en = translator('en')
+const cashTexts = (data,t) => fillRows(data,t).map(row => row[9])
 const warningText = t => t === zh ? '卖出未核实，请核对订单与成交，勿重发。' :
   'Sale unverified. Check orders and fills. Do not resubmit.'
 
@@ -105,6 +106,17 @@ test('keep cents and basis points exact, including real zero and missing observa
   assert.throws(() => hundredths(undefined))
   const data = snapshot()
   assert.equal(readState(data).metrics[0].win_rate_bps,null)
+  const [buy] = data.fills // Legacy BUY, one share at 100 cents, zero fee.
+  const sale = {...buy,side:'SELL'}
+  for (const t of [zh,en]) {
+    const out = t === zh ? '流出 ' : 'Outflow '
+    const incoming = t === zh ? '流入 ' : 'Inflow '
+    assert.deepEqual(fillRows(data,t)[0].slice(5,10),[t === zh ? '买入' : 'Buy',1,'1.00','0.00',out+'−1.00 USD'])
+    const fills = [99,100,101].map(fee_minor => ({...sale,fee_minor}))
+    fills.push({...sale,qty:3,price_minor:Number.MAX_SAFE_INTEGER})
+    assert.deepEqual(cashTexts({fills},t),[incoming+'+0.01 USD',
+      t === zh ? '无变动 0.00 USD' : 'No change 0.00 USD',out+'−0.01 USD',incoming+'+270215977642229.73 USD'])
+  }
   for (const t of [zh,en]) assert.deepEqual(metricRow(data.metrics[0],t),
     ['demo','USD','0.00','0.00%','0.00','—','0.00%','0.00',0])
   data.fills[0].currency = 'HKD'
@@ -357,6 +369,15 @@ async function checkLedgerReceipt(before,command,after,fault) {
 }
 
 async function checkClosingMetrics(partial,command,flat) {
+  const usd = flat.config.route === 'US-S'
+  for (const t of [zh,en]) {
+    const out = t === zh ? '流出 ' : 'Outflow '
+    const incoming = t === zh ? '流入 ' : 'Inflow '
+    const cash = usd ? [out+'−101.00 USD',incoming+'+39.72 USD',incoming+'+58.28 USD'] :
+      [out+'−4001.00 HKD',incoming+'+2029.00 HKD',incoming+'+1969.00 HKD']
+    assert.deepEqual(cashTexts(partial,t),cash.slice(0,2))
+    assert.deepEqual(cashTexts(flat,t),cash)
+  }
   const pnl = {
     field:'pnl',cn:'清仓盈亏与已入账成交不符，当前无法减仓。请刷新核实。',
     english:'Closed position P&L does not match booked fills. Exits unavailable. Refresh and verify.',
@@ -454,8 +475,10 @@ test('an exit requires explicit permission, a current decision and whole market 
     assert.equal(current,frame)
     assert.equal(permitted(current,'exit'),false)
     assert.deepEqual(current.fills,hk.fills)
-    for (const t of [zh,en])
+    for (const t of [zh,en]) {
+      assert.deepEqual(cashTexts(current,t),[t === zh ? '流出 −4001.00 HKD' : 'Outflow −4001.00 HKD'])
       assert.deepEqual(accountView(current.accounts[1],current,t).fields.slice(2,4).map(([,v]) => v),[200,100])
+    }
     await pending.update(first)
   }
   assert.deepEqual(pending.calls,['GET','GET'])
@@ -684,6 +707,11 @@ test('the exit baseline copies only the selling strategy and currency',() => {
   data.accounts[0].cash_minor += 10130
   Object.assign(metric,{fees_minor:150,realized_minor:30,net_minor:30,return_bps:0,closed_trades:1,win_rate_bps:10000})
   assert.equal(readState(data),data)
+  for (const t of [zh,en]) {
+    const out = t === zh ? '流出 ' : 'Outflow '
+    assert.deepEqual(cashTexts(data,t),[out+'−4000.50 HKD',out+'−100.50 USD',out+'−101.00 USD',
+      (t === zh ? '流入 ' : 'Inflow ')+'+101.30 USD'])
+  }
   metric.win_rate_bps = 0
   assert.throws(() => readState(data),/unmatched trades/)
   metric.win_rate_bps = 10000
@@ -796,6 +824,8 @@ test('declined sales show the supplied reason and never become booked',async () 
   assert.equal(latest.outcome,'rejected')
   assert.equal(latest.reason,'LIMIT_EXCEEDED')
   for (const key of ['accounts','metrics','quotes','fills']) assert.deepEqual(latest.data[key],before[key])
+  for (const t of [zh,en])
+    assert.deepEqual(cashTexts(latest.data,t),[t === zh ? '流出 −101.00 USD' : 'Outflow −101.00 USD'])
   const order = latest.data.orders.at(-1)
   assert.equal(orderLabel(order.status,zh),'已拒绝')
   assert.equal(orderLabel(order.status,en),'Rejected')
@@ -1051,6 +1081,11 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
 
   test(route+' separates HOLD, risk rejection and pending BUY without a mark',() => {
     const data = unbooked()
+    function checkNoFlow() {
+      const state = readState(data)
+      for (const t of [zh,en]) assert.deepEqual(fillRows(state,t),[])
+      assert.deepEqual(state.accounts.map(a => a.cash_minor),[1000000,1000000])
+    }
     const order = data.orders.pop()
     data.first_frame.action = 'HOLD'
     for (const threshold of [102,0]) {
@@ -1062,6 +1097,7 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     assert.throws(() => readState(data),/first frame/)
     data.first_frame.action = 'BUY'
     assert.equal(readState(data).first_frame.min_move_bps,0)
+    checkNoFlow()
     assert.throws(() => readState({...data,orders:[]}),/first frame/)
     assert.throws(() => readState({...data,orders:[{...data.orders[0],price_minor:order.price_minor+1}]}),/first frame/)
     data.quotes = []
@@ -1071,6 +1107,7 @@ for (const [route,make,reference] of [['US-S',bought,990],['HK-S',hkBought,1980]
     for (const status of ['READY','ATTEMPTED','CONFIRMED']) {
       data.orders = [{...order,status}]
       assert.equal(readState(data).orders[0].status,status)
+      checkNoFlow()
       for (const t of [zh,en]) assert.notEqual(orderLabel(status,t),t('filled'))
     }
   })

@@ -1,6 +1,58 @@
 import assert from 'node:assert/strict'
 import {checkFirstFrame} from './buy-limit.browser.mjs'
 
+// Independent EXIT fixture amounts in cents, in booking order. The rejected sale has no row.
+async function checkFillCash(page,data,en,count) {
+  const us = data.config.route === 'US-S'
+  const expected = us ? [-10100n,3972n,5828n] : [-400100n,202900n,196900n]
+  const balances = {USD:1000000n,HKD:1000000n}
+  const table = page.getByRole('table',{name:en ? 'Booked fills' : '已入账成交',exact:true})
+  const header = en ? 'Cash change (after fees)' : '现金变动（含费）'
+  assert.equal(await table.locator('th').nth(9).textContent(),header)
+  const rows = table.locator('tbody tr')
+  assert.equal(data.fills.length,count)
+  assert.equal(await rows.count(),count)
+  for (const [i,f] of data.fills.entries()) {
+    const cells = rows.nth(i).locator('td')
+    const cash = cells.nth(9)
+    assert.equal(await cash.getAttribute('data-label'),header)
+    const [direction,amount,code] = (await cash.textContent()).split(' ')
+    assert.equal(code,us ? 'USD' : 'HKD')
+    assert.equal(code,f.currency)
+    assert.equal(direction,expected[i] < 0n ? (en ? 'Outflow' : '流出') : (en ? 'Inflow' : '流入'))
+    assert.match(amount,/^[+−]\d+\.\d{2}$/)
+    const cents = BigInt(amount.replace('−','-').replace('.',''))
+    assert.equal(cents,expected[i])
+    const gross = BigInt(f.qty)*BigInt(f.price_minor)
+    assert.equal(cents,(f.side === 'SELL' ? gross : -gross)-BigInt(f.fee_minor))
+    balances[code] += cents
+    const side = f.side === 'SELL' ? (en ? 'Sell' : '卖出') : (en ? 'Buy' : '买入')
+    assert.deepEqual(await cells.allTextContents(),[
+      f.execution_id,f.order_id,f.strategy,f.route,code,side,String(f.qty),
+      (f.price_minor/100).toFixed(2),(f.fee_minor/100).toFixed(2),[direction,amount,code].join(' '),
+      f.at.replace('T',' ').replace('Z',' UTC')])
+    if (page.viewportSize().width === 320) {
+      assert.ok(await cash.evaluate(cell => {
+        cell.scrollIntoView({block:'center'})
+        const value = cell.querySelector('span')
+        const r = value.getBoundingClientRect()
+        const label = getComputedStyle(cell,'::before')
+        return innerWidth === 320 && label.content !== 'none' && label.visibility === 'visible' &&
+          value.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+          document.elementFromPoint(r.left+r.width/2,r.top+r.height/2) === value &&
+          r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth &&
+          r.top >= 0 && r.bottom <= innerHeight && cell.scrollWidth <= cell.clientWidth &&
+          document.documentElement.scrollWidth <= innerWidth
+      }))
+    }
+  }
+  for (const a of data.accounts) {
+    assert.equal(balances[a.currency],BigInt(a.cash_minor))
+    const book = page.locator('.book').filter({hasText:' · '+a.currency})
+    assert.equal(await book.locator('dd').first().textContent(),(a.cash_minor/100).toFixed(2))
+  }
+}
+
 async function checkExitDecision(page,data,route,en) {
   assert.equal(data.config.min_move_bps,102)
   await checkFirstFrame(page,data,route,en,'FILLED',0)
@@ -33,9 +85,7 @@ export async function checkReopenedExit(page,data,lang) {
   const amount = minor => (minor/100).toFixed(2)
   const side = row => row.side === 'SELL' ? (en ? 'Sell' : '卖出') : (en ? 'Buy' : '买入')
   const orders = table(en ? 'Orders and risk checks' : '订单与风控')
-  const fills = table(en ? 'Booked fills' : '已入账成交')
   assert.equal(await orders.count(),4)
-  assert.equal(await fills.count(),3)
   for (const [i,o] of data.orders.entries()) {
     const result = i === 1 ? [en ? 'Rejected' : '已拒绝',
       en ? 'Risk limit exceeded · LIMIT_EXCEEDED' : '超过风控限额 · LIMIT_EXCEEDED'] :
@@ -43,10 +93,7 @@ export async function checkReopenedExit(page,data,lang) {
     assert.deepEqual(await orders.nth(i).locator('td').allTextContents(),[
       o.order_id,o.strategy,o.route,o.currency,side(o),String(o.qty),amount(o.price_minor),...result,stamp(o.at)])
   }
-  for (const [i,f] of data.fills.entries())
-    assert.deepEqual(await fills.nth(i).locator('td').allTextContents(),[
-      f.execution_id,f.order_id,f.strategy,f.route,f.currency,side(f),String(f.qty),
-      amount(f.price_minor),amount(f.fee_minor),stamp(f.at)])
+  await checkFillCash(page,data,en,3)
   const loss = en ? 'Loss' : '亏损'
   assert.deepEqual(await table(en ? 'Strategy results' : '策略表现').locator('td').allTextContents(),
     ['demo',us ? 'USD' : 'HKD','−3.00 '+loss,'−0.03% '+loss,'3.00','0.00%',us ? '0.03%' : '0.71%','−3.00','1'])
@@ -101,6 +148,7 @@ export async function exerciseExit(page,paused,press,writes) {
     assert.deepEqual(values,Object.fromEntries(Object.entries(config).map(([key,value]) => [key,String(value)])))
   }
   const beforeEdit = writes.slice()
+  await checkFillCash(page,paused,false,1)
   assert.equal(paused.config.stop_loss_bps,500)
   // Change just one setting at a time. Only HK order size needs whole lots.
   const size = page.getByRole('spinbutton',{name:/每单股数/})
@@ -197,7 +245,7 @@ export async function exerciseExit(page,paused,press,writes) {
     const result = cells(en ? 'Orders and risk checks' : '订单与风控','tbody tr:last-child td')
     assert.deepEqual((await result.allTextContents()).slice(7,9),en ?
       ['Rejected','Risk limit exceeded · LIMIT_EXCEEDED'] : ['已拒绝','超过风控限额 · LIMIT_EXCEEDED'])
-    assert.equal(await cells(en ? 'Booked fills' : '已入账成交','tbody tr').count(),1)
+    await checkFillCash(page,denied,en,1)
   }
 
   // Use the latest acknowledged limits, not the initial pause defaults.
@@ -274,6 +322,7 @@ export async function exerciseExit(page,paused,press,writes) {
         await page.locator('button[lang="'+lang+'"]').click()
       const en = lang === 'en'
       await checkExitDecision(page,after,route,en)
+      await checkFillCash(page,after,en,i+2)
       const [strategy,unit,net,rate,...metricTail] = stats
       const outcome = i === 0 && !us ? (en ? 'Gain' : '盈利') : (en ? 'Loss' : '亏损')
       const rateOutcome = i === 0 && us ? (en ? 'Flat' : '持平') : outcome
@@ -300,5 +349,12 @@ export async function exerciseExit(page,paused,press,writes) {
   assert.ok(await apply.isDisabled())
   await stopLoss.fill(String(accepted))
   assert.ok(await start.isEnabled())
+  const viewport = page.viewportSize()
+  await page.setViewportSize({width:320,height:viewport.height})
+  for (const lang of ['en','zh-CN']) {
+    await page.locator('button[lang="'+lang+'"]').click()
+    await checkFillCash(page,before,lang === 'en',3)
+  }
+  await page.setViewportSize(viewport)
   return before
 }
