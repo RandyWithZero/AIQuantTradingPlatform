@@ -261,6 +261,12 @@ class Engine:
         """Export only validated, saved settings, including the legacy threshold default."""
         return settings(self._load()["config"])
 
+    def run_status(self):
+        """Read the sealed desk status without replaying the account journal."""
+        status = self._load()["status"]
+        require(type(status) is str and status in ACTIONS, "INVALID_RUN_STATUS")
+        return status
+
     def state(self):
         s = self._load()
         s.pop("opening_quote", None)

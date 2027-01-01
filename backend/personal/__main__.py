@@ -109,14 +109,15 @@ class Desk(BaseHTTPRequestHandler):
             if backtest:
                 from backend.backtest.offline import BacktestUnavailable, run, validate_config
 
+                # Only request errors belong to the 400 path. A queued STOP
+                # must not wait for a cold bt import while the desk is running.
+                validate_config(command)
                 try:
-                    # Controls share this thread. Don't let a cold engine import
-                    # hold a queued STOP past the next trading deadline.
-                    if self.server.engine.state()["status"] == "RUNNING":
-                        validate_config(command)  # malformed requests still get 400
-                        return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+                    if self.server.engine.run_status() == "RUNNING":
+                        raise BacktestUnavailable("RUNNING")
                     result = run(command)
-                except BacktestUnavailable:
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error):
+                    # Includes BacktestUnavailable and unreadable desk evidence.
                     return self._send(503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
             else:
                 result = self.server.engine.control(command)
@@ -143,7 +144,7 @@ def main():
         deadline = None
         while True:
             # Never catch up missed ticks. A confirmed pause/stop fences the next step.
-            if engine.state()["status"] != "RUNNING":
+            if engine.run_status() != "RUNNING":
                 deadline = None
             elif deadline is None:
                 deadline = time.monotonic() + 2

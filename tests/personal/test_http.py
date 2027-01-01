@@ -9,6 +9,8 @@ import time
 from contextlib import ExitStack, closing, contextmanager
 from http.client import HTTPConnection
 from os.path import samestat
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -456,6 +458,32 @@ def backtest_config():
     return {"US-S": {"qty": 10, "min_move_bps": 0}, "HK-S": {"qty": 100, "min_move_bps": 0}}
 
 
+@contextmanager
+def backtest_reads_only(demo, *, refused):
+    """Observe the request separately from control replies and scheduled ticks."""
+    from backend.backtest import event_engine, offline
+
+    statements = []
+    with ExitStack() as checks:
+        uri = Path(demo.file.name).as_uri() + "?mode=ro"
+        observer = checks.enter_context(closing(sqlite3.connect(uri, uri=True)))
+        version = data_version(observer)
+        rows = [observer.execute(sql).fetchall() for sql in QUERIES.values()]
+        demo.db.set_trace_callback(statements.append)
+        checks.callback(demo.db.set_trace_callback, None)
+        forbidden = [(book, "snapshot")]
+        if refused:
+            forbidden.extend([(offline, "run"), (event_engine, "_dependencies")])
+        guards = [checks.enter_context(patch.object(obj, name, side_effect=AssertionError(name)))
+                  for obj, name in forbidden]
+        yield statements
+        for guard in guards:
+            guard.assert_not_called()
+        assert not demo.db.in_transaction
+        assert [observer.execute(sql).fetchall() for sql in QUERIES.values()] == rows
+        assert data_version(observer) == version
+
+
 @pytest.mark.parametrize("stop", [True, False], ids=["queued-stop", "normal-tick"])
 def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
     """Drive main's serial loop with two real queued requests and no wall-clock sleeps."""
@@ -504,11 +532,14 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
             now = 1.9
             if stop:
                 pending = queue("/api/control", {"action": "stop"})
-            handle()
-            response = report.getresponse()
-            assert response.status == 503
-            assert json.loads(response.read()) == {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
-            yield
+            with patch.object(book, "snapshot", wraps=book.snapshot) as snapshot:
+                handle()
+                response = report.getresponse()
+                assert response.status == 503
+                assert json.loads(response.read()) == {"error": "BACKTEST_ENGINE_UNAVAILABLE"}
+                yield
+                # Include the loop's deadline check before the next dispatch.
+                snapshot.assert_not_called()
             # The next dispatch crosses t=2. A cold import in the previous
             # dispatch would already have triggered the opening BUY.
             now = 2.1
@@ -527,14 +558,13 @@ def test_http_offline_backtest_first_deadline(tmp_path, monkeypatch, stop):
             assert loads == []
             raise Finished
 
-        script = requests()
+        script = clients.enter_context(closing(requests()))
         monkeypatch.setattr(server, "handle_request", lambda: next(script))
         with pytest.raises(Finished):
             cli.main()
 
 
-def test_http_offline_backtest_retry_after_pause(tmp_path, monkeypatch):
-    from backend.backtest import offline
+def test_http_offline_backtest_retry_after_pause(tmp_path):
     from test_demo import desk
 
     config = backtest_config()
@@ -542,16 +572,55 @@ def test_http_offline_backtest_retry_after_pause(tmp_path, monkeypatch):
         command = dict(action="start", config=demo.state()["config"])
         code, running = request("POST", "/api/control", command)
         assert code == 200 and running["status"] == "RUNNING"
-        with monkeypatch.context() as guard:
-            guard.setattr(offline, "run", lambda _: pytest.fail("started backtest while running"))
+        with backtest_reads_only(demo, refused=True) as statements:
             assert request("POST", "/api/backtest", {}) == (400, {"error": "INVALID_BACKTEST"})
+            assert statements == []
             assert request("POST", "/api/backtest", config) == (503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
-            assert demo.state() == running
+            assert statements == ["SELECT body,seal FROM demo WHERE id=1"]
+        assert demo.state() == running
         code, paused = request("POST", "/api/control", {"action": "pause"})
         assert code == 200 and paused["status"] == "PAUSED"
-        code, report = request("POST", "/api/backtest", config)
+        with backtest_reads_only(demo, refused=False) as statements:
+            code, report = request("POST", "/api/backtest", config)
+            assert statements == ["SELECT body,seal FROM demo WHERE id=1"]
         assert code == 200 and [row["net_minor"] for row in report["metrics"]] == [1760, 7800]
         assert demo.state() == paused
+
+
+@pytest.mark.parametrize("fault", ["seal", "missing", "unknown", "read-error"])
+def test_http_offline_backtest_untrusted_status(tmp_path, fault):
+    from test_demo import desk
+
+    with desk(tmp_path) as (demo, request):
+        demo.control(dict(action="start", config=demo.state()["config"]))
+        demo.tick()
+        paused = demo.control({"action": "pause"})
+        assert paused["status"] == "PAUSED" and len(paused["fills"]) == 1
+        # Even a plausible PAUSED value needs an intact seal. Conversely,
+        # a valid seal alone does not establish a recognized status.
+        if fault == "seal":
+            demo.db.execute("UPDATE demo SET seal='broken' WHERE id=1")
+        elif fault != "read-error":
+            state = demo._load()
+            if fault == "missing":
+                del state["status"]
+            else:
+                state["status"] = "UNKNOWN"
+            demo.db.execute("UPDATE demo SET body=?, seal=? WHERE id=1",
+                            (json.dumps(state).encode(), digest(state)))
+        with backtest_reads_only(demo, refused=True) as statements, patch.object(
+                demo, "_load", wraps=demo._load) as load:
+            if fault == "read-error":
+                load.side_effect = sqlite3.OperationalError("unreadable")
+            bad = backtest_config()
+            bad["HK-S"]["qty"] = 101
+            assert request("POST", "/api/backtest", bad) == (400, {"error": "INVALID_BACKTEST"})
+            load.assert_not_called()
+            assert statements == []
+            assert request("POST", "/api/backtest", backtest_config()) == (
+                503, {"error": "BACKTEST_ENGINE_UNAVAILABLE"})
+            load.assert_called_once_with()
+            assert statements == ([] if fault == "read-error" else ["SELECT body,seal FROM demo WHERE id=1"])
 
 
 def test_http_offline_backtest_engine_missing(tmp_path, monkeypatch):
