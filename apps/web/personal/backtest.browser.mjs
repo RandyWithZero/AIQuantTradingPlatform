@@ -23,12 +23,47 @@ function backtestPanel(page) {
       assert.deepEqual(await cells.allTextContents(),expected)
     }
   }
-  return {panel,table,fields,submit,copy,source,language,inputs,checkRows}
+  // Each invalid edit clears a verified result until the next explicit submission.
+  async function checkInvalidEdit(index,raw,valid) {
+    const input = fields.nth(index)
+    const locale = await page.locator('html').getAttribute('lang')
+    const traffic = () => page.evaluate(() => {
+      const {fetches,reads,extra} = window.navReads
+      return {otherFetches:fetches-reads,extraStateReads:extra}
+    })
+    const before = await traffic()
+    assert.ok(await table.isVisible())
+    assert.equal(await input.inputValue(),valid)
+    await input.fill(raw)
+    assert.equal(await table.count(),0)
+    assert.ok(await submit.isDisabled())
+    await input.press('Enter')
+    for (const lang of [locale === 'en' ? 'zh-CN' : 'en',locale]) {
+      await language(lang)
+      assert.equal(await page.locator('html').getAttribute('lang'),lang)
+      assert.equal(await table.count(),0)
+      assert.equal(await input.inputValue(),raw)
+      assert.equal(await input.getAttribute('aria-errormessage'),'backtest-integer-error')
+      assert.equal(await panel.locator('#backtest-integer-error').textContent(),lang === 'en' ?
+        'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
+      assert.ok(await submit.isDisabled())
+      assert.ok(await page.locator('button.stop').isEnabled())
+      assert.deepEqual(await traffic(),before)
+    }
+    await input.fill(valid)
+    assert.equal(await input.inputValue(),valid)
+    assert.equal(await input.getAttribute('aria-errormessage'),null)
+    assert.equal(await panel.locator('#backtest-integer-error').count(),0)
+    assert.ok(await submit.isEnabled())
+    assert.equal(await table.count(),0)
+    assert.deepEqual(await traffic(),before)
+  }
+  return {panel,table,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit}
 }
 
 // HK-S EXIT only. Forward real polls and a single deliberate backtest, never a control.
 export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
-  const {panel,table,fields,submit,copy,source,language,inputs,checkRows} = backtestPanel(page)
+  const {panel,table,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit} = backtestPanel(page)
   const {route,qty,min_move_bps} = paused.config
   assert.deepEqual([paused.status,route,qty,min_move_bps],['PAUSED','HK-S',200,0])
   const config = {'US-S':{qty:1,min_move_bps:102},'HK-S':{qty,min_move_bps}}
@@ -84,14 +119,16 @@ export async function exerciseConfirmedHK(page,origin,paused,checkPaused) {
     await checkRows(locale,['US-S','USD','0.00','0.00%','0.00','0.00%','0',''],
       ['HK-S','HKD','158.00','1.58%','2.00','0.31%','1','100.00%'])
   }
+  await checkInvalidEdit(3,'1e-400','0')
   await checkPaused(1)
+  assert.equal(await table.count(),0)
   assert.deepEqual(await inputs(),expected)
   assert.deepEqual(unexpected,[])
   await page.unroute('**/*',guard)
 }
 
 export async function exerciseBacktest(page,origin,initial) {
-  const {panel,table,fields,submit,copy,source,language,inputs,checkRows} = backtestPanel(page)
+  const {panel,table,fields,submit,copy,source,language,inputs,checkRows,checkInvalidEdit} = backtestPanel(page)
   const draft = page.locator('#order-size')
   const signal = page.locator('input[name=min_move_bps]')
   let sample = null
@@ -159,27 +196,8 @@ export async function exerciseBacktest(page,origin,initial) {
   await checkRows('zh-CN',ten,hk)
   await page.locator('button[lang="en"]').click()
   await checkRows('en',ten,hk)
-  for (const [i,raw,valid] of [[2,'100.000000000000001','100'],[1,'1e-400','0']]) {
-    const input = fields.nth(i)
-    await input.fill(raw)
-    assert.ok(await submit.isDisabled())
-    await input.press('Enter')
-    for (const lang of ['zh-CN','en']) {
-      await language(lang)
-      assert.equal(await table.count(),0)
-      assert.equal(await input.inputValue(),raw)
-      assert.equal(await input.getAttribute('aria-errormessage'),'backtest-integer-error')
-      assert.equal(await panel.locator('#backtest-integer-error').textContent(),lang === 'en' ?
-        'Enter a whole number in range using digits only.' : '请在允许范围内输入整数，只用数字。')
-      assert.ok(await submit.isDisabled())
-      assert.ok(await page.locator('button.stop').isEnabled())
-      await checkLocal()
-    }
-    await input.fill(valid)
-    assert.equal(await panel.locator('#backtest-integer-error').count(),0)
-    assert.ok(await submit.isEnabled())
-    await checkLocal()
-  }
+  await checkInvalidEdit(2,'100.000000000000001','100')
+  await checkLocal()
   await fields.nth(0).fill('1')
   assert.equal(await table.count(),0)
   await run(1,0)
