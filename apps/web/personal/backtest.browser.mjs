@@ -399,8 +399,8 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
       'Backtest failed. The service could not verify the simulator status. Check the status first.',
       '回测失败。服务无法确认模拟状态，请先核实状态。']],
     [{reason:'DEPENDENCY_UNAVAILABLE'},[
-      'Backtest failed. A required dependency is unavailable. Check the offline dependencies and their versions.',
-      '回测失败。回测依赖不可用，请检查离线依赖及其版本。']],
+      'A backtest dependency is unavailable. Neither market has a result. Check the offline dependency versions. The desk will not switch engines or start a replay automatically. To run a separate replay, select “Replay saved strategy”.',
+      '回测依赖不可用，本次两市均无回测结果。请核对离线依赖版本。工作台不会自动切换引擎或启动回放。如需单独回放，请手动点击「回放已确认策略」。']],
     [{reason:'RECONCILIATION_FAILED'},[
       'Backtest reconciliation failed. Neither market has a verified result. Check the backtest service before retrying.',
       '回测核算未通过，两市均无可信结果。请先检查回测服务再手动重试。']],
@@ -427,6 +427,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     assert.deepEqual(await inputs(),defaultInputs)
     assert.equal(await submit.isEnabled(),!running)
     assert.ok(await page.locator('button.stop').isEnabled())
+    assert.ok(await replay.getByRole('button',{name:en ? 'Replay saved strategy' : '回放已确认策略',exact:true}).isVisible())
     await checkReplay(replay,saved,en)
     assert.equal(await page.evaluate(() => window.navReads.fetches - window.navReads.reads),requests)
     await checkLocal()
