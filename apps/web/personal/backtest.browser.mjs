@@ -405,6 +405,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   const draft = page.locator('#order-size')
   const signal = page.locator('input[name=min_move_bps]')
   let sample = null
+  let failRead = false
   let submitting = false
   let interceptedReply = null
   let readingReplay = false
@@ -412,8 +413,10 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   const unexpected = []
   await page.route('**/*',async route => {
     const request = route.request()
-    if (request.method() === 'GET' && request.url() === origin+'/api/state')
+    if (request.method() === 'GET' && request.url() === origin+'/api/state') {
+      if (failRead) return route.fulfill({status:503,json:{}})
       return sample ? route.fulfill({json:sample}) : route.continue()
+    }
     if (readingReplay && request.method() === 'GET' && request.url() === origin+'/api/strategy-replay' && request.postData() === null) {
       readingReplay = false
       return route.continue()
@@ -500,6 +503,30 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await checkReplay(replay,saved,true)
   // Only the displayed status changes. Never start or pause the service.
   const status = page.locator('.state strong')
+  async function checkReadLoss(expected,canSubmit) {
+    const nonPoll = () => page.evaluate(() => window.navReads.fetches - window.navReads.reads)
+    const before = await nonPoll()
+    failRead = true
+    await status.filter({hasText:'状态不可用'}).waitFor()
+    assert.equal(await page.locator('.desk,#backtest,#strategy-replay,input,table').count(),0)
+    assert.deepEqual(await page.locator('button.stop,.actions button:not(:first-child)')
+      .evaluateAll(buttons => buttons.map(button => button.disabled)),[true,true,true])
+    assert.equal(await nonPoll(),before)
+    failRead = false
+    await checkPausedPoll(initial)
+    await panel.waitFor()
+    for (const lang of ['zh-CN','en','zh-CN']) {
+      if (await page.locator('html').getAttribute('lang') !== lang) await language(lang)
+      assert.equal(await page.locator('html').getAttribute('lang'),lang)
+      assert.deepEqual(await inputs(),expected)
+      assert.equal(await submit.isEnabled(),canSubmit)
+      assert.equal(await panel.locator('#backtest-results,table,article,.drawdown-points,[role=alert]').count(),0)
+      assert.equal(await replay.locator('.valuation').count(),0)
+      assert.ok(await page.locator('button.stop').isEnabled())
+      assert.equal(await nonPoll(),before)
+      await checkLocal()
+    }
+  }
   sample = {...initial,status:'RUNNING',allowed_actions:['pause','stop']}
   await status.filter({hasText:'SIMULATOR / A · Running'}).waitFor()
   const pauseHint = panel.locator('#backtest-pause')
@@ -666,11 +693,19 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   await page.locator('button[lang="en"]').click()
   await checkRows('en',cash,depth)
   // A different, unsaved market, lot and threshold must never become the source.
-  await page.locator('select[name=route]').selectOption('HK-S')
-  await draft.fill('300')
-  await signal.fill('77')
+  async function editStrategy() {
+    await page.locator('select[name=route]').selectOption('HK-S')
+    await draft.fill('300')
+    await signal.fill('77')
+  }
+  await editStrategy()
   await language('zh-CN')
   await checkRows('zh-CN',cash,depth)
+  await checkReadLoss(['100','0','1100','0'],true)
+  assert.equal(await page.locator('select[name=route]').inputValue(),'US-S')
+  assert.equal(await draft.inputValue(),'10')
+  assert.equal(await signal.inputValue(),'0')
+  await editStrategy()
   assert.equal(await source.textContent(),'US-S · 股数 10 · 涨幅阈值（基点） 0')
   await copyOnly(false,['10','0','1100','0'])
   assert.equal(await source.locator('strong').count(),0)
@@ -761,6 +796,11 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
   sample = null
   await source.filter({hasText:'US-S'}).waitFor()
   assert.deepEqual(await inputs(),['1','102','200','0'])
+  // Keep the unfinished edit and US inputs, but drop the copied HK quantity.
+  await fields.nth(3).fill('10001')
+  await checkReadLoss(['1','102','100','10001'],false)
+  await checkFieldError(fields.nth(3),'请输入 0 至 10000 基点。')
+  await fields.nth(3).fill('0')
   const hkShares = fields.nth(2)
   const usThreshold = fields.nth(1)
   const lotMessage = '请输入正整数股，港股须为 100 股的整数倍。'

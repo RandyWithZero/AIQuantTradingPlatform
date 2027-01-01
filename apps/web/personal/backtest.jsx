@@ -3,11 +3,18 @@ import {Panel,Grid} from './shell.jsx'
 import {MAX_CONFIG_INTEGER,integerFieldError,integerInput} from './state.mjs'
 import {BacktestEngineUnavailable,backtestFailure,displayRows,equityRows,markets,runBacktest,tradeRows,validInputs} from './backtest.mjs'
 
-export function Backtest({t,source,busy,status,canPause}) {
+// Only typed fields survive loss of the snapshot, in this page's memory.
+export function Backtest(props) {
+  const [edits,setEdits] = useState({})
+  return props.status ? <BacktestForm {...props} edits={edits} setEdits={setEdits}/> : null
+}
+
+function BacktestForm({t,source,busy,status,canPause,edits,setEdits}) {
   const running = status === 'RUNNING'
-  const [config,setConfig] = useState({
+  const [base,setBase] = useState({
     'US-S':{qty:10,min_move_bps:0},'HK-S':{qty:100,min_move_bps:0},
   })
+  const config = Object.fromEntries(markets.map(id => [id,{...base[id],...edits[id]}]))
   const [result,setResult] = useState(null)
   const active = useRef(null)
   useEffect(() => () => active.current?.abort(),[])
@@ -17,7 +24,8 @@ export function Backtest({t,source,busy,status,canPause}) {
   function copyConfirmed() {
     if (!canCopy || active.current) return
     setResult(null)
-    setConfig(current => ({...current,[source.route]:source.inputs}))
+    setEdits(current => ({...current,[source.route]:{}}))
+    setBase(current => ({...current,[source.route]:source.inputs}))
   }
 
   function field(market,key,label,min,max,step) {
@@ -27,7 +35,7 @@ export function Backtest({t,source,busy,status,canPause}) {
     function change(event) {
       const next = integerInput(event.target.value)
       setResult(null)
-      setConfig({...config,[market]:{...config[market],[key]:next}})
+      setEdits(current => ({...current,[market]:{...current[market],[key]:next}}))
     }
     return <div>
       <label htmlFor={id}>{label}</label>
