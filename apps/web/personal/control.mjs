@@ -1,8 +1,21 @@
-import {canApplyConfig,confirmed,LedgerMismatch,permitted,readState,sameConfig,stopReason} from './state.mjs'
+import {canApplyConfig,confirmed,LedgerMismatch,permitted,readState,sameConfig,stopReason,stoppedLabel} from './state.mjs'
 import {exitBasis,exitProblem,exitResult,reasonLabel} from './exit.mjs'
+
+export function runStatus({data,busy,action,outcome},t) {
+  if (!data) return {title:busy ? t('reading') : t('unavailable'),warning:t('verifyOnReturn')}
+  const state = {
+    PAUSED:t('paused'), RUNNING:t('running'), STOPPED:stoppedLabel(data,t),
+    COMPLETE:t('complete'), REVIEW:t('review'),
+  }
+  // A later snapshot describes the current run. It cannot confirm a lost stop receipt.
+  const inconsistent = data.status === 'STOPPED' && data.allowed_actions.length > 0
+  const verify = outcome === 'unknown' && (action !== 'stop' || inconsistent)
+  return {title:'SIMULATOR / A · '+state[data.status],warning:verify ? t('verifyAfterAction') : null}
+}
 
 export function controlNotice({action,outcome,reason},t) {
   if (!action || !outcome || (action === 'exit' && outcome === 'unknown')) return null
+  if (action === 'stop' && outcome === 'unknown') return t('stopReceiptUnknown')
   const labels = {
     start:t('start'),pause:t('pause'),stop:t('stop'),
     configure:t('apply'),exit:t('reduce'),

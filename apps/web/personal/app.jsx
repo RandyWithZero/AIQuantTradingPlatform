@@ -9,8 +9,8 @@ import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
 import {OptionReplay} from './option-replay.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,
-  integerInput,integerFieldError,orderSizeError,modelLabel,stoppedLabel} from './state.mjs'
-import {controller,controlNotice,readNotice,request} from './control.mjs'
+  integerInput,integerFieldError,orderSizeError,modelLabel} from './state.mjs'
+import {controller,controlNotice,readNotice,request,runStatus} from './control.mjs'
 import {exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel,sharesHeld} from './exit.mjs'
 
 function OpeningDecision({data,t}) {
@@ -155,10 +155,7 @@ function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPe
   const pending = outcome === 'pending'
   const warning = exitWarning(exitPending,outcome,t)
   const notice = exitNotice({data,action,outcome,exitPending,exitUsed,exitCheck},t)
-  const state = {
-    PAUSED:t('paused'), RUNNING:t('running'), STOPPED:stoppedLabel(data,t),
-    COMPLETE:t('complete'), REVIEW:t('review'),
-  }
+  const status = runStatus({data,busy,action,outcome},t)
   const receipt = controlNotice({action,outcome,reason},t)
   const readFailure = readNotice(readError,t)
   const run = key => desk.update({action:key})
@@ -171,8 +168,7 @@ function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPe
       {data && <Sections t={t}/>}
     </aside>
     <div className={'state'+(!data || ['REVIEW','STOPPED'].includes(data.status) ? ' fault' : '')}>
-      <strong role="status">{data ? 'SIMULATOR / A · '+state[data.status] :
-        busy ? t('reading') : t('unavailable')}</strong>
+      <strong role="status">{status.title}</strong>
       <div className="actions">
         <button disabled={busy} onClick={() => desk.update()}>{t('refresh')}</button>
         <button className="primary" disabled={!can('start') || dirty}
@@ -182,8 +178,7 @@ function Workspace({data,readError,action,outcome,reason,busy,stopAllowed,exitPe
       {data?.status === 'RUNNING' && <p id="leave-running" role="status">
         {canPause ? t('leaveRunning') : t('leavePauseUnavailable')}
       </p>}
-      {(!data || outcome === 'unknown') &&
-        <p id="verify-run" role="status">{data ? t('verifyAfterAction') : t('verifyOnReturn')}</p>}
+      {status.warning && <p id="verify-run" role="status">{status.warning}</p>}
       {readFailure && <p role="status">{readFailure}</p>}
       {receipt && <p role="status">{receipt}</p>}
       {draftLost && <p role="status">{t('draftLost')}</p>}

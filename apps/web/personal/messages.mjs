@@ -75,6 +75,7 @@ export const messages = {
     '启动结果未知，回执配置不符。请刷新核实，勿重发。'],
   pause:['Pause','暂停'],
   stop:['Emergency stop','紧急停止'],
+  stopReceiptUnknown:['Original emergency stop request · Outcome unknown','原急停请求 · 回执未知'],
   pending:['Request pending','请求中'],
   confirmed:['Confirmed','已确认'],
   booked:['Sale booked','卖出已入账'],

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
-import {controller,controlNotice,readNotice,readResponse} from './control.mjs'
+import {controller,controlNotice,readNotice,readResponse,runStatus} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerFieldError,integerInput,
@@ -1509,8 +1509,8 @@ for (const lost of [false,true]) {
 function checkUnknownStop(state) {
   assert.equal(state.action,'stop')
   assert.equal(state.outcome,'unknown')
-  assert.equal(controlNotice(state,zh),'紧急停止 · 结果未知，请先核对状态。')
-  assert.equal(controlNotice(state,en),'Emergency stop · Outcome unknown. Check the state before continuing.')
+  assert.equal(controlNotice(state,zh),'原急停请求 · 回执未知')
+  assert.equal(controlNotice(state,en),'Original emergency stop request · Outcome unknown')
 }
 
 test('recovering a lost sale cannot acknowledge or overwrite an emergency stop',async () => {
@@ -1747,6 +1747,7 @@ test('a contradictory STOP receipt stays unverified in both languages and blocks
     assert.equal(latest.outcome,'unknown')
     assert.equal(stoppedLabel(latest.data,zh),'状态不一致，急停未核实')
     assert.equal(stoppedLabel(latest.data,en),'Inconsistent state · emergency stop unverified')
+    for (const t of [zh,en]) assert.equal(runStatus(latest,t).warning,t('verifyAfterAction'))
     for (const action of ['start','configure','pause','stop']) {
       assert.equal(permitted(latest.data,action),false)
       const config = latest.data.config
@@ -2156,19 +2157,41 @@ test('a failed initial GET cannot create a control receipt',async () => {
 })
 
 test('a missing acknowledgement cannot become success via a later poll',async () => {
-  let latest,count=0
-  const desk = controller(async command => {
-    if (command) { count++; throw new Error('offline') }
-    return count ? stopped('STOP') : snapshot('RUNNING')
-  },state => {latest=state})
-  await desk.update()
-  await desk.update({action:'stop'})
-  assert.equal(latest.data,null)
-  assert.equal(latest.outcome,'unknown')
-  await desk.update()
-  assert.equal(latest.data.status,'STOPPED')
-  assert.equal(latest.outcome,'unknown')
-  assert.equal(count,1)
+  const stop = {action:'stop'}
+  for (const [reply,after,cn,english] of [
+    [503,stopped('STOP'),'已手动急停','Manual emergency stop'],
+    [null,stopped('STOP'),'已手动急停','Manual emergency stop'],
+    [null,bought(),'自动运行中','Running'],
+  ]) {
+    let latest
+    const calls = []
+    const frames = [bought(),after]
+    const desk = controller(async command => {
+      calls.push(command ?? 'GET')
+      if (command && reply) return readResponse(command,Response.json({error:'STOP_UNCONFIRMED'},{status:reply}))
+      if (command || !frames.length) throw new Error('offline')
+      return frames.shift()
+    },state => {latest=state})
+    await desk.update()
+    for (const [request,data,expected] of [
+      [stop,null,['GET',stop]],
+      [undefined,after,['GET',stop,'GET']],
+      [undefined,null,['GET',stop,'GET','GET']],
+    ]) {
+      await desk.update(request)
+      assert.equal(latest.data,data)
+      assert.equal(latest.stopAllowed,data?.status === 'RUNNING')
+      checkUnknownStop(latest)
+      for (const t of [zh,en,zh]) {
+        assert.deepEqual(runStatus(latest,t),data ?
+          {title:'SIMULATOR / A · '+(t === zh ? cn : english),warning:null} :
+          {title:t === zh ? '状态不可用' : 'State unavailable',warning:t === zh ?
+            '模拟可能仍在运行。恢复更新后，请核实当前状态。' :
+            'The simulation may still be running. Check its status when updates resume.'})
+      }
+      assert.deepEqual(calls,expected)
+    }
+  }
 })
 
 test('hide clears values and a late poll cannot restore them',async () => {
