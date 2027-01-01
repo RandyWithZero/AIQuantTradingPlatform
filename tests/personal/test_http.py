@@ -728,10 +728,20 @@ def test_http_offline_backtest_isolated(tmp_path):
         assert before["status"] == "PAUSED"
         version = observer.execute("PRAGMA data_version").fetchone()
         result = exchange(config, path=endpoint)
+        us_trades = [
+            dict(side="BUY", qty=10, at="2026-03-06T14:32:01.002Z", price_minor=10102, fee_minor=100),
+            dict(side="SELL", qty=10, at="2026-03-06T14:33:01.002Z", price_minor=10298, fee_minor=100),
+        ]
+        hk_trades = [
+            dict(side="BUY", qty=100, at="2026-01-05T05:00:01.002Z", price_minor=1010, fee_minor=100),
+            dict(side="SELL", qty=100, at="2026-01-05T05:01:01.002Z", price_minor=1090, fee_minor=100),
+        ]
         assert result == dict(mode="BACKTEST", config=config, metrics=[
             dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760, return_bps=18,
+                 initial_minor=1000000, trades=us_trades,
                  fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
             dict(strategy="trend-2-v1", route="HK-S", currency="HKD", buy_outcome="FILLED", net_minor=7800, return_bps=78,
+                 initial_minor=1000000, trades=hk_trades,
                  fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
         ])
         # A losing round trip has a real zero win rate. No round trip has no rate.
@@ -741,16 +751,19 @@ def test_http_offline_backtest_isolated(tmp_path):
         us, hk = report["metrics"]
         # At U4 the one-share loss is 10102 + 100 - 9900 = 302 cents, or 3.02 bp.
         assert us == dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=-4,
+                          initial_minor=1000000, trades=[dict(t, qty=1) for t in us_trades],
                           return_bps=0, fees_minor=200, max_drawdown_bps=3, closed_trades=1, win_rate_bps=0)
         assert all(type(us[key]) is int for key in (
             "net_minor", "return_bps", "fees_minor", "max_drawdown_bps", "closed_trades", "win_rate_bps"))
         assert (hk["currency"], hk["closed_trades"], hk["win_rate_bps"]) == ("HKD", 0, None)
         assert hk["buy_outcome"] == "NOT_TRIGGERED"
+        assert hk["initial_minor"] == 1000000 and hk["trades"] == []
         assert all(hk[key] == 0 for key in ("fees_minor", "net_minor", "return_bps", "max_drawdown_bps"))
         rejected = {"US-S": {"qty": 100, "min_move_bps": 0}, "HK-S": {"qty": 1100, "min_move_bps": 0}}
         rows = exchange(rejected, path=endpoint)["metrics"]
         assert [(r["route"], r["buy_outcome"]) for r in rows] == [("US-S", "CASH"), ("HK-S", "DEPTH")]
         for row in rows:
+            assert row["initial_minor"] == 1000000 and row["trades"] == []
             assert row["closed_trades"] == 0 and row["win_rate_bps"] is None
             assert row["net_minor"] == row["fees_minor"] == row["return_bps"] == row["max_drawdown_bps"] == 0
         assert exchange({"action": "start"}, path=endpoint, expected=400) == {"error": "INVALID_BACKTEST"}

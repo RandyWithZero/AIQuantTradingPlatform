@@ -31,6 +31,8 @@ def test_round_trip_and_hold(route, cost, benchmark):
     tape = micro.sample(route)
     result = compare(route, tape, cost=cost, benchmark=benchmark)
     assert len(result.trades) == (1 if benchmark else 2)
+    details = offline._metrics(route, result)["trades"]
+    assert [t["fee_minor"] for t in details] == [t.fee for t in result.trades]
     assert result.trades[0].at == tape[2].available
     assert result.trades[0].at - tape[1].available == timedelta(seconds=3601 if route == "HK-S" else 1)
     assert all(type(n) is int for t in result.trades for n in
@@ -94,6 +96,14 @@ def test_only_one_opportunity(route, i):
         row = offline._metrics(route, result)
         assert row["win_rate_bps"] is None
         assert row["buy_outcome"] == (reason if i == 2 else "FILLED")
+        if i == 2:
+            assert row["trades"] == []
+        else:
+            buy, = row["trades"]
+            assert buy == dict(side="BUY", qty=micro.MARKETS[route].size,
+                               at=tape[2].available.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                               price_minor=10102 if route == "US-S" else 1010, fee_minor=100)
+            assert row["closed_trades"] == 0 and row["fees_minor"] == 100
 
 
 @pytest.mark.parametrize("route", ["US-S", "HK-S"])
@@ -119,6 +129,7 @@ def test_offline_uses_two_real_bt_books(monkeypatch):
     monkeypatch.setattr(micro, "estimate", lambda *a, **kw: pytest.fail("legacy execution"))
     report = offline.run(settings())
     assert len(books) == 2
+    assert [list(book.children) for book in books] == [["US-S"], ["HK-S"]]
     for book, row, route, net in zip(books, report["metrics"], micro.MARKETS, (1760, 7800), strict=True):
         tape = micro.sample(route)
         assert list(book.cash.index[1:]) == [e.available for e in tape]
@@ -126,6 +137,10 @@ def test_offline_uses_two_real_bt_books(monkeypatch):
         assert list(book.children[route].positions.iloc[1:]) == [0, 0, size, size, 0]
         assert list(book.fees.iloc[1:]) == [0, 0, 100, 0, 100]
         assert book.capital == book.value == micro.INITIAL + net
+        assert row["initial_minor"] == book.cash.iloc[0]
+        assert [t["price_minor"] for t in row["trades"]] == [
+            p.trade.price for p in book.perm["points"] if p.trade
+        ]
         assert row["net_minor"] == net
 
 

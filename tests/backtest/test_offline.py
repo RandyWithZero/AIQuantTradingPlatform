@@ -22,8 +22,16 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
     assert SAMPLE_SHA256 == "a876ffa091c40ae4b65671626c022a8359b2fee79f548aa0a496a29db8e4cfd2"
     expected = dict(mode="BACKTEST", config=config, metrics=[
         dict(strategy="trend-2-v1", route="US-S", currency="USD", buy_outcome="FILLED", net_minor=1760,
+             initial_minor=1000000, trades=[
+                 dict(side="BUY", qty=10, at="2026-03-06T14:32:01.002Z", price_minor=10102, fee_minor=100),
+                 dict(side="SELL", qty=10, at="2026-03-06T14:33:01.002Z", price_minor=10298, fee_minor=100),
+             ],
              return_bps=18, fees_minor=200, max_drawdown_bps=21, closed_trades=1, win_rate_bps=10000),
         dict(strategy="trend-2-v1", route="HK-S", currency="HKD", buy_outcome="FILLED", net_minor=7800,
+             initial_minor=1000000, trades=[
+                 dict(side="BUY", qty=100, at="2026-01-05T05:00:01.002Z", price_minor=1010, fee_minor=100),
+                 dict(side="SELL", qty=100, at="2026-01-05T05:01:01.002Z", price_minor=1090, fee_minor=100),
+             ],
              return_bps=78, fees_minor=200, max_drawdown_bps=16, closed_trades=1, win_rate_bps=10000),
     ])
     with monkeypatch.context() as guard:
@@ -34,6 +42,12 @@ def test_default_replay_is_deterministic_and_account_free(config, monkeypatch):
         guard.setattr("builtins.open", forbidden)
         result = offline.run(config)
     assert json.loads(json.dumps(result, allow_nan=False)) == expected
+    for row in result["metrics"]:
+        buy, sell = row["trades"]
+        assert type(row["initial_minor"]) is int
+        assert all(type(t[k]) is int for t in row["trades"] for k in ("qty", "price_minor", "fee_minor"))
+        assert buy["fee_minor"] + sell["fee_minor"] == row["fees_minor"]
+        assert (sell["price_minor"] - buy["price_minor"]) * buy["qty"] - row["fees_minor"] == row["net_minor"]
     result["config"]["HK-S"]["qty"] = 1
     assert config["HK-S"]["qty"] == 100
     assert offline.run(config) == expected
@@ -52,8 +66,9 @@ def test_independent_sizes_and_fee_adjusted_loss(config):
 def test_break_even_is_closed_but_not_profitable():
     events = sample("US-S")
     # Ten shares at 10102 and 10122 cover exactly the two 100-cent fees.
-    result = replay("US-S", (*events[:-1], replace(events[-1], price=10124)))
+    result = replay("US-S", (*events[:-1], replace(events[-1], price=10124)), initial=200000)
     row = offline._metrics("US-S", result)
+    assert row["initial_minor"] == 200000 and row["trades"][1]["price_minor"] == 10122
     assert (row["net_minor"], row["closed_trades"], row["win_rate_bps"]) == (0, 1, 0)
 
 
@@ -69,6 +84,7 @@ def test_no_entry_has_zero_cost_and_no_win_sample(route, outcome, config):
     rows = {m["route"]: m for m in offline.run(config)["metrics"]}
     row = rows.pop(route)
     assert row["buy_outcome"] == outcome
+    assert row["initial_minor"] == 1000000 and row["trades"] == []
     assert row["win_rate_bps"] is None and row["closed_trades"] == 0
     assert row["net_minor"] == row["return_bps"] == row["fees_minor"] == row["max_drawdown_bps"] == 0
     other, = rows.values()

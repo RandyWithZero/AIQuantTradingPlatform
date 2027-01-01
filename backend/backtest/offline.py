@@ -1,5 +1,6 @@
 """Two synthetic stock backtests, isolated from the desk and its account."""
 
+from datetime import timezone
 from fractions import Fraction
 
 from .event_engine import BacktestUnavailable, simulate
@@ -44,7 +45,13 @@ def _metrics(route, result):
     # Count flat-to-flat cycles from actual estimates only. A target of zero,
     # a mark or an unresolved position is never a completed round trip.
     shares = pnl = fees = closed = wins = 0
+    trades = []
     for trade in result.trades:
+        trades.append(dict(
+            side="BUY" if trade.shares > 0 else "SELL", qty=abs(trade.shares),
+            at=trade.at.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            price_minor=trade.price, fee_minor=trade.fee,
+        ))
         shares += trade.shares
         fees += trade.fee
         pnl -= trade.shares * trade.price + trade.fee
@@ -56,6 +63,7 @@ def _metrics(route, result):
     net, drawdown = result.profit, result.drawdown
     return dict(
         strategy=STRATEGY, route=route, currency=MARKETS[route].currency,
+        initial_minor=result.initial, trades=trades,
         buy_outcome=_buy_outcome(result.points),
         net_minor=net, fees_minor=fees,
         return_bps=None if net is None else round(Fraction(net * 10_000, result.initial)),
