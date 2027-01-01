@@ -128,6 +128,13 @@ test('format both markets on success and distinguish engine failure from other r
   ])
   assert.deepEqual(displayRows(rows,zh).map(row => row[2]),['已买入','已买入'])
   assert.deepEqual(rows.map(m => m.initial_minor),[1000000,1000000])
+  await rejectChangedMetric(result,'initial_minor',200000)
+  await rejectChangedMetric(result,'return_bps',19)
+  for (const [index,bps] of [88,390].entries()) {
+    const changed = structuredClone(result)
+    Object.assign(changed.metrics[index],{initial_minor:200000,return_bps:bps})
+    assert.deepEqual(await readBacktest(Response.json(changed),config),changed.metrics)
+  }
   const even = {...us,initial_minor:200000,net_minor:0,return_bps:0,win_rate_bps:0,
     trades:[us.trades[0],{...us.trades[1],price_minor:10122}]}
   const adjusted = resultRows({...result,metrics:[even,hk]},config)
@@ -201,9 +208,19 @@ test('closed loss, no close and missing valuation have distinct cells',() => {
   const late = {...empty,buy_outcome:'FILLED',net_minor:null,return_bps:null,max_drawdown_bps:null,
     fees_minor:100,trades:[hk.trades[0]]}
   const open = resultRows({...result,metrics:[us,late]},config)
+  for (const [initial_minor,net_minor,expected,wrong] of [
+    // Exact ties at ±2.5 and ±3.5 bps.
+    [2000000,500,2,3],[2000000,700,4,3],[2000000,-500,-2,-3],[2000000,-700,-4,-3],
+    // 2 * net * 10000 is one below 3 * initial. Floating division would give 1.5.
+    [6_666_666_666_666_667,1_000_000_000_000,1,2],
+  ]) {
+    const marked = {...late,initial_minor,net_minor,return_bps:expected}
+    assert.equal(resultRows({...result,metrics:[us,marked]},config)[1].return_bps,expected)
+    assert.throws(() => resultRows({...result,metrics:[us,{...marked,return_bps:wrong}]},config),/backtest row/)
+  }
   const unknown = resultRows({...result,config:sent,metrics:[loss,{...empty,net_minor:null,return_bps:null}]},sent)
   const noDrawdownMark = resultRows({...result,config:sent,metrics:[loss,{...empty,max_drawdown_bps:null}]},sent)
-  for (const row of [{...late,fees_minor:200},{...late,win_rate_bps:0},{...late,trades:hk.trades}])
+  for (const row of [{...late,return_bps:0},{...late,fees_minor:200},{...late,win_rate_bps:0},{...late,trades:hk.trades}])
     assert.throws(() => resultRows({...result,metrics:[us,row]},config),/backtest row/)
   for (const metrics of [[loss,{...empty,fees_minor:100}],[{...loss,win_rate_bps:10000},empty]])
     assert.throws(() => resultRows({...result,config:sent,metrics},sent),/backtest row/)

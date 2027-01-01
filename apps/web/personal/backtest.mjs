@@ -40,10 +40,21 @@ function validBuyMetrics(m) {
   return m.closed_trades === 1 && bought && m.fees_minor === 200
 }
 
+function validReturn({initial_minor,net_minor,return_bps}) {
+  if (!Number.isSafeInteger(initial_minor) || initial_minor <= 0) return false
+  if (net_minor === null) return return_bps === null
+  if (!Number.isSafeInteger(net_minor) || !Number.isSafeInteger(return_bps)) return false
+  // Match round(Fraction(...)) without division. Only an even result can be exactly half a bp away.
+  const initial = BigInt(initial_minor)
+  const reported = BigInt(return_bps)
+  const delta = BigInt(net_minor)*10000n - reported*initial
+  const twiceError = 2n * (delta < 0n ? -delta : delta)
+  return twiceError < initial || (twiceError === initial && reported % 2n === 0n)
+}
+
 function validTrades(m,qty) {
   const {initial_minor,trades} = m
-  if (!Number.isSafeInteger(initial_minor) || initial_minor <= 0 || !Array.isArray(trades) ||
-      trades.length !== (m.buy_outcome === 'FILLED' ? 1+m.closed_trades : 0)) return false
+  if (!Array.isArray(trades) || trades.length !== (m.buy_outcome === 'FILLED' ? 1+m.closed_trades : 0)) return false
   for (const [i,trade] of trades.entries()) {
     if (trade?.side !== (i === 0 ? 'BUY' : 'SELL') || trade.qty !== qty ||
         !utc(trade.at) || !Number.isSafeInteger(trade.price_minor) || trade.price_minor <= 0 ||
@@ -68,9 +79,7 @@ export function resultRows(data,sent) {
     const m = data.metrics[i]
     if (input.qty !== sent[id].qty || input.min_move_bps !== sent[id].min_move_bps ||
         m?.route !== id || m.currency !== currency[id] || m.strategy !== 'trend-2-v1' ||
-        (m.net_minor !== null && !Number.isSafeInteger(m.net_minor)) ||
-        (m.return_bps !== null && !Number.isSafeInteger(m.return_bps)) ||
-        (m.net_minor === null) !== (m.return_bps === null) ||
+        !validReturn(m) ||
         (m.max_drawdown_bps !== null && (!Number.isSafeInteger(m.max_drawdown_bps) || m.max_drawdown_bps < 0)) ||
         !validBuyMetrics(m) || !validTrades(m,input.qty))
       throw new Error('backtest row')
