@@ -88,6 +88,7 @@ def test_base_desk_without_bt():
         assert exchange() == paused
         stopped = exchange({"action": "stop"})
         assert (stopped["status"], stopped["stop_reason"]) == ("STOPPED", "STOP")
+        assert stopped["allowed_actions"] == []
 
     with foreground("existing") as second:
         assert second != first and os.path.samestat(original, DB.stat())
