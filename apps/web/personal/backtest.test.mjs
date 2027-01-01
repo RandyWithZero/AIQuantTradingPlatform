@@ -184,6 +184,21 @@ test('format both markets on success and distinguish engine failure from other r
       await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/)
     }
     const [buy,sell] = market.trades
+    // Keep both trades and their fees. Null out the dependent metrics as the API would.
+    const missingQuote = {drawdown_points:[bar,{...quote,equity_minor:null}],
+      net_minor:null,return_bps:null,max_drawdown_bps:null}
+    for (const [reason,patch] of [
+      ['missing bar',{drawdown_points:[{...bar,equity_minor:null},quote],max_drawdown_bps:null}],
+      ['missing quote',missingQuote],
+      ['sale at bar time',{trades:[buy,{...sell,at:bar.at}]}],
+    ]) {
+      const changed = structuredClone(result)
+      Object.assign(changed.metrics[index],patch)
+      await assert.rejects(readBacktest(Response.json(changed),config),/backtest row/,market.route+' '+reason)
+    }
+    const open = structuredClone(result)
+    Object.assign(open.metrics[index],missingQuote,{trades:[buy],fees_minor:100,closed_trades:0,win_rate_bps:null})
+    assert.deepEqual(await readBacktest(Response.json(open),config),open.metrics)
     for (const patch of [{side:'BUY'},{qty:buy.qty+1},{fee_minor:99},{at:buy.at},
       {at:sell.at.replace('.002Z','Z')},{price_minor:sell.price_minor+1}]) {
       const changed = structuredClone(result)

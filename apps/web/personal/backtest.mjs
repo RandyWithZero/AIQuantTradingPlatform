@@ -87,10 +87,13 @@ function validTrades(m,qty) {
   const purchase = cashChange(buy)
   if (BigInt(initial_minor)+purchase < 0n) return false
   if (!sell) return true
+  // On this tape the final bar signals the sale and only the last quote can fill it.
+  const [bar,quote] = m.drawdown_points
+  if (bar.equity_minor === null || quote.equity_minor === null || sell.at !== quote.at) return false
   // Cross-check the closed round trip only. Display the reported net unchanged.
   const net = purchase+cashChange(sell)
   return Date.parse(sell.at) > Date.parse(buy.at) && m.win_rate_bps === (net > 0n ? 10000 : 0) &&
-    (m.net_minor === null || net === BigInt(m.net_minor))
+    net === BigInt(m.net_minor)
 }
 
 export function resultRows(data,sent) {
