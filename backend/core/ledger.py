@@ -250,6 +250,16 @@ class Ledger:
         self._journal += (receipt,)
         self._committed += 1
 
+    def _restore_receipt(self, raw, callback_id, audit):
+        """Replay a persisted prefix on a private new instance without another intake."""
+        self._order.report(raw)
+        item = _Delivery.capture(self._committed + 1, callback_id, raw, self._binding)
+        receipt = self._stage(self._rebuild(), item)
+        if receipt.audit != json.dumps(audit, sort_keys=True).encode():
+            raise HistoryError("T4_AUDIT")
+        self._inbox.append(item)
+        self._commit(receipt)
+
     def _drain(self):
         if self._mismatch:
             raise HistoryError("HOLD")

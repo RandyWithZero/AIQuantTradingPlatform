@@ -46,3 +46,25 @@ python -m pytest -q
 ```
 
 QA-01 样例仅比较账本投递、批次和金额。没有模拟提交计数、真实进程重启或全生命周期网络观测。回退时停止写入并保留收件和审计证据，经独立 PR 回退代码，禁止用缺失历史的实例继续写账。
+
+## QA-03 单笔 E1 持久账本专项
+
+`t4.py` 是独立的合成实验适配器。仅支持一库一域一单、S01/S02 的 SYNTH 全成、零费用、两个开关关闭。依赖 #50 的持久源及 #51 的原始接线，未接 HTTP。订单、成交、水位、权限或历史无法核实即停，保留原件和预留，禁止重发、另释或按空账恢复。
+
+1. 由可信调用方保留原 Origin、T1 绑定、REPORT 会话、源目录、配置与解析器、撮合水位、期初 USD、原 E1 成交键和撮合前核实的 OMS 版本及指纹。仅新实验在撮合后调用一次 `T4.initialize(db)`，返回初态 View。每次提交的 Cursor 须另行保管，禁止从待核表倒推。外部独立保全、共同回退检测及跨库原子性仍未证。
+2. 每投用空闲连接调用 `pending = t4.receive(db, view.cursor, callback)`，原回调号、位置及字节逐一核齐后单独提交收件。队首未裁时禁止重收。每次写前先锁 OMS 账户行，再保护原事实、审计和 DATA 交接表以及 Core 四表，复核历史至现锚、原签发、唯一尝试、预留、映射和源端 ACK、MATCH、FILLED。该表锁粒度仅适用于独占实验。
+3. Relay 在同一库同一连接的最外层 `store.locked(db, "T4")` 内、改动 OMS 前调用 `view = t4.settle(tx.db, pending)`。若 tx 为 None，保留损坏标记并停步。正常时每次新裁定仅调用一次 `Ledger.consume`，回执、审计、首批借贷和游标同事务。全部异常穿出最外层，锁到事务结束，返回值须待提交确认。H5 回滚保留队首。H6 丢确认只能新连核原序、原批和耗用，未证保持 UNKNOWN，不重结。
+4. 本专项只写 Core。Relay 接入时仅首个 `view.receipts[-1]["result"] == "BOOKED"` 可在同事务核原号与全额、登记 `tx.add("qa03_spend", asdict(view.posting), view.posting.execution_id)`，将原预留 10000 分转耗用并记 FILLED 及审计。重复裁定的 batch 为空，view.posting 指回首批，须已见同事务原耗用，禁止后补。当前独立节点断言 OMS 仍 OPEN、预留 10000 分，账本预留归零不证明 OMS 核销。短期实验用 xmin 交叉核插入事务，不作长期凭据。
+5. 进程退出后用新连接 `t4.observe(db, expected_cursor)` 在只读一致快照中重建原账。若已追加最后一次七流查询，另传 `final_checkpoint=tip`，同时保留撮合水位。只读不产生消费 ACK。撤回时停写、保全源目录、水位、数据库与未决项，另提反向 PR。
+
+### 事务归属与重启
+
+收件、结算在锁齐后复核前四次提交，独读在一致快照中复核同一条件。T1 的 DATA 收单、原件、绑定、预留与审计必须同笔，T2 的尝试、摘要、授权消费与审计必须同笔。另核 RECEIVE 与 CALL 的对应关系。四个事务号必须互异，一并绑定初始游标。仅原样重写预留或尝试分别拒于 `T4_RESERVATION_TRANSACTION` 或 `T4_ATTEMPT_TRANSACTION`，收件前保留 0/0，结算前保留 1/0。
+
+每投插入前从当前顶层事务取得完整 xid8，提交后由调用方在库外保留 `Cursor.intake_xids` 原序元组。结算与重启传完整游标，只推进已证的计数。历史及待结行的 `intake_xid` 必须等于原号，`xmin` 等于其低 32 位。缺号、同值换笔或两列同换均拒于 `T4_INTAKE_TRANSACTION`。只增加收到数无法恢复丢失的原号。收件提交不明且缺独立原号时保留 UNKNOWN，禁止从表中补号、重收或重结。仅适用于本次短期空库实验，未覆盖外部游标与数据库共同回退、事务号回绕或原件长期保管。
+
+显式选择 `tests/core/qa03_t4.py` 的单个节点。须先满足 QA-03 原隔离、离线 data 依赖、独立全程监护、临时盘和 WAL 余量要求。每节点使用全新一次性空库与独占临时目录，禁止整文件共库运行。以下为就绪后的示例。
+
+```sh
+python -m pytest 'tests/core/qa03_t4.py::test_s02_three_deliveries_after_exit' -vv -s -rs -p no:cacheprovider
+```
