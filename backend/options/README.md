@@ -104,3 +104,17 @@ for case in plan["cases"]:
 `REPLAY` 后依次为向量 ID、预期首码、实测首码、入口次数和调用其他后端模块的次数。
 每个向量首读后重放两次，观测限当前线程的同步 Python 调用，跨模块交易状态须另行联测。
 回退时停用 v2 读取，保留原始快照、规则及拒绝记录，经独立复核另提回退 PR。
+
+## 四路买方单腿离线试算
+
+在指定断网测试容器内，用已核 `tests/data/requirements.txt` 依赖，从仓库根运行：
+
+```sh
+python -B -m pytest -x -vv -s -p no:cacheprovider tests/options/test_long_only.py tests/backtest/test_personal.py::test_bad_cursor_route_and_lot
+```
+
+`backend.options.long_only.long_only_trial(route, observations, context=...)` 每次只收一条 US-C、US-P、HK-C 或 HK-P 路由与按到达顺序给出的 `(决策时刻 UTC 毫秒, market-v2 双边报价原字节)`。限 SIMULATOR/A、双关。合成样例见 [long-only.json](../../fixtures/synthetic/options/long-only.json)，首点后每秒一笔。快照中的方向和张数仅描述样例。每案初资 1000000 本币分，绝不卖开，无交割、交易账或提交接口，状态始终为 `OPTIONS_DISABLED`。
+
+同号同文只计一次，冲突拒绝。缺边、延迟、过旧、闭市、截止或到期报价跳过。未来、乱序、错绑、错档拒绝。下一笔新报价的源时刻须晚于上次有效决策时刻。按当地交易段取首两个有效买卖价之和，第二个严格超过首个的 101% 才触发。第三笔按卖一买一张，第四笔按买一平仓，价格乘权利金乘数，每笔另扣 100 分，无额外滑点。平仓后余额跨段保留，信号与基准重置。报价不足、未触发、无买价和含费现金不足分别见 `INSUFFICIENT_DATA`、`NOT_TRIGGERED`、`NO_ENTRY`、`INSUFFICIENT_CASH`。未平即停止，保留一张和扣费后余额，`net_minor=None`，不跨段补价。
+
+决策卡的美股 102/106、港股 125/127 分仅作算术对照，无法通过 ADR 0003 的 5 分、2 分档位。试算使用合规报价，保留错档拒绝。

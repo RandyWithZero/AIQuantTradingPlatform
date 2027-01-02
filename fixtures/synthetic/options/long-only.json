@@ -1,0 +1,30 @@
+{
+  "US-C": {
+    "start": "2026-03-09T13:35:00.000Z",
+    "books": [[95,100], [95,105], [95,100], [105,110]],
+    "hold": [90,105],
+    "currency": "USD", "multiplier": 100, "shares": 100,
+    "entry_balance": 989900, "final_balance": 1000300, "net": 300
+  },
+  "US-P": {
+    "start": "2026-03-09T13:35:00.000Z",
+    "books": [[125,130], [125,135], [125,130], [125,135]],
+    "hold": [120,130],
+    "currency": "USD", "multiplier": 37, "shares": 75,
+    "entry_balance": 995090, "final_balance": 999615, "net": -385
+  },
+  "HK-C": {
+    "start": "2026-03-09T05:05:00.000Z",
+    "books": [[78,80], [78,82], [80,82], [90,92]],
+    "hold": [76,82],
+    "currency": "HKD", "multiplier": 50, "shares": 50,
+    "entry_balance": 995800, "final_balance": 1000200, "net": 200
+  },
+  "HK-P": {
+    "start": "2026-03-09T05:05:00.000Z",
+    "books": [[120,122], [122,124], [122,124], [126,128]],
+    "hold": [120,124],
+    "currency": "HKD", "multiplier": 40, "shares": 60,
+    "entry_balance": 994940, "final_balance": 999880, "net": -120
+  }
+}
