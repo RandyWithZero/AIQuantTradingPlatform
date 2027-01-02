@@ -32,6 +32,23 @@ sh ops/personal/offline.sh start-existing  # --db-mode existing，原进程退�
 
 关闭页面不会停止模拟。先确认暂停或急停，再由获准流程结束服务，保全整个数据目录和日志。确认末个子进程退出后由外层随容器回收临时盘。回退只撤入口改动，禁止用旧版写含卖出的库。详见[服务约定](../../backend/personal/README.md)。
 
+## 隔离实页
+
+在上述断网容器创建前，将已核 B2 的 Node 放到 `$RT/bin/node`，Chrome 解到 `$RT/chrome-headless-shell-linux64`，系统依赖解到 `$RT/libroot`。沿用只读 Web 依赖（含 playwright-core），保留脚本执行位。在外层 Docker 参数中加入以下两项，`RT` 为本次独占投送目录的绝对路径。
+
+```sh
+--mount "type=bind,src=$RT,dst=/rt,readonly" \
+--mount "type=bind,src=$RT/libroot/usr/share/fonts,dst=/usr/share/fonts,readonly"
+```
+
+美股示例用独占空库。按上文 `start-new`，等服务就绪后在同一容器的 `/src` 限时执行一次。
+
+```sh
+timeout -k 4 115 sh ops/personal/offline.sh browser US-S EXIT
+```
+
+入口核两处只读挂载、字体目录同源及 B2 Liberation 12 件摘要，再原样传参给 `personal/browser.mjs`。Chrome 解析规则只豁免 `127.0.0.1`，仍须禁网。缺件或超时立即停步，保全日志并按上文回收。勿借宿主字体。挂载通过不证明中文选面或实际字形。
+
 ## 获准后分项复核（NOT RUN）
 
 仅基础环境、无 bt，独占空 `/work`、`/tmp` 临时盘和回环 8765，投送上述三件页面产物。在 `/src` 点名运行下列用例。用例自行串行启动两代前台服务，须允许父进程读取本案子进程的参数和缓存设置。

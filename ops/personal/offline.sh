@@ -7,12 +7,13 @@ require_file() {
         personal_error "need a readable nonempty regular file: $1"
 }
 
-[ "$#" -eq 1 ] || personal_error "expected build, start-new or start-existing"
-case "$1" in
+case "${1:-}" in
     build) writable=/out ;;
     start-new|start-existing) writable=/work ;;
+    browser) writable=/tmp ;;
     *) personal_error "unknown mode" ;;
 esac
+[ "$1" = browser ] || [ "$#" -eq 1 ] || personal_error "unexpected arguments"
 
 cd /src
 . ./ops/simulator/isolation.sh
@@ -25,6 +26,38 @@ awk -v data="$writable" '
 ' /proc/mounts || personal_error "need read-only /src and separate writable $writable"
 [ -w "$writable" ] && [ -x "$writable" ] || personal_error "cannot write $writable"
 umask 077
+
+if [ "$1" = browser ]; then
+    shift
+    [ "$#" -gt 0 ] || personal_error "missing browser case"
+    awk '
+        $2 == "/rt" && $4 ~ /^ro,/ { rt++ }
+        $2 == "/usr/share/fonts" && $4 ~ /^ro,/ { fonts++ }
+        index($2, "/rt/") == 1 || index($2, "/usr/share/fonts/") == 1 { bad=1 }
+        END { exit !(rt == 1 && fonts == 1 && !bad) }
+    ' /proc/mounts || personal_error "need read-only B2 runtime and font mounts"
+    (
+        cd /usr/share/fonts
+        [ . -ef /rt/libroot/usr/share/fonts ] || personal_error "wrong B2 font source"
+        export LC_ALL=C
+        entries=$(find . ! -type d -printf x)
+        [ "${#entries}" = 12 ] || personal_error "unexpected B2 font count"
+        for font in truetype/liberation/*.ttf; do require_file "$font"; done
+        # Hash the sorted relative names and file hashes from B2 fonts-liberation.
+        manifest=$(sha256sum truetype/liberation/*.ttf)
+        digest=$(printf '%s\n' "$manifest" | sha256sum)
+        [ "${digest%% *}" = 624bbc37f90ed4f42c6165dbef48fa13bbeb956a6ddcf64a53f87a72b6fd044d ] ||
+            personal_error "B2 font inventory mismatch"
+        echo "B2 Liberation: 12 files, read-only"
+    )
+    HOME=$(mktemp -d /tmp/browser.XXXXXXXXXX)
+    export HOME
+    export CHROME_PATH=/src/ops/personal/chrome.sh
+    libs=/rt/libroot/usr/lib/x86_64-linux-gnu
+    export CHROME_LIBS="/rt/chrome-headless-shell-linux64:$libs:$libs/pulseaudio:/rt/libroot/lib/x86_64-linux-gnu"
+    cd apps/web
+    exec /rt/bin/node personal/browser.mjs "$@"
+fi
 
 if [ "$1" = build ]; then
     cd apps/web
