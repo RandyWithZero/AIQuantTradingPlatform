@@ -7,17 +7,16 @@ from backend.options.broker_reports import convert_option
 from backend.options.chain import Context
 from backend.simulator.markets.evidence import Config
 
-from .broker_reports import OriginalStockOrder, StockReports
+from .broker_reports import SOURCES, OriginalStockOrder, StockReports
 
 
 _OPTION_PLAN = Path(__file__).resolve().parents[2] / "fixtures/synthetic/options/market.json"
-_SOURCES = ("IBKR", "TIGER")
 
 
 def _stock_plan():
     # Fixed local originals, independent of the market-v2 packets and the demo book.
     plan = {}
-    for source in _SOURCES:
+    for source in SOURCES:
         plan[source, "US-S"] = OriginalStockOrder(
             source=source, config=Config("SIMULATOR", "A", False, False, "US-S"),
             order_id="O-US", venue="SIM-US-EQ", instrument_id="SYNTH",
@@ -98,7 +97,7 @@ def broker_reports() -> dict:
         plan = _stock_plan()
         reports = StockReports()
         context = Context(**decode(_OPTION_PLAN.read_bytes())["context"])
-        for source in _SOURCES:
+        for source in SOURCES:
             stocks = [_stock(reports, plan[source, "US-S"], source, "US-S", position=17, fee=125),
                       _stock(reports, plan[source, "HK-S"], source, "HK-S", position=300, fee=230)]
             options = [_option(source, route, context) for route in ("US-C", "US-P", "HK-C", "HK-P")]
