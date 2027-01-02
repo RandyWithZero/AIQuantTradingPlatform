@@ -271,6 +271,12 @@ class Engine:
         require(type(status) is str and status in ACTIONS, "INVALID_RUN_STATUS")
         return status
 
+    def read_state(self):
+        """Pin the desk and journal to one GET snapshot, released before socket I/O."""
+        self.db.execute("BEGIN")
+        with self.db:
+            return self.state()
+
     def state(self):
         s = self._load()
         s.pop("opening_quote", None)

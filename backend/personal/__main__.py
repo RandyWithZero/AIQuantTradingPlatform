@@ -1,9 +1,11 @@
 """Local synthetic desk. One event loop serializes controls and order steps."""
 import argparse
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -31,9 +33,11 @@ class Desk(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, status, value, mime="application/json"):
+    def _send(self, status, value, mime="application/json", *, read_id=None):
         body = value if isinstance(value, bytes) else json.dumps(value, allow_nan=False).encode()
         self.send_response(status)
+        if read_id is not None:
+            self.send_header("X-State-Proof", sha256(read_id.encode("ascii") + body).hexdigest())
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -51,7 +55,10 @@ class Desk(BaseHTTPRequestHandler):
         if not self._local():
             return self._send(403, {})
         if self.path == "/api/state":
-            return self._send(200, self.server.engine.state())
+            ids = self.headers.get_all("X-State-Read", [])
+            if ids and (len(ids) != 1 or not re.fullmatch("[0-9a-f]{32}", ids[0])):
+                return self._send(400, {})
+            return self._send(200, self.server.engine.read_state(), read_id=ids[0] if ids else None)
         if self.path == "/api/strategy-replay":
             if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
                 return self._send(400, {})

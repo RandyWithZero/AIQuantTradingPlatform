@@ -7,9 +7,11 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing, contextmanager
+from hashlib import sha256
 from http.client import HTTPConnection
 from os.path import samestat
 from pathlib import Path
+from secrets import token_hex
 from unittest.mock import patch
 
 import pytest
@@ -157,6 +159,77 @@ def durable_exit(path, state, command):
     assert ledger["accounts"] == [{k: a[k] for k in ("currency", "shares", "cash_minor")}
                                   for a in state["accounts"]]
     return oms["orders"], head, journal
+
+
+def state_bytes(*read_ids, expected=200):
+    with closing(HTTPConnection(HOST, PORT, timeout=5)) as conn:
+        conn.putrequest("GET", "/api/state")
+        conn.putheader("Origin", ORIGIN)
+        for read_id in read_ids:
+            conn.putheader("X-State-Read", read_id)
+        conn.endheaders()
+        response = conn.getresponse()
+        body = response.read()
+        assert response.status == expected and response.getheader("Cache-Control") == "no-store"
+        proof = response.getheader("X-State-Proof")
+        if read_ids and expected == 200:
+            assert proof == sha256(read_ids[0].encode("ascii") + body).hexdigest()
+        else:
+            assert proof is None
+        return body, proof
+
+
+def test_state_proof_same_snapshot(tmp_path):
+    path = tmp_path / "desk.sqlite3"
+    with service(path, "new"), closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        version = data_version(db)
+        legacy, _ = state_bytes()
+        assert json.loads(legacy)["status"] == "PAUSED"
+        first, proof = state_bytes(token_hex(16))
+        fresh, next_proof = state_bytes(token_hex(16))
+        assert legacy == first == fresh and proof != next_proof
+        for ids in [("",), ("a" * 31,), ("a" * 33,), ("A" * 32,), ("g" * 32,), ("a" * 32,) * 2]:
+            assert state_bytes(*ids, expected=400) == (b"{}", None)
+        assert data_version(db) == version
+
+
+def test_state_proof_permissions_without_postings(tmp_path):
+    path = tmp_path / "desk.sqlite3"
+    with service(path, "new"):
+        before, _ = state_bytes(token_hex(16))
+        paused = json.loads(before)
+        empty = durable(path, paused)
+        assert empty[1][0] == 0
+        receipt = exchange(dict(action="start", config=paused["config"]))
+        after, _ = state_bytes(token_hex(16))
+        running = json.loads(after)
+        assert running == receipt and running["status"] == "RUNNING"
+        assert durable(path, running) == empty
+        assert paused["accounts"] == running["accounts"]
+        assert paused["allowed_actions"] == ["configure", "start", "stop"]
+        assert running["allowed_actions"] == ["pause", "stop"]
+
+
+def test_state_proof_partial_exit(tmp_path):
+    path = tmp_path / "desk.sqlite3"
+    with service(path, "new"):
+        exchange(dict(action="start", config=exchange()["config"]))
+        paused = wait_for_fill_or_stop("PAUSE")
+        before, _ = state_bytes(token_hex(16))
+        assert json.loads(before) == paused
+        _, head, journal = durable(path, paused)
+        command = dict(action="exit", exit_id=paused["exit_id"], qty=4)
+        receipt = exchange(command)
+        read_id = token_hex(16)
+        after, proof = state_bytes(read_id)
+        reduced = json.loads(after)
+        assert reduced == receipt and reduced["exit_id"] and reduced["exit_id"] != paused["exit_id"]
+        assert proof != sha256(read_id.encode("ascii") + before).hexdigest()
+        _, new_head, posted = durable_exit(path, reduced, command)
+        assert (head[0], new_head[0]) == (2, 4) and posted[:2] == journal
+        for state, qty, cash in [(paused, 10, 989900), (reduced, 6, 993872)]:
+            usd, = [a for a in state["accounts"] if a["currency"] == "USD"]
+            assert (usd["shares"], usd["cash_minor"]) == (qty, cash)
 
 
 def assert_open_refused(path, db_mode, error):
