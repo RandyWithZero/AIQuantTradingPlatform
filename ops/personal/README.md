@@ -64,7 +64,15 @@ sh ops/personal/offline.sh start-new
 timeout -k 4 115 sh ops/personal/offline.sh browser-cjk NAVIGATION
 ```
 
-仅跑双语八区导航，结束即关闭浏览器。无需截图目录或预载，须移除 `NODE_OPTIONS` 和 `NODE_PATH`。入口核 12 TTF、4 TTC、主配置、21 条规则及三件页面产物，错版即停，不回退。页面变更后须重核产物摘要。字形可读性仍须另验。
+普通导航无需挂载 `/out`。两种导航都禁用预载，须移除 `NODE_OPTIONS` 和 `NODE_PATH`。入口核 12 TTF、4 TTC、主配置、21 条规则及三件页面产物，错版即停，不回退。页面变更后须重核产物摘要。
+
+仅在本版获准采图时，外层另建本次独占的可写空目录（运行用户所有、0700），从创建到封存禁止换件或并发写入。用其绝对路径增加 `--mount "type=bind,src=$OUT,dst=/out"`，与源码、构建输出、库及其他挂载分离，禁止别名和嵌套。不要预建 `/out/nav`。服务就绪后用下行替代普通导航命令，其他路径或附加参数均拒绝。
+
+```sh
+timeout -k 4 115 sh ops/personal/offline.sh browser-cjk NAVIGATION --screenshots /out/nav
+```
+
+驱动新建 `nav`，主动切换中英文，每语各取 1280 宽一张和 320 宽菜单收合、展开各一张。六图仅供双语两宽目检，不能证明默认语言、刷新保留或实际字体选面。首错即停，保留已有图片和日志。按上文停止服务，待全树退出后核对文件及摘要，封存后按容器 ID 和项目标签核空，仅回收本次临时目录，勿清空原库或复用证据目录。
 
 ## 获准后分项复核（NOT RUN）
 

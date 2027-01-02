@@ -50,6 +50,27 @@ check_cjk() {
     check_manifest 3a2dd12fce9704b6aa70d45c828df88d7c38bf64dace257ed2207982120e5cc5 apps/web/personal/dist/*
 }
 
+check_capture_dir() {
+    # Compare bind roots, not just mount points. Siblings may share a device.
+    awk '
+        { dev[NR]=$3; root[NR]=($4 == "/" ? "/" : $4 "/") }
+        $5 == "/out" { if (out || $6 !~ /^rw,/) bad=1; out=NR }
+        $5 == "/work" { work++ }
+        index($5, "/out/") == 1 { bad=1 }
+        END {
+            if (!out || work != 1 || bad) exit 1
+            for (i=1; i<=NR; i++)
+                if (i != out && dev[i] == dev[out] &&
+                    (index(root[i], root[out]) == 1 || index(root[out], root[i]) == 1))
+                    exit 1
+        }
+    ' /proc/self/mountinfo || personal_error "need a separate writable /out mount"
+    [ -d /out ] && [ ! -L /out ] && [ -r /out ] && [ -w /out ] && [ -x /out ] &&
+        [ "$(stat -c %u:%a /out)" = "$(id -u):700" ] || personal_error "need private /out"
+    first=$(find /out -mindepth 1 -print -quit)
+    [ -z "$first" ] || personal_error "need empty /out"
+}
+
 profile=
 case "${1:-}" in
     build) writable=/out ;;
@@ -76,8 +97,13 @@ if [ -n "$profile" ]; then
     [ "$#" -gt 0 ] || personal_error "missing browser case"
     if [ "$profile" = browser-cjk ]; then
         # Authorization and same-batch material checks belong to the outer launcher.
-        [ "$#" = 1 ] && [ "$1" = NAVIGATION ] || personal_error "expected browser-cjk NAVIGATION"
         [ -z "${NODE_OPTIONS+x}${NODE_PATH+x}" ] || personal_error "unexpected Node environment"
+        [ "$1" = NAVIGATION ] || personal_error "expected browser-cjk NAVIGATION"
+        if [ "$#" -ne 1 ]; then
+            [ "$#" -eq 3 ] && [ "$2" = --screenshots ] && [ "$3" = /out/nav ] ||
+                personal_error "expected --screenshots /out/nav"
+            check_capture_dir
+        fi
     fi
     for dir in /rt /usr/share/fonts /etc/fonts /usr/share/fontconfig; do
         awk -v dir="$dir" '
