@@ -1,0 +1,58 @@
+pages	component	state	shot	en-key	zh-CN
+report	delisting	both	terminal	Delisting	退市
+report	delisting	both	terminal	Base sample	基础样例
+report	delisting	settled	terminal	Settlement confirmed	已确认结算
+report	delisting	unknown	terminal	Settlement unknown	缺结算依据
+report	delisting	unknown	terminal	Holdings pending verification	持仓待核
+report	delisting	settled	terminal	Settlement credited once	结算款已到账一次
+report	delisting	both	terminal	Per share	每股结算价
+report	delisting	both	terminal	Final equity	期末权益
+report	delisting	both	terminal	Distribution	结算到账
+report	delisting	both	terminal	Final cash	期末现金
+report	delisting	both	terminal	Pending shares	待核股数
+report	delisting	both	terminal	Shares bought	买入股数
+report	delisting	both	terminal	Net P&L difference vs hold	策略与持有的净收益差额
+report	delisting	both	terminal	Equity through delisting	退市前后权益
+report	delisting	both	terminal	Event	事件
+report	delisting	both	terminal	Delisting ends the replay. A distribution is not a sale. Unverified equity and comparisons are unavailable.	退市时回放结束。结算到账不计卖出。缺结算依据时，权益与收益比较不可用。
+shared	header	default	all	Language	语言
+shared	header	storage-disabled	all	Language preference cannot be saved	无法保存语言偏好
+shared	header	default	all	Read only	只读
+shared	header	default	all	LOCAL_SIM · Synthetic sample	LOCAL_SIM · 合成样例
+shared	market	default	all	US stocks	美股
+shared	market	default	all	HK stocks	港股
+shared	market	empty	empty	Not run	未运行
+report	document	loading	initial	Report not loaded	报告尚未加载
+report	header	default	all	Stock backtest	股票回测
+report	header	default	all	One synthetic stock per market. Local currencies are shown separately without FX conversion. Options not covered.	每个市场一只合成股票。金额按本币列示，不折算、不合并。期权未覆盖。
+report	scenarios	default	all	Bar revision timing	行情修订时点
+report	scenarios	original	all	Original	原始行情
+report	scenarios	corrected	all	Before cutoff	提前修订
+report	scenarios	at-cutoff	all	At cutoff	截止时修订
+report	scenarios	late	all	{delay} ms late	晚 {delay} 毫秒
+report	market	partial	single	Market data missing	本市场缺数据
+report	metrics	present	filled	Metric	指标
+report	metrics	present	filled	Strategy	策略
+report	metrics	present	filled	Buy & hold	买入持有
+report	metrics	present	filled	Net P&L	净收益
+report	metrics	present	filled	Total fees	总手续费
+report	metrics	present	filled	3-point max drawdown	三点最大回撤
+report	metrics	present	filled	Final shares	期末股数
+report	ledger	present	filled	Strategy equity and fills	策略权益与逐笔成交
+report	ledger	present	filled	Buy & hold details	买入持有基准明细
+report	ledger	present	filled	Initial equity	初始权益
+report	ledger	present	filled	Last bar close	末根收盘
+report	ledger	present	filled	Final quote	末次报价
+report	ledger	buy	filled	Buy	买入
+report	ledger	sell	filled	Sell	卖出
+report	ledger	present	filled	Share change	股数变动
+report	ledger	present	filled	Fill price	成交价
+report	ledger	present	filled	Fee	手续费
+report	ledger	present	filled	Cash after fill	成交后现金
+report	ledger	present	filled	Half-spread cost	半价差成本
+report	ledger	present	filled	Slippage cost	滑点成本
+report	basis	present	filled	Final decision inputs	末次决策依据
+report	basis	present	filled	Cutoff	决策截止
+report	basis	revision	filled	Revision available	修订可用
+report	footer	default	all	Drawdown uses only initial, last bar close and final quote equity. Fills include half-spread and slippage. Fees are charged separately.	三点回撤仅按初始、末根收盘、末次报价的权益计算。成交价已含半价差和滑点，手续费另扣。
+report	footer	default	all	Synthetic source	合成来源
