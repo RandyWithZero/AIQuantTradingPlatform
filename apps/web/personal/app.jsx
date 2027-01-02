@@ -7,6 +7,7 @@ import {Backtest} from './backtest.jsx'
 import {StrategyReplay} from './strategy-replay.jsx'
 import {confirmedInputs} from './backtest.mjs'
 import {BrokerReports} from './broker-reports.jsx'
+import {OptionTrial} from './option-trial.jsx'
 import {OptionReplay} from './option-replay.jsx'
 import {MAX_CONFIG_INTEGER,canApplyConfig,configConversions,configLimits,permitted,currency,hundredths,
   integerInput,integerFieldError,orderSizeError,modelLabel} from './state.mjs'
@@ -210,6 +211,7 @@ const desk = controller(request,snapshot => {
     <Backtest t={t} source={source} busy={snapshot.busy} status={data?.status} canPause={canPause}/>
     {snapshot.data && <BrokerReports t={t}/>}
     {snapshot.data && <OptionReplay t={t}/>}
+    {snapshot.data && <OptionTrial t={t}/>}
   </>}</Desk>))
 })
 document.addEventListener('visibilitychange',() => document.hidden ? desk.suspend() : desk.resume())

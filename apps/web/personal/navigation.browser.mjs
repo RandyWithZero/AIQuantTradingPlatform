@@ -5,15 +5,15 @@ import {join} from 'node:path'
 import {readState} from './state.mjs'
 import {checkFirstFrame} from './buy-limit.browser.mjs'
 
-const sections = ['strategy','positions','performance','orders','events','backtest','broker-reports','option-replay']
+const sections = ['strategy','positions','performance','orders','events','backtest','broker-reports','option-replay','option-trial']
 const labels = {
-  'zh-CN':['策略配置','资金持仓','策略表现','订单成交','事件日志','离线回测','合成回报','期权回放'],
-  en:['Strategy settings','Cash & positions','Strategy results','Orders & fills','Event log','Offline backtest','Sample reports','Option replay'],
+  'zh-CN':['策略配置','资金持仓','策略表现','订单成交','事件日志','离线回测','合成回报','期权回放','期权试算'],
+  en:['Strategy settings','Cash & positions','Strategy results','Orders & fills','Event log','Offline backtest','Sample reports','Option replay','Option trial'],
 }
 const headings = {
-  'zh-CN':['策略配置','资金、持仓与行情','策略表现','订单与风控','事件日志','股票离线回测','合成券商回报 · 只读','期权事件回放 · 只读'],
+  'zh-CN':['策略配置','资金、持仓与行情','策略表现','订单与风控','事件日志','股票离线回测','合成券商回报 · 只读','期权事件回放 · 只读','期权买方单腿试算 · 只读'],
   en:['Strategy settings','Cash, positions and quotes','Strategy results','Orders and risk checks',
-    'Event log','Offline stock backtest','Synthetic broker reports · Read only','Option event replay · Read only'],
+    'Event log','Offline stock backtest','Synthetic broker reports · Read only','Option event replay · Read only','Single-leg option trial · Read only'],
 }
 
 // Independent display cases, not a single order history or control receipt.
@@ -530,7 +530,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
       assert.equal(await page.locator('.state strong').textContent(),en ? 'State unavailable' : '状态不可用')
       await checkVerification(en,false)
       assert.equal(await leave.count(),0)
-      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,input,.metric-change,#opening-rule,#opening-decision').count(),0)
+      assert.equal(await page.locator('nav,.desk,table,.book,#backtest,#broker-reports,#option-replay,#option-trial,input,.metric-change,#opening-rule,#opening-decision').count(),0)
       assert.doesNotMatch(await page.locator('main').textContent(),/FUTURE_FILLED|UNRESOLVED_ATTEMPT|15:00:00\.123/)
       assert.doesNotMatch(await page.locator('main').textContent(),/nav-fill|nav-buy|9899\.00|13:30:00|rounded|68\.00|−0\.08|0\.68%/)
       assert.ok(await stop.isDisabled())

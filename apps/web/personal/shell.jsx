@@ -53,6 +53,7 @@ export function Sections({t}) {
     ['backtest','market',t('backtest')],
     ['broker-reports','sources',t('reports')],
     ['option-replay','market',t('optionReplay')],
+    ['option-trial','market',t('optionTrial')],
   ]
   function visit(event,id) {
     event.preventDefault()

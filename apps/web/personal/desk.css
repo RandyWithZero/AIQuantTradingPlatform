@@ -25,7 +25,7 @@ h2 { font-size:18px; margin-bottom:14px }
 h2 svg { color:var(--accent); flex:none }
 h3 { font-size:16px }
 .workbench { display:grid; grid-template-columns:210px minmax(0,1fr); column-gap:18px }
-.desk-rail { grid-column:1; grid-row:1 / span 5; align-self:start; position:sticky; top:12px; z-index:1;
+.desk-rail { grid-column:1; grid-row:1 / span 6; align-self:start; position:sticky; top:12px; z-index:1;
   display:grid; gap:12px; padding:10px; background:white; border:1px solid var(--edge); border-radius:9px }
 #desk-links { display:grid; gap:4px; max-height:calc(100dvh - 120px); overflow:auto; padding:5px }
 #desk-links a,.section-toggle { display:flex; gap:9px; align-items:center; padding:11px 8px;
@@ -73,12 +73,16 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .book dd { font:600 17px/1.5 var(--mono) }
 .book time { font:13px var(--mono); color:var(--muted) }
 .position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
-#backtest,#broker-reports,#option-replay { margin-top:18px }
+#backtest,#broker-reports,#option-replay,#option-trial { margin-top:18px }
+#option-trial .sample-controls { align-items:end }
+#option-trial dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(138px,1fr)); gap:12px;
+  background:#f2f7f7; padding:12px; margin:10px 0 }
+#option-trial dd { font:600 16px var(--mono) }
 .sample-controls { display:flex; flex-wrap:wrap; gap:14px; margin:14px 0 }
 .sample-controls [role=group] { display:flex; gap:6px }
 .sample-controls [aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:var(--tint) }
 #broker-reports h3,#backtest-results h3 { margin:16px 0 8px }
-#broker-reports [role=alert],#option-replay [role=alert] { color:var(--danger) }
+#broker-reports [role=alert],#option-replay [role=alert],#option-trial [role=alert] { color:var(--danger) }
 #option-replay article { margin-top:22px }
 #option-replay ol { list-style:none; margin:0; padding:0 }
 #option-replay li { display:grid; grid-template-columns:1.3fr .85fr 1.25fr 1.25fr; align-items:center;

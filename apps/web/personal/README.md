@@ -35,9 +35,9 @@
 
 等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间访问该地址。服务将三件分别映射到 `/`、`/app.js`、`/app.css`，不单独起静态服务。
 
-## 八区导航与双语检查
+## 九区导航与双语检查
 
-桌面左栏和窄屏「页面导航」共用策略配置、资金持仓、策略表现、订单成交、事件日志、离线回测、合成回报、期权回放八个入口。订单与成交相邻，入口定位到订单标题。用 Tab 选择链接、Enter 聚焦标题。窄屏可用空格或 Enter 开合，Esc 收起并返回按钮。紧急停止独立于菜单，仍受状态和权限约束。切区不重载页面，未保存配置与回测输入只保留在当前工作台。权限失效或挂起时清除原面板，未核实的卖出仍须核对，勿重发。
+桌面左栏和窄屏「页面导航」共用策略配置、资金持仓、策略表现、订单成交、事件日志、离线回测、合成回报、期权回放、期权试算九个入口。订单与成交相邻，入口定位到订单标题。用 Tab 选择链接、Enter 聚焦标题。窄屏可用空格或 Enter 开合，Esc 收起并返回按钮。紧急停止独立于菜单，仍受状态和权限约束。切区不重载页面，未保存配置与回测输入只保留在当前工作台。权限失效或挂起时清除原面板，未核实的卖出仍须核对，勿重发。
 
 `messages.mjs` 集中维护两种语言，复用 `src/locale.ts` 的通用译文和 `quantlab.language` 偏好。沿用上述 `state.test.mjs` 核对资源与调用键集、缺键、双语非空及同名不同义的译文。缺任一语言均报错。交易代码、标识、币种及 UTC 保留原样。
 
@@ -72,6 +72,14 @@
 两案在 1280、320 宽度下逐区核首帧提示、图标、双语标签、实际键盘焦点及急停按钮可达。只有合成案在逐区检查结束后点击急停。合成案另逐行核换语前后的事件码、释义、UTC 和窄屏标签。测试记录页面原两秒定时器发起的状态请求，切区换语不得额外读取状态、回测或回报。该检查只覆盖页面请求，不能证明后端零副作用。合成案不作实页或真实生命周期证据。
 
 另获采图授权后，原服务案可改用 `node personal/browser.mjs NAVIGATION --screenshots "${NAV_DIR:?}"`。指定已核仓外目录下不存在的子目录，预期每种语言各一张宽屏、两张窄屏（收合与展开），共六张。合成案不接受采图参数。
+
+## 期权买方单腿试算 · Single-leg option trial
+
+在「期权试算」选择市场及看涨或看跌合约，点击「开始试算」。仅此操作读取同源 `GET /api/option-trial/{route}`。每段第二笔中价涨幅严格超过 1% 才触发。按每报价单位显示买入和平仓价，净额按权利金乘数计算，已扣每次成交 100 本币分。交割股数仅供核对。未平净额未知。切换选择、失证或失败时撤下旧结果。
+
+In **Option trial**, select a market and contract, then choose **Run trial**. The synthetic trial buys one contract at the third ask and closes at the fourth bid if the second midpoint rises by more than 1%. Net P&L includes fees and stays unknown while open. No orders, delivery or account changes occur.
+
+在获准的隔离环境启动新库后，从仓库根执行 `sh ops/personal/offline.sh browser OPTION_TRIAL`。四路实读预期 US-C +3.00、US-P −3.85 USD，HK-C +2.00、HK-P −1.20 HKD。1280 和 320 宽各核两语文本。未平、503、错绑和迟回使用拦截替身，单列于实服结果之外。
 
 ## 合成期权事件回放
 
