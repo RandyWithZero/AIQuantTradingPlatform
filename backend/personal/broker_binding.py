@@ -63,6 +63,12 @@ def _valid_option(source, option):
             and type(option) is str and option in _OPTIONS[source])
 
 
+def validate_record(record):
+    require(type(record) is dict and set(record) == {"version", "source", "option_id"}
+            and type(record["version"]) is int and record["version"] == 1
+            and _valid_option(record["source"], record["option_id"]), "INVALID_BINDING_RECORD")
+
+
 @dataclass(frozen=True, slots=True)
 class _Flow:
     grant: LocalGrant
@@ -88,10 +94,8 @@ class BrokerBinding:
         self._flow = None
         self._bound = None
         if saved is not None:
-            require(type(saved) is dict and set(saved) == {"version", "source", "option_id"}
-                    and type(saved["version"]) is int and saved["version"] == 1
-                    and _valid_option(saved["source"], saved["option_id"])
-                    and callable(persist), "INVALID_BINDING_RECORD")
+            validate_record(saved)
+            require(callable(persist), "INVALID_BINDING_RECORD")
             self._bound = (saved["source"], saved["option_id"], token_hex(16))
 
     def _current(self):

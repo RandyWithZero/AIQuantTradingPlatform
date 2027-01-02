@@ -9,12 +9,17 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from backend.data.outbox import SCOPE
+from backend.simulator.markets.evidence import Config
+
+from .binding_settings import BindingSettings, settings_path
 from .engine import ConfigChanged, Engine, ExitUnconfirmed, StopUnconfirmed
 
 HOST = "127.0.0.1"
 PORT = 8765
 AUTHORITY = f"{HOST}:{PORT}"
 ORIGIN = f"http://{AUTHORITY}"
+BINDING = "/api/broker-binding"
 DIST = Path(__file__).resolve().parents[2] / "apps/web/personal/dist"
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css")}
@@ -51,9 +56,46 @@ class Desk(BaseHTTPRequestHandler):
                 and self.headers.get_all("Origin", [ORIGIN]) == [ORIGIN]
                 and self.headers.get("Sec-Fetch-Site", "none") in ("same-origin", "none"))
 
+    def _binding(self):
+        if (any(key in self.headers for key in ("Authorization", "Proxy-Authorization", "Cookie"))
+                or len(self.headers.get_all("Sec-Fetch-Site", [])) > 1):
+            return self._send(403, {})
+        if self.command == "GET":
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, {})
+        else:
+            try:
+                length, = self.headers.get_all("Content-Length", [])
+                content_type, = self.headers.get_all("Content-Type", [])
+                if ("Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers
+                        or not re.fullmatch(r"application/json(?:\s*;\s*charset=utf-8)?", content_type, re.I)
+                        or not re.fullmatch("[0-9]{1,4}", length) or not 0 < int(length) <= 4096):
+                    return self._send(400, {})
+                raw = self.rfile.read(int(length))
+                if len(raw) != int(length):
+                    return self._send(400, {})
+                command = json.loads(raw.decode(), object_pairs_hook=unique)
+            except (ValueError, RecursionError):
+                return self._send(400, {"error": "INVALID_BINDING"})
+        try:
+            binding = self.server.settings.verified()
+            result = binding.status() if self.command == "GET" else binding.apply(command)
+        except ValueError as exc:
+            code = str(exc)
+            if code in ("INVALID_BINDING", "INVALID_OPTION"):
+                return self._send(400, {"error": code})
+            if code in ("STALE_FLOW", "STALE_BINDING", "BINDING_CONFLICT"):
+                return self._send(409, {"error": code})
+            if code in ("AUTHORIZATION_FAILED", "CONFIRM_FAILED", "UNLINK_FAILED", "BINDING_UNCONFIRMED"):
+                return self._send(503, {"error": code})
+            return self._send(503, {"error": "BINDING_UNAVAILABLE"})
+        return self._send(200, result)
+
     def do_GET(self):
         if not self._local():
             return self._send(403, {})
+        if self.path == BINDING:
+            return self._binding()
         if self.path == "/api/state":
             ids = self.headers.get_all("X-State-Read", [])
             if ids and (len(ids) != 1 or not re.fullmatch("[0-9a-f]{32}", ids[0])):
@@ -112,6 +154,8 @@ class Desk(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._local() or self.headers.get("Origin") != ORIGIN:
             return self._send(403, {})
+        if self.path == BINDING:
+            return self._binding()
         if self.path not in ("/api/control", "/api/backtest"):
             return self._send(404, {})
         backtest = self.path == "/api/backtest"
@@ -167,8 +211,17 @@ def main():
     parser.add_argument("--api-only", action="store_true", help="Skip the local web bundle")
     args = parser.parse_args()
     assets = {} if args.api_only else {name: (DIST / name).read_bytes() for name, _ in ASSETS.values()}
+    path = settings_path(args.db)
+    if args.db_mode == "new" or (args.db_mode is None and not args.db.exists()):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            parser.error("new desk requires an unused binding path")
     with HTTPServer((HOST, PORT), Desk) as server, closing(Engine(args.db, db_mode=args.db_mode)) as engine:
         server.engine, server.assets = engine, assets
+        server.settings = BindingSettings(path, Config(*SCOPE, False, False, engine.replay_config()["route"]))
         print(f"SIMULATOR/A  {ORIGIN}/", flush=True)
         deadline = None
         while True:

@@ -15,7 +15,7 @@
 
 两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径。旧调用省略 `--db-mode` 会按路径是否存在推断模式，缺库时可能新建。新建遇已有文件、重开遇缺库或空库、对账失败均须停步。禁止预建空文件、补表、换库或省略模式重试。
 
-等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、[GET /api/strategy-replay](strategy_replay.md)、GET /api/broker-reports、GET /api/option-replay、[GET /api/option-trial/{route}](#期权买方单腿只读试算)、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、[GET /api/strategy-replay](strategy_replay.md)、[GET 和 POST /api/broker-binding](#券商账户模拟绑定)、GET /api/broker-reports、GET /api/option-replay、[GET /api/option-trial/{route}](#期权买方单腿只读试算)、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -39,6 +39,26 @@
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_model_choice.py
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_strategy_replay_http.py
 ```
+
+## 券商账户模拟绑定
+
+按 [ADR 0007](../../docs/adr/0007-personal-broker-binding.md) 调用同源回环 `/api/broker-binding`。不带查询串，使用 `credentials: "omit"`，不输入真实资料或凭证。GET 无请求体，返回当前状态。POST 要求同源 Origin、application/json、1 至 4096 字节 UTF-8、键唯一且值为字符串。成功返回 200 和当前状态。以下占位符必须取自当次服务端返回，不能写死或落日志。
+
+| POST 样例 | 响应与操作 |
+|---|---|
+| `{"action":"authorize","source":"IBKR"}` | 从 `sources` 选 IBKR 或 TIGER。CHOOSING 展示 `choices[].label` |
+| `{"action":"select","source":"IBKR","flow_id":"<当前>","option_id":"IBKR-DEMO-2"}` | 从本次 choices 取 option_id。CONFIRMING 返回新 flow_id、选项和脱敏 label |
+| `{"action":"confirm","source":"IBKR","flow_id":"<更新后>","option_id":"IBKR-DEMO-2"}` | 仅 SIMULATED 且 saved 为 true 才显示已保存模拟选择，保留当前 binding_id 供解除 |
+| `{"action":"cancel","source":"IBKR","flow_id":"<当前>"}` | 取消待定流程，返回 UNBOUND |
+| `{"action":"unlink","source":"IBKR","binding_id":"<当前>"}` | 解除并核实记录已删除，返回 UNBOUND、saved 为 false |
+
+成功视图中 `synthetic=true`，`connected`、`trading_enabled`、`live_enabled`、`allow_options` 均为 false。任何状态都不连接券商，不切换回报来源或 LOCAL_SIM。待定流程自授权起 120 秒有效。换户先解除。重启丢弃待定流程，已保存选择换发 binding_id。
+
+来源或凭据头不符返回 403，查询串返回 404，格式或选项有误返回 400。409 表示流程、绑定号已失效或状态冲突。503 的 `error` 为 `AUTHORIZATION_FAILED`、`CONFIRM_FAILED`、`UNLINK_FAILED`、`BINDING_UNAVAILABLE` 或 `BINDING_UNCONFIRMED`。失败或失联撤下旧结论，手动 GET 核实，不自动补发。存储失证后本进程停用绑定读写，须核实原存储再重启，股票控制仍独立。
+
+沿用单用户独占目录。在库文件旁仅保存 `<库文件名>.binding.json`，例如 `{"version":1,"source":"IBKR","option_id":"IBKR-DEMO-2"}`。原子替换或删除并同步目录，独立读回核符后才确认。新库不得沿用孤立配置。重开旧库缺文件视为未绑定，非法或不可读文件禁止覆盖。须将配置与该库一同保管，无法识别停服期间整份有效文件被换回旧版或被删除。回退先停用设置页和服务，隔离独立配置，再撤接口，保留交易库。
+
+获准后独占回环端口 8765，串行执行 `python -B -m pytest -x -vv -p no:cacheprovider tests/personal/test_binding_http.py tests/personal/test_broker_binding.py`。
 
 ## 两来源合成回报
 
