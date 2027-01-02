@@ -30,15 +30,23 @@ umask 077
 if [ "$1" = browser ]; then
     shift
     [ "$#" -gt 0 ] || personal_error "missing browser case"
-    awk '
-        $2 == "/rt" && $4 ~ /^ro,/ { rt++ }
-        $2 == "/usr/share/fonts" && $4 ~ /^ro,/ { fonts++ }
-        index($2, "/rt/") == 1 || index($2, "/usr/share/fonts/") == 1 { bad=1 }
-        END { exit !(rt == 1 && fonts == 1 && !bad) }
-    ' /proc/mounts || personal_error "need read-only B2 runtime and font mounts"
+    for dir in /rt /usr/share/fonts /etc/fonts /usr/share/fontconfig; do
+        awk -v dir="$dir" '
+            $2 == dir && $4 ~ /^ro,/ { ro++ }
+            index($2, dir "/") == 1 { bad=1 }
+            END { exit !(ro == 1 && !bad) }
+        ' /proc/mounts || personal_error "need read-only B2 mount: $dir"
+        [ "$dir" = /rt ] || [ "$dir" -ef "/rt/libroot$dir" ] ||
+            personal_error "wrong B2 mount source: $dir"
+    done
+    # The absolute conf.d links must resolve inside the container.
+    require_file /etc/fonts/fonts.conf
+    for rule in /etc/fonts/conf.d/*.conf; do
+        [ -f "$rule" ] && [ -r "$rule" ] && [ -s "$rule" ] ||
+            personal_error "unreadable Fontconfig rule: $rule"
+    done
     (
         cd /usr/share/fonts
-        [ . -ef /rt/libroot/usr/share/fonts ] || personal_error "wrong B2 font source"
         export LC_ALL=C
         entries=$(find . ! -type d -printf x)
         [ "${#entries}" = 12 ] || personal_error "unexpected B2 font count"

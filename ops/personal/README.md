@@ -1,6 +1,6 @@
 # 个人模拟工作台离线入口
 
-仅在本版获准、独立监护就绪后使用。两段均在指定断网容器内以同一非 root 用户从只读挂载的 `/src` 执行。沿用[隔离检查](../simulator/isolation.sh)，只读根、无能力、禁止提权，仅回环，不发布端口。由外层提供 `MODE=SIMULATOR ACCOUNT_ID=A LIVE_ENABLED=false ALLOW_OPTIONS=false`，不挂凭证或宿主服务。脚本不创建容器、不安装依赖。
+仅在核权和本版材料独核通过后使用。各段均在指定断网容器内以同一非 root 用户从只读挂载的 `/src` 执行。沿用[隔离检查](../simulator/isolation.sh)，只读根、无能力、禁止提权，仅回环，不发布端口。由外层提供 `MODE=SIMULATOR ACCOUNT_ID=A LIVE_ENABLED=false ALLOW_OPTIONS=false`，不挂凭证或宿主服务。脚本不创建容器、不安装依赖。
 
 ## 构建页面
 
@@ -34,10 +34,12 @@ sh ops/personal/offline.sh start-existing  # --db-mode existing，原进程退�
 
 ## 隔离实页
 
-在上述断网容器创建前，将已核 B2 的 Node 放到 `$RT/bin/node`，Chrome 解到 `$RT/chrome-headless-shell-linux64`，系统依赖解到 `$RT/libroot`。沿用只读 Web 依赖（含 playwright-core），保留脚本执行位。在外层 Docker 参数中加入以下两项，`RT` 为本次独占投送目录的绝对路径。
+在上述断网容器创建前，将已核 B2 的 Node 放到 `$RT/bin/node`，Chrome 解到 `$RT/chrome-headless-shell-linux64`，系统依赖解到 `$RT/libroot`。沿用只读 Web 依赖（含 playwright-core），保留脚本执行位。在外层 Docker 参数中加入以下四项，`RT` 为本次独占投送目录的绝对路径。
 
 ```sh
 --mount "type=bind,src=$RT,dst=/rt,readonly" \
+--mount "type=bind,src=$RT/libroot/etc/fonts,dst=/etc/fonts,readonly" \
+--mount "type=bind,src=$RT/libroot/usr/share/fontconfig,dst=/usr/share/fontconfig,readonly" \
 --mount "type=bind,src=$RT/libroot/usr/share/fonts,dst=/usr/share/fonts,readonly"
 ```
 
@@ -47,7 +49,7 @@ sh ops/personal/offline.sh start-existing  # --db-mode existing，原进程退�
 timeout -k 4 115 sh ops/personal/offline.sh browser US-S EXIT
 ```
 
-入口核两处只读挂载、字体目录同源及 B2 Liberation 12 件摘要，再原样传参给 `personal/browser.mjs`。Chrome 解析规则只豁免 `127.0.0.1`，仍须禁网。缺件或超时立即停步，保全日志并按上文回收。勿借宿主字体。挂载通过不证明中文选面或实际字形。
+入口核只读挂载、同源 Fontconfig 配置及引用、B2 Liberation 12 件摘要，再原样传参给 `personal/browser.mjs`。Chrome 解析规则只豁免 `127.0.0.1`，仍须禁网。缺件或超时立即停步，保全日志并按上文回收。勿借宿主字体。挂载通过不证明中文选面或实际字形。
 
 ## 获准后分项复核（NOT RUN）
 
