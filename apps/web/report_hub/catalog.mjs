@@ -1,0 +1,82 @@
+import {readContracts} from '../option_replay/history.mjs'
+import {selectCost} from '../overnight/view.jsx'
+
+export const products = {
+  backtest:'Single-day stocks',
+  overnight:'Overnight stocks',
+  option_replay:'Option replay',
+}
+export const markets = {US:'USD', HK:'HKD'}
+
+function readSlot(id) {
+  const nodes = document.querySelectorAll('script[type="application/json"]#'+id)
+  return nodes.length === 1 ? nodes[0].textContent : undefined
+}
+
+function exactKeys(value,keys) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value,key))
+}
+
+// Both grids use overnight-v1. Validate the entire slot against the pinned
+// profile before exposing any market, including the currently inactive mode.
+function validOvernight(report) {
+  const modes = ['full','gap']
+  const books = ['strategy','hold']
+  const tiers = ['0','1','2']
+  if (selectCost && report.strategy !== 'trend-2-v1') return false
+  if (!exactKeys(report.markets,Object.keys(markets).map(id => id+'-S'))) return false
+  for (const [id,currency] of Object.entries(markets)) {
+    const route = id+'-S'
+    const stock = report.markets[route]
+    if (stock?.currency !== currency || !exactKeys(stock.scenarios,modes)) return false
+    for (const mode of modes) {
+      const grid = stock.scenarios[mode]
+      if (!selectCost) {
+        if (!exactKeys(grid,books) || !grid.strategy || !grid.hold) return false
+        continue
+      }
+      if (!exactKeys(grid,tiers)) return false
+      for (const tier of tiers) {
+        if (!exactKeys(grid[tier],books) || !selectCost(report,route,currency,mode,Number(tier))) return false
+      }
+    }
+  }
+  return true
+}
+
+export async function openReport(market, product) {
+  const missing = {state:'missing'}
+  try {
+    const manifest = readSlot('plan')
+    const plan = JSON.parse(manifest)
+    const slots = document.querySelectorAll('script#'+product)
+    if (plan[product] === null && slots.length === 0) return {state:'skipped'}
+    const raw = readSlot(product)
+    if (!raw || slots.length !== 1) return missing
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
+    const actual = Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2,'0')).join('')
+    const current = () => raw === readSlot(product) && manifest === readSlot('plan') &&
+      document.querySelectorAll('script#'+product).length === 1
+    if (actual !== plan[product] || !current()) return missing
+    if (product === 'option_replay') {
+      // Validate the complete upstream four-contract history before filtering.
+      const contracts = readContracts(raw)?.filter(c => c.market === market)
+      return contracts?.length === 2 ? {state:'ready', contracts, current} : missing
+    }
+    const report = JSON.parse(raw)
+    if (report.source !== (product === 'backtest' ? 'micro-129-v1' : 'overnight-v1')) return missing
+    const stock = report.markets[market+'-S']
+    if (stock?.currency !== markets[market]) return missing
+    if (product === 'overnight') {
+      return validOvernight(report) ? {state:'ready', report, current} : missing
+    }
+    for (const mode of ['original','corrected','at-cutoff','late']) {
+      const pair = stock.scenarios[mode]
+      if (!pair?.strategy || !pair.hold) return missing
+    }
+    return {state:'ready', report, current}
+  } catch {
+    return missing
+  }
+}

@@ -1,0 +1,17 @@
+pages	component	state	shot	en-key	zh-CN
+hub	title	default	menu	Offline reports	离线报告
+hub	market	us	menu	US market	美国市场
+hub	market	hk	menu	Hong Kong market	香港市场
+hub	product	default	menu	Report type	报告品种
+hub	product	day	menu	Single-day stocks	单日股票
+hub	product	night	menu	Overnight stocks	跨日股票
+hub	product	options	menu	Option replay	期权回放
+hub	summary	day	menu	Revisions, fills and fees	修订时点、逐笔成交与费用
+hub	summary	night	menu	Nine observations and drawdown	九点权益与最大回撤
+hub	summary	costs	menu	Three cost levels, equity and drawdown	三档成本、权益与最大回撤
+hub	summary	options	menu	Call and put event histories	看涨、看跌合约的事件明细
+hub	view	default	menu	View report	查看报告
+hub	back	default	report	Back to reports	返回报告列表
+hub	notice	missing	missing	Report missing or invalid	报告缺失或无效
+hub	notice	loading	none	Checking report	正在核对报告
+hub	scope	default	menu	Select a market and report type. Only synthetic data is shown.	选择市场和报告品种。仅展示合成数据。
