@@ -7,13 +7,57 @@ require_file() {
         personal_error "need a readable nonempty regular file: $1"
 }
 
+# Hash the byte-sorted list of sha256sum rows, including names and final LF.
+check_manifest() {
+    pin=$1
+    shift
+    rows=$(sha256sum "$@")
+    sum=$(printf '%s\n' "$rows" | sha256sum)
+    [ "${sum%% *}" = "$pin" ] || personal_error "manifest mismatch: $1"
+}
+
+check_cjk() {
+    unexpected=$(find . ! -type d ! -type f -print -quit)
+    [ -z "$unexpected" ] || personal_error "unexpected font entry: $unexpected"
+    for font in opentype/noto/*.ttc; do require_file "$font"; done
+    check_manifest 7a448bbc3ae8a8bf180c1671965701d8284e0e37a3fbe4c10c33dea333d007c1 opentype/noto/*.ttc
+    echo '93a23ba073996edb8b42d6c89ebc2ec5fd2101ce82cb65ba0db358dabf55ca22  /etc/fonts/fonts.conf' |
+        sha256sum --strict -c -
+    for rule in /etc/fonts/conf.d/*.conf; do
+        target=/usr/share/fontconfig/conf.avail/${rule##*/}
+        [ "$(readlink "$rule")" = "$target" ] && [ "$(readlink -e "$rule")" = "$target" ] ||
+            personal_error "bad link: $rule"
+        require_file "$target"
+        [ "$target" -ef "/rt/libroot$target" ] || personal_error "bad target: $target"
+    done
+    check_manifest e7ddaa68eda30e1f2bdc19b1942366c07f2228d4b0de5222d04b814b0f9d05c5 /etc/fonts/conf.d/*.conf
+    [ ! -e /etc/fonts/local.conf ] && [ ! -L /etc/fonts/local.conf ] ||
+        personal_error "unexpected local font configuration"
+    for dir in /usr/local/share/fonts /var/cache/fontconfig; do
+        [ ! -L "$dir" ] || personal_error "unexpected link: $dir"
+        [ -e "$dir" ] || continue
+        extra=$(find "$dir" ! -type d -print -quit)
+        [ -z "$extra" ] || personal_error "unexpected input: $dir"
+    done
+    cd /src
+    awk '$2 == "/src/apps/web/personal/dist" && $4 ~ /^ro,/ {ro++}
+         index($2, "/src/apps/web/personal/dist/") == 1 {bad=1}
+         END {exit !(ro == 1 && !bad)}' /proc/mounts ||
+        personal_error "need a separate read-only dist mount"
+    assets=$(find apps/web/personal/dist ! -type d -printf x)
+    [ "${#assets}" = 3 ] || personal_error "unexpected dist count"
+    for asset in apps/web/personal/dist/*; do require_file "$asset"; done
+    check_manifest 3a2dd12fce9704b6aa70d45c828df88d7c38bf64dace257ed2207982120e5cc5 apps/web/personal/dist/*
+}
+
+profile=
 case "${1:-}" in
     build) writable=/out ;;
     start-new|start-existing) writable=/work ;;
-    browser) writable=/tmp ;;
+    browser|browser-cjk) writable=/tmp; profile=$1 ;;
     *) personal_error "unknown mode" ;;
 esac
-[ "$1" = browser ] || [ "$#" -eq 1 ] || personal_error "unexpected arguments"
+[ -n "$profile" ] || [ "$#" -eq 1 ] || personal_error "unexpected arguments"
 
 cd /src
 . ./ops/simulator/isolation.sh
@@ -27,9 +71,14 @@ awk -v data="$writable" '
 [ -w "$writable" ] && [ -x "$writable" ] || personal_error "cannot write $writable"
 umask 077
 
-if [ "$1" = browser ]; then
+if [ -n "$profile" ]; then
     shift
     [ "$#" -gt 0 ] || personal_error "missing browser case"
+    if [ "$profile" = browser-cjk ]; then
+        # Authorization and same-batch material checks belong to the outer launcher.
+        [ "$#" = 1 ] && [ "$1" = NAVIGATION ] || personal_error "expected browser-cjk NAVIGATION"
+        [ -z "${NODE_OPTIONS+x}${NODE_PATH+x}" ] || personal_error "unexpected Node environment"
+    fi
     for dir in /rt /usr/share/fonts /etc/fonts /usr/share/fontconfig; do
         awk -v dir="$dir" '
             $2 == dir && $4 ~ /^ro,/ { ro++ }
@@ -49,14 +98,18 @@ if [ "$1" = browser ]; then
         cd /usr/share/fonts
         export LC_ALL=C
         entries=$(find . ! -type d -printf x)
-        [ "${#entries}" = 12 ] || personal_error "unexpected B2 font count"
+        if [ "$profile" = browser-cjk ]; then
+            [ "${#entries}" = 16 ] || personal_error "unexpected CJK font count"
+        else
+            [ "${#entries}" = 12 ] || personal_error "unexpected B2 font count"
+        fi
         for font in truetype/liberation/*.ttf; do require_file "$font"; done
-        # Hash the sorted relative names and file hashes from B2 fonts-liberation.
-        manifest=$(sha256sum truetype/liberation/*.ttf)
-        digest=$(printf '%s\n' "$manifest" | sha256sum)
-        [ "${digest%% *}" = 624bbc37f90ed4f42c6165dbef48fa13bbeb956a6ddcf64a53f87a72b6fd044d ] ||
-            personal_error "B2 font inventory mismatch"
+        check_manifest 624bbc37f90ed4f42c6165dbef48fa13bbeb956a6ddcf64a53f87a72b6fd044d truetype/liberation/*.ttf
         echo "B2 Liberation: 12 files, read-only"
+        if [ "$profile" = browser-cjk ]; then
+            check_cjk
+            echo "CJK: 4 TTC, Fontconfig and dist verified"
+        fi
     )
     HOME=$(mktemp -d /tmp/browser.XXXXXXXXXX)
     export HOME

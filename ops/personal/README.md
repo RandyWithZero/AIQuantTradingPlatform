@@ -51,6 +51,21 @@ timeout -k 4 115 sh ops/personal/offline.sh browser US-S EXIT
 
 入口核只读挂载、同源 Fontconfig 配置及引用、B2 Liberation 12 件摘要，再原样传参给 `personal/browser.mjs`。Chrome 解析规则只豁免 `127.0.0.1`，仍须禁网。缺件或超时立即停步，保全日志并按上文回收。勿借宿主字体。挂载通过不证明中文选面或实际字形。
 
+### 中文导航（须另获本版批准）
+
+普通 `browser` 保持纯 B2，缺少中文字形。中文导航用另一份干净 B2 副本。本版获批并经独立材料匹配后，由外层将 Debian `fonts-noto-cjk 1:20240730+repack1-1` 原包的数据按原路径解到该副本的 `$RT/libroot`，保留配置链接。沿用上方四处只读挂载和同版只读 dist，禁止宿主字体和旧缓存。
+
+在两个终端依次执行，均从容器内 `/src` 启动。按上文先独立构建和投送页面。
+
+```sh
+# 首次使用独占空库，服务留在前台
+sh ops/personal/offline.sh start-new
+# 等待回环服务就绪后，在同一容器的另一终端执行
+timeout -k 4 115 sh ops/personal/offline.sh browser-cjk NAVIGATION
+```
+
+仅跑双语八区导航，结束即关闭浏览器。无需截图目录或预载，须移除 `NODE_OPTIONS` 和 `NODE_PATH`。入口核 12 TTF、4 TTC、主配置、21 条规则及三件页面产物，错版即停，不回退。页面变更后须重核产物摘要。字形可读性仍须另验。
+
 ## 获准后分项复核（NOT RUN）
 
 仅基础环境、无 bt，独占空 `/work`、`/tmp` 临时盘和回环 8765，投送上述三件页面产物。在 `/src` 点名运行下列用例。用例自行串行启动两代前台服务，须允许父进程读取本案子进程的参数和缓存设置。
