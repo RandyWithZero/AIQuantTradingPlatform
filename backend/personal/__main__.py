@@ -38,11 +38,17 @@ class Desk(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, status, value, mime="application/json", *, read_id=None):
+    def _send(self, status, value, mime="application/json", *, read_id=None, binding_request=None):
         body = value if isinstance(value, bytes) else json.dumps(value, allow_nan=False).encode()
         self.send_response(status)
         if read_id is not None:
             self.send_header("X-State-Proof", sha256(read_id.encode("ascii") + body).hexdigest())
+        if binding_request is not None:
+            request_id, raw = binding_request
+            # ADR 0007. Valid UTF-8 JSON cannot contain a literal NUL.
+            message = b"\0".join((b"binding-v1", request_id.encode("ascii"), self.command.encode("ascii"),
+                                  BINDING.encode("ascii"), raw, body))
+            self.send_header("X-Binding-Proof", sha256(message).hexdigest())
         self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -60,9 +66,13 @@ class Desk(BaseHTTPRequestHandler):
         if (any(key in self.headers for key in ("Authorization", "Proxy-Authorization", "Cookie"))
                 or len(self.headers.get_all("Sec-Fetch-Site", [])) > 1):
             return self._send(403, {})
+        ids = self.headers.get_all("X-Binding-Request", [])
+        if ids and (len(ids) != 1 or not re.fullmatch("[0-9a-f]{32}", ids[0])):
+            return self._send(400, {})
         if self.command == "GET":
             if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
                 return self._send(400, {})
+            raw = b""
         else:
             try:
                 length, = self.headers.get_all("Content-Length", [])
@@ -89,7 +99,7 @@ class Desk(BaseHTTPRequestHandler):
             if code in ("AUTHORIZATION_FAILED", "CONFIRM_FAILED", "UNLINK_FAILED", "BINDING_UNCONFIRMED"):
                 return self._send(503, {"error": code})
             return self._send(503, {"error": "BINDING_UNAVAILABLE"})
-        return self._send(200, result)
+        return self._send(200, result, binding_request=(ids[0], raw) if ids else None)
 
     def do_GET(self):
         if not self._local():

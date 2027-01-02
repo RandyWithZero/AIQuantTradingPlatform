@@ -44,6 +44,8 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_strategy_repla
 
 按 [ADR 0007](../../docs/adr/0007-personal-broker-binding.md) 调用同源回环 `/api/broker-binding`。不带查询串，使用 `credentials: "omit"`，不输入真实资料或凭证。GET 无请求体，返回当前状态。POST 要求同源 Origin、application/json、1 至 4096 字节 UTF-8、键唯一且值为字符串。成功返回 200 和当前状态。以下占位符必须取自当次服务端返回，不能写死或落日志。
 
+新页每次 GET 和 POST 都用 `crypto.getRandomValues` 生成独立的 16 字节随机数，转成 32 位小写十六进制发送单个 `X-Binding-Request`。非法或重复头在消费和写入前返回 400。按 ADR 0007「本次响应凭据」用实际发送的请求字节和 `arrayBuffer()` 的原始响应校验 200 的 `X-Binding-Proof`，再核下表。缺证或错配清旧转未知，手动核实，禁止自动重发。旧调用缺头时无凭据，新页禁止降级。
+
 | POST 样例 | 响应与操作 |
 |---|---|
 | `{"action":"authorize","source":"IBKR"}` | 从 `sources` 选 IBKR 或 TIGER。CHOOSING 展示 `choices[].label` |
@@ -58,7 +60,7 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_strategy_repla
 
 沿用单用户独占目录。在库文件旁仅保存 `<库文件名>.binding.json`，例如 `{"version":1,"source":"IBKR","option_id":"IBKR-DEMO-2"}`。原子替换或删除并同步目录，独立读回核符后才确认。新库不得沿用孤立配置。重开旧库缺文件视为未绑定，非法或不可读文件禁止覆盖。须将配置与该库一同保管，无法识别停服期间整份有效文件被换回旧版或被删除。回退先停用设置页和服务，隔离独立配置，再撤接口，保留交易库。
 
-获准后独占回环端口 8765，串行执行 `python -B -m pytest -x -vv -p no:cacheprovider tests/personal/test_binding_http.py tests/personal/test_broker_binding.py`。
+获准后独占回环端口 8765，串行执行 `python -B -m pytest -x -vv --tb=line -p no:cacheprovider tests/personal/test_binding_proof.py tests/personal/test_binding_http.py tests/personal/test_broker_binding.py`。
 
 ## 两来源合成回报
 
