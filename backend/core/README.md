@@ -1,6 +1,6 @@
 # CORE-01 模拟账本
 
-每个实例处理一个独立实验的 SIMULATOR/A、LOCAL_SIM 和一笔已接受且已映射的订单。使用仓库根目录的 `contracts/v1/events.schema.json` 和 ADR 0001。入口见 `tests/core/conftest.py` 和 `tests/core/test_api.py`。只有进程内构造函数，无默认账户、授权、网络服务或发单入口。
+每个实例仅用于独立的 SIMULATOR/A、LOCAL_SIM 实验。正常记账要求一笔已接受且已映射的订单，空账实例仅用于隔离回报。使用仓库根目录的 `contracts/v1/events.schema.json` 和 ADR 0001。入口见 `tests/core/conftest.py` 和 `tests/core/test_api.py`。只有进程内构造函数，无默认账户、授权、网络服务或发单入口。
 
 ## 接入
 
@@ -12,6 +12,21 @@
 |---|---|---|
 |`/v1/SIMULATOR/accounts/A`|VIEWER 或 AUDITOR 且有 account:read|分币现金、USD 可用和预留、SYNTH 持仓、批数及冻结原因|
 |`/v1/SIMULATOR/accounts/A/audit`|AUDITOR 且有 audit:read|投递裁定、成交分录和首个对账差异，按提交顺序|
+
+## 空账拒收（S20.4）
+
+本地适配器在投递前固定 `EmptyIntake(pin, ref, caller_id, receiver_id, call_id, callback_id, raw_sha256)`。pin 依次包含库、模式、运行号、SIMULATOR、A、LOCAL_SIM、实例及代次。ref 来自原意图，摘要取待投原始字节。不要从回报选择账户或伪造接受、预留。合成输入与用法见 `tests/core/test_empty_ledger.py`。
+
+```python
+ledger = Ledger(intent=None, decision=None, accepted=None, empty=binding,
+                cash={"USD": "1000.00"}, live_enabled=False, allow_options=False)
+result = ledger.consume(raw, source="LOCAL_SIM", callback_id=binding.callback_id)
+entry = ledger.quarantine_audit(pin=binding.pin, call_id=binding.call_id)
+```
+
+同一实例只接一次。原件或回调号不符会耗尽本次机会。匹配时，错传输来源先记 `SOURCE_UNTRUSTED`，E1 仅改环境为 LIVE 记 `ENVIRONMENT_MISMATCH`，同域合法回报无原单记 `NO_BOUND_ORDER`。三者均在收件前记隔离原因并返回 `QUARANTINE`，不占事件、消息或成交键，不产生交易分录。空账不提供账户视图或交易恢复。
+
+隔离记录仅在本进程内，按原 pin 和调用号读取副本。返回中断时保留原实例和审计，不据此推断调用方已收到结果，不重投。停用时先停止投递并保全记录，再撤回空账调用及代码，无数据库迁移。
 
 ## 记账和恢复
 
