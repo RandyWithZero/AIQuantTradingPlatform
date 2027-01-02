@@ -1,6 +1,8 @@
 # 本地合成券商回报
 
-仅供串行离线回放。来源为 `IBKR` 或 `TIGER`，由调用方指定并与包内来源复比。两种布局均为项目合成样本，未验证真实券商格式。仅接受 SIMULATOR/A，实盘和期权开关均须为 false。转换不持有发送、签发或记账入口，ADR 0005 的运行装配保持不变。
+仅供串行离线回放。来源为 `IBKR` 或 `TIGER`，由调用方指定并与包内来源复比。两种布局均为项目合成样本，未验证真实券商格式。仅接受 SIMULATOR/A，实盘和期权开关均须为 false。转换不持有发送、签发或记账入口。
+
+独立版提供本地 Python 转换和固定样本读取函数，不启动服务。ADR 0005 的运行装配、同源 `GET /api/broker-reports` 和工作台展示仅适用于联合版。
 
 ## 股票
 
@@ -39,9 +41,13 @@ first = reports.receive("TIGER", raw, original=original)
 
 `backend.options.broker_reports.convert_option(source, raw, *, route, context)` 的路由和上下文由本地计划独立给出。[样本生成与拒绝对照](../../tests/options/test_option_broker_reports.py) 使用 market-v2 的四个合约。结果为只读 `OptionReport`，状态固定为 `OPTIONS_DISABLED`。权利金总额按张数、报价、乘数相乘，交割股数按张数与每张交割股数相乘。缺乘数或交割物即拒绝。
 
-## 工作台只读字段
+## 固定样本只读字段
 
-`backend.personal.broker_view.broker_reports()` 无参数。供同源 `GET /api/broker-reports` 一次返回整份 JSON。每次从固定 market-v2 样本构造两种本地布局，经上述转换后取值。期权上下文只取 `fixtures/synthetic/options/market.json` 的 `context`，独立于报文和模拟账户。未接收外部输入，不访问模拟账库。
+`backend.personal.broker_view.broker_reports()` 无参数，一次返回包含两来源的字典。每次从固定 market-v2 样本构造两种本地布局，经上述转换后取值。期权上下文只取 `fixtures/synthetic/options/market.json` 的 `context`，独立于报文和模拟账户。未接收外部输入，不访问模拟账库。
+
+### 工作台只读字段
+
+联合版通过同源回环 `GET /api/broker-reports` 一次返回完整 JSON。请求无参数、无请求体。工作台切换来源或语言时只读取本次结果，回报不计入模拟账户或策略盈亏。
 
 顶层固定为 `synthetic=true`、`connected=false`、`live_enabled=false`、`allow_options=false` 和 `sources`。后者为数组，依次两项，各含 `source`（`IBKR`、`TIGER`）、`stocks` 和 `options`。两来源数值相同，切换时仅选择对应项。以下为每项的数组预期，非运行输出。
 
@@ -65,11 +71,11 @@ first = reports.receive("TIGER", raw, original=original)
 ]
 ```
 
-任一路缺件、错绑、越限或转换失败，整批返回 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`。清空两来源旧值，下一次显式读取重新核对全批。回报独立于模拟账户和盈亏汇总。
+任一路缺件、错绑、越限或转换失败，函数抛出 `ValueError("BROKER_REPORTS_UNAVAILABLE")`，整批无返回值。下一次调用重新核对全批。仅在联合版中，GET 将此错误映射为 HTTP 503 和 `{"error":"BROKER_REPORTS_UNAVAILABLE"}`，工作台清空两来源旧值。
 
 ## 专项
 
-仅在获准且独立监护和指定断网隔离就绪后，从仓库根执行。
+在获准的指定机断网隔离环境中，从仓库根执行。两份专项覆盖本地转换和固定样本函数，HTTP、页面及账库隔离须在联合版另验。
 
 ```sh
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_broker_reports.py tests/options/test_option_broker_reports.py

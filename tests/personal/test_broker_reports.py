@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from backend.core.markets.samples import decode, encode
+from backend.personal import broker_view
 from backend.personal.broker_reports import (
     Execution, OriginalStockOrder, StockReport, StockReports, convert_stock,
 )
@@ -287,3 +288,91 @@ def test_reject_duplicate_status_before_normalization():
     ambiguous = raw.replace(b'"status":', b'"status":"UNMAPPED","status":')
     with pytest.raises(ValueError, match="^INVALID_DOCUMENT$"):
         convert_stock("IBKR", ambiguous)
+
+
+def test_fixed_reports_match_all_originals_before_display(monkeypatch):
+    sources = ("IBKR", "TIGER")
+    limits = {"US-S": 1001, "HK-S": 2005}
+    expected = {(s, r): replace(original_order(s, r), limit_minor=limit)
+                for s in sources for r, limit in limits.items()}
+    plan, sample, receive = broker_view._stock_plan, broker_view.example, StockReports.receive
+    originals, samples, accepted = {}, [], []
+
+    def observe_plan():
+        assert not originals
+        orders = plan()
+        assert orders == expected
+        originals.update(orders)
+        return orders
+
+    def observe_sample(route):
+        # All four original BUYs must exist before reading even the first sample.
+        assert originals == expected
+        if route in limits:
+            samples.append(route)
+        return sample(route)
+
+    def observe_receive(receiver, source, raw, *, original):
+        route = decode(raw)["contract_id"]
+        assert original is originals[source, route]
+        report = receive(receiver, source, raw, original=original)
+        assert report.order_id == original.order_id
+        assert report.execution.execution_id == f"E-{route[:2]}"
+        accepted.append((receiver, source, route))
+        return report
+
+    monkeypatch.setattr(broker_view, "_stock_plan", observe_plan)
+    monkeypatch.setattr(broker_view, "example", observe_sample)
+    monkeypatch.setattr(StockReports, "receive", observe_receive)
+    result = broker_view.broker_reports()
+    assert samples == [route for _, route in expected]
+    assert [(s, r) for _, s, r in accepted] == list(expected)
+    assert all(receiver is accepted[0][0] for receiver, _, _ in accepted)
+    assert result["synthetic"] is True and result["connected"] is False
+    assert result["live_enabled"] is False and result["allow_options"] is False
+    assert [group["source"] for group in result["sources"]] == list(sources)
+    for group in result["sources"]:
+        assert group["stocks"] == [
+            dict(contract_id="US-S", instrument_id="SYNTH", currency="USD", filled_shares=10,
+                 position_shares=17, fee_minor=125, match_status="MATCHED",
+                 limit_minor=1001, fill_price_minor=1000),
+            dict(contract_id="HK-S", instrument_id="HK_SYNTH", currency="HKD", filled_shares=200,
+                 position_shares=300, fee_minor=230, match_status="MATCHED",
+                 limit_minor=2005, fill_price_minor=2000),
+        ]
+        assert [o["contract_id"] for o in group["options"]] == ["US-C", "US-P", "HK-C", "HK-P"]
+        assert all(o["status"] == "OPTIONS_DISABLED" for o in group["options"])
+
+
+@pytest.mark.parametrize("source,route,reason", [
+    ("IBKR", "US-S", "ORIGINAL_MISMATCH"),
+    ("IBKR", "HK-S", "EXECUTION_MISMATCH"),
+    ("TIGER", "US-S", "EXECUTION_MISMATCH"),
+    ("TIGER", "HK-S", "LIMIT_VIOLATION"),
+])
+def test_fixed_reports_one_bad_packet_rejects_batch(monkeypatch, source, route, reason):
+    packet_for = broker_view._stock_packet
+    good = broker_view.broker_reports()
+
+    def changed_packet(feed, contract, position, fee):
+        raw = packet_for(feed, contract, position, fee)
+        if (feed, contract) != (source, route):
+            return raw
+        row = decode(raw)
+        if reason == "ORIGINAL_MISMATCH":
+            # Both IDs agree on the wire. Only the original order distinguishes them.
+            row["orderId"] = row["execution"]["orderId"] = "OTHER"
+        elif reason == "LIMIT_VIOLATION":
+            row["trade"]["price_minor"] = 2010  # One HK tick above the original limit.
+        elif source == "IBKR":
+            del row["execution"]["commission"]
+        else:
+            row["trade"]["fee_currency"] = "HKD"
+        return encode(row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(broker_view, "_stock_packet", changed_packet)
+        with pytest.raises(ValueError, match="^BROKER_REPORTS_UNAVAILABLE$") as error:
+            broker_view.broker_reports()
+        assert str(error.value.__cause__) == reason
+    assert broker_view.broker_reports() == good
