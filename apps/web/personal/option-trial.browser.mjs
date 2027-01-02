@@ -121,17 +121,27 @@ export async function exerciseOptionTrial(page,origin) {
   open.segments[0].quote_ids.pop()
   await load('HK-P',{json:open})
   await check('HK-P',true)
-  for (const mock of [{status:503,json:{error:'OPTION_TRIAL_UNAVAILABLE'}},{json:real['US-P']}]) {
-    await load('HK-P',mock)
+  const wrongSession = structuredClone(real['HK-P'])
+  assert.deepEqual(wrongSession.segments[0].session,['2026-03-09','13:05'])
+  wrongSession.segments[0].session[1] = '09:35'
+  for (const [reason,mock] of [
+    ['503',{status:503,json:{error:'OPTION_TRIAL_UNAVAILABLE'}}],
+    ['wrong route',{json:real['US-P']}],
+    ['wrong session',{json:wrongSession}],
+  ]) {
+    assert.ok(await article.isVisible())
+    assert.deepEqual(await load('HK-P',mock),mock.json)
     await error.waitFor()
     for (const lang of ['zh-CN','en']) {
       await language(lang)
       await empty()
       assert.equal(await error.textContent(),lang === 'en' ? 'Trial unavailable. No result to show.' : '试算不可用，暂无结果。')
     }
-    console.log('TRIAL_CLEAR',mock.status ?? 'wrong route')
+    console.log('TRIAL_CLEAR',reason)
     await load('HK-P',{json:real['HK-P']})
     await check('HK-P')
+    assert.equal(await error.count(),0)
+    console.log('TRIAL_RESTORED',reason)
   }
 
   // Hold an already decoded body, so aborting the transport alone cannot pass.
@@ -157,7 +167,7 @@ export async function exerciseOptionTrial(page,origin) {
   assert.deepEqual(readState(await (await poll()).json()),initial)
   await check('US-P')
   assert.equal(await error.count(),0)
-  assert.deepEqual(intercepted,[...Array(6).fill('HK-P'),'US-P'])
+  assert.deepEqual(intercepted,[...Array(8).fill('HK-P'),'US-P'])
   assert.deepEqual(served,Object.keys(expected))
   const stats = await page.evaluate(() => window.navReads)
   assert.equal(stats.extra,0)

@@ -41,3 +41,57 @@ test('trial rejects unsafe scope, wrong units, quote binding, price ticks and in
     assert.throws(() => readTrial({...data,segments:[{...segment,...change}]},'US-P'))
   }
 })
+
+test('trial binds every HK-P quote to the reported local session',() => {
+  // Audit HK-P-repro.txt: the only change to the service response is the session start.
+  const totals = {cash_minor:999880,fees_minor:200,net_minor:-120}
+  const data = {environment:'SIMULATOR',account_id:'A',live_enabled:false,allow_options:false,
+    initial_cash_minor:1000000,route:'HK-P',currency:'HKD',multiplier:40,shares_per_contract:60,
+    segments:[{session:['2026-03-09','13:05'],
+      quote_ids:[0,1,2,3].map(i => 'HK-P/2026-03-09T05:05:0'+i+'.000Z'),
+      outcome:'CLOSED',entry_minor:124,exit_minor:126,...totals}],
+    ...totals,open_contracts:0,status:'OPTIONS_DISABLED'}
+  const read = () => readTrial(data,'HK-P')
+  assert.equal(read(),data)
+  const row = data.segments[0]
+  const afternoon = structuredClone(row)
+  row.session[1] = '09:35'
+  assert.throws(read,/Invalid option trial/)
+  row.session = ['2026-03-20','13:05']
+  assert.throws(read,/Invalid option trial/)
+
+  row.session = ['2026-03-09','09:35']
+  row.quote_ids = [0,1,2,3].map(i => 'HK-P/2026-03-09T01:35:0'+i+'.000Z')
+  assert.equal(read(),data)
+  for (const time of ['03:55','05:05']) {
+    row.quote_ids[3] = 'HK-P/2026-03-09T'+time+':00.000Z'
+    assert.throws(read,/Invalid option trial/)
+  }
+  row.quote_ids[3] = 'HK-P/2026-03-09T03:54:59.999Z'
+  afternoon.cash_minor = data.cash_minor = 999760
+  data.fees_minor = 400
+  data.net_minor = -240
+  data.segments.push(afternoon)
+  assert.equal(read(),data)
+  afternoon.quote_ids[3] = 'HK-P/2026-03-10T01:35:00.000Z'
+  assert.throws(read,/Invalid option trial/)
+})
+
+test('trial uses New York DST, half-day close and the contract cutoff',() => {
+  function read(day,time) {
+    const data = sample('INSUFFICIENT_DATA',1)
+    Object.assign(data,{route:'US-C',multiplier:100,shares_per_contract:100})
+    data.segments[0].session[0] = day
+    data.segments[0].quote_ids = ['US-C/'+day+'T'+time+'Z']
+    return readTrial(data,'US-C')
+  }
+  assert.ok(read('2026-03-06','14:35:00.000'))
+  assert.throws(() => read('2026-03-06','13:35:00.000'))
+  assert.ok(read('2026-03-09','13:35:00.000'))
+  assert.ok(read('2026-03-10','16:54:59.999'))
+  assert.throws(() => read('2026-03-10','16:55:00.000'))
+  assert.throws(() => read('2026-03-11','13:35:00.000'))
+  assert.throws(() => read('2026-03-12','13:35:00.000'))
+  assert.ok(read('2026-03-20','19:44:59.999'))
+  assert.throws(() => read('2026-03-20','19:45:00.000'))
+})
