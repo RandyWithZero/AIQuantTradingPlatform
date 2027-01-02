@@ -41,9 +41,11 @@
 
 Open **Broker account**, choose **Simulate authorization** for IBKR or Tiger Brokers, select a masked demo account and choose **Confirm simulated link** within 120 seconds. Reopen the panel after refresh or restart to check the saved selection. Unlink before switching. Real brokers stay disconnected and broker trading stays disabled.
 
-按 [ADR 0007](../../../docs/adr/0007-personal-broker-binding.md) 仅同源 GET / POST `/api/broker-binding`，省略凭据。流程号、绑定号只留在当前界面内存。失证清除显示，先点「核实绑定状态」，不自动重发。设置独立于合成回报切源、交易控制和 LOCAL_SIM。回退先撤页面入口，再按 ADR 隔离选择记录，保留账库。
+按 [ADR 0007](../../../docs/adr/0007-personal-broker-binding.md) 仅同源 GET / POST `/api/broker-binding`，省略凭据。流程号、绑定号只留在当前界面内存。每次 GET 和五种 POST 均独立生成 16 字节随机数，以 32 位小写十六进制发送 `X-Binding-Request`。200 按 ADR 原始收发字节核对唯一 `X-Binding-Proof`，再核请求仍有效和业务字段。无证、重复或错配转未知，仅手动「核实绑定状态」，不自动重发，不降级。同体新读可恢复。仅防可信回环旧包重放，不防主动重算或整库回退。设置独立于合成回报切源、交易控制和 LOCAL_SIM。先部署服务端。回退先停入口并丢弃待定流程，再撤页面与服务端凭据改动，保留独立设置和账库。
 
-获准后在隔离环境从仓库根执行 `sh ops/personal/offline.sh browser BROKER_BINDING IBKR SAVE`。独占新库起服，保存后同库重启将末参换成 `UNLINK`，解除后同库再重启用 `EMPTY`。TIGER 另取新库重复。另库 `sh ops/personal/offline.sh browser BROKER_BINDING SYNTHETIC` 只拦截绑定接口，单列拒绝、失证和迟回。上述页面案禁止控制写入。
+获准后先在隔离环境从仓库根执行 `sh ops/personal/offline.sh browser BROKER_BINDING IBKR REPLAY`，TIGER 另取新库重复。要求浏览器驱动可读同容器的 /work。首次保存并解除后，重选同户，分别拦截确认和手动核实，替入缺证或带旧证的首次成功体。每次均应撤旧转未知，设置文件仍缺席。手动实读保留未确认选择，最后取消。
+
+正常路径用 `sh ops/personal/offline.sh browser BROKER_BINDING IBKR SAVE`。独占新库起服，保存后同库重启将末参换成 `UNLINK`，解除后同库再重启用 `EMPTY`。TIGER 另取新库重复。另库 `sh ops/personal/offline.sh browser BROKER_BINDING SYNTHETIC` 只拦截绑定接口，单列拒绝、失证和迟回。上述页面案禁止控制写入。
 
 ## 十区导航与双语检查
 

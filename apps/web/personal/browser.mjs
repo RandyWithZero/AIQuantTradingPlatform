@@ -41,7 +41,7 @@ else if (binding) {
   if (reason === 'SYNTHETIC') assert.equal(process.argv.length,4)
   else {
     assert.equal(process.argv.length,5)
-    assert.ok(['IBKR','TIGER'].includes(reason) && ['SAVE','UNLINK','EMPTY'].includes(argument))
+    assert.ok(['IBKR','TIGER'].includes(reason) && ['SAVE','UNLINK','EMPTY','REPLAY'].includes(argument))
   }
 } else if (offline || reports || navigation || trial || replay || startConflict) assert.equal(process.argv.length,3)
 else if (saveConflict) {
