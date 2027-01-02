@@ -15,7 +15,7 @@
 
 两种模式均由 SQLite 以 `mode=rw` 打开已加锁的路径。旧调用省略 `--db-mode` 会按路径是否存在推断模式，缺库时可能新建。新建遇已有文件、重开遇缺库或空库、对账失败均须停步。禁止预建空文件、补表、换库或省略模式重试。
 
-等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、[GET /api/strategy-replay](strategy_replay.md)、GET /api/broker-reports、GET /api/option-replay、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间打开该地址。只映射三个静态资源、GET /api/state、[GET /api/strategy-replay](strategy_replay.md)、GET /api/broker-reports、GET /api/option-replay、[GET /api/option-trial/{route}](#期权买方单腿只读试算)、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
 
 ```json
 {"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
@@ -61,6 +61,22 @@ python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_demo.py::test_
 ```sh
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.py -k US
 python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_option_replay.py -k HK
+```
+
+## 期权买方单腿只读试算
+
+同源 `GET /api/option-trial/US-C`，末段严格限 `US-C`、`US-P`、`HK-C`、`HK-P`。美港各选看涨或看跌一张，无查询串或请求体。每次从[固定样例](../../fixtures/synthetic/options/long-only.json)取当路起点及四档双边报价，间隔一秒，调用 [long_only_trial](../options/long_only.py)。与历史回放分开，不读取股票配置、下单或写交易账。股票配置仍拒绝四路期权。
+
+200 返回 JSON，禁止缓存。顶层沿用 `Trial`，另含 `environment="SIMULATOR"`、`account_id="A"`、`live_enabled=false`、`allow_options=false` 和 `initial_cash_minor=1000000`。核对 `route` 与选择一致，`status` 固定为 `OPTIONS_DISABLED`。
+
+- `currency` 为 USD 或 HKD，所有 `*_minor` 均为本币整数分。`segments[]` 按时段排列，`session` 是市场当地日期和开段时分组成的数组，无有效时段为 `null`。`quote_ids` 依次列出所用报价号。
+- `outcome` 为 `INSUFFICIENT_DATA` 时无法判断，`NOT_TRIGGERED` 表示未触发。其余均已触发（第二笔中价涨幅严格超过 100 基点）。`NO_ENTRY` 缺买价，`INSUFFICIENT_CASH` 含费余额不足，`CLOSED` 已平，`OPEN` 缺平价，`OPEN_FEE_SHORTFALL` 平仓费用不足。
+- 每段 `entry_minor`、`exit_minor` 为买入卖一价、平仓买一价，按每报价单位计，未成交的一侧为 `null`。价款按权利金乘数 `multiplier` 计算，每次成交收费 100 分。`shares_per_contract` 仅列每张交割股数，无交割。段内及顶层 `fees_minor`、`cash_minor`、`net_minor` 分别是该段或全程费用、期末余额和扣费净损益。顶层 `open_contracts` 为未平张数，未平时为 1，该段和全程净额均为 `null`，显示未知。
+
+来源不符返回 403，合法路径带请求体或传输编码返回 400，非白名单路径、查询串或同源 POST 返回 404，以上正文为 `{}`。样例文件缺失、校验失败或范围错绑返回 503 和 `{"error":"OPTION_TRIAL_UNAVAILABLE"}`。失败或切换合约时撤下旧值。获准后在隔离环境独占回环端口 8765，从仓库根执行以下专项。
+
+```sh
+python -B -m pytest -x -vv -s -p no:cacheprovider tests/personal/test_option_trial.py
 ```
 
 ## 首帧模型判断（Console 只读约定）

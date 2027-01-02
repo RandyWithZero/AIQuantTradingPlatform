@@ -72,6 +72,17 @@ class Desk(BaseHTTPRequestHandler):
             except (ImportError, OSError, KeyError, TypeError, ValueError, RuntimeError, sqlite3.Error):
                 return self._send(503, {"error": "STRATEGY_REPLAY_UNAVAILABLE"})
             return self._send(200, result)
+        trial = re.fullmatch(r"/api/option-trial/(US-C|US-P|HK-C|HK-P)", self.path)
+        if trial:
+            if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
+                return self._send(400, {})
+            try:
+                from .option_trial import option_trial
+
+                result = option_trial(trial[1])
+            except (ImportError, OSError, KeyError, TypeError, ValueError, OverflowError, RuntimeError):
+                return self._send(503, {"error": "OPTION_TRIAL_UNAVAILABLE"})
+            return self._send(200, result)
         if self.path == "/api/option-replay":
             if "Transfer-Encoding" in self.headers or self.headers.get_all("Content-Length", ["0"]) != ["0"]:
                 return self._send(400, {})
