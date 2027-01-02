@@ -32,6 +32,7 @@ class StockReport:
     qty_unit: str = "SHARE"
 
 
+SOURCES = ("IBKR", "TIGER")
 _HEADER = {"environment", "account_id", "live_enabled", "allow_options", "source",
            "contract_id", "venue", "instrument_id", "currency", "qty_unit", "at"}
 _IBKR = {"orderId", "action", "totalQuantity", "status", "position", "execution"}
@@ -78,7 +79,7 @@ def _tiger(packet, lot):
 
 def convert_stock(source: str, raw: bytes) -> StockReport:
     """Convert one complete local packet. No account mutations, submission or retry."""
-    require(type(raw) is bytes and type(source) is str and source in ("IBKR", "TIGER"), "INVALID_SOURCE")
+    require(type(raw) is bytes and type(source) is str and source in SOURCES, "INVALID_SOURCE")
     packet = decode(raw)
     require(set(packet) == _HEADER | (_IBKR if source == "IBKR" else _TIGER)
             and packet["source"] == source, "SOURCE_MISMATCH")
