@@ -43,21 +43,35 @@ export function readNotice(readError,t) {
   return null
 }
 
+const hex = bytes => Array.from(bytes,b => b.toString(16).padStart(2,'0')).join('')
+
 export async function request(command,signal) {
   if (location.origin !== 'http://127.0.0.1:8765') throw new Error('scope')
+  const read = command ? null : hex(crypto.getRandomValues(new Uint8Array(16)))
   const response = await fetch(command ? '/api/control' : '/api/state',{
     signal,cache:'no-store',mode:'same-origin',redirect:'error',credentials:'omit',
     ...(command ? {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(command)} : {}),
+      body:JSON.stringify(command)} : {headers:{'X-State-Read':read}}),
   })
-  return readResponse(command,response)
+  return readResponse(command,response,read)
 }
 
-export async function readResponse(command,response) {
+export async function readResponse(command,response,read) {
   if (['start','configure'].includes(command?.action) && response.status === 409 &&
       (await response.json())?.error === 'CONFIG_CHANGED') throw new Error('conflict')
   if (response.status !== 200) throw new Error([400,403,409,422].includes(response.status) ? 'denied' : 'unknown')
-  return response.json()
+  if (command) return response.json()
+  // Bind the entire wire representation to this GET before decoding it. A new
+  // read of an unchanged account can legitimately have an identical body.
+  const proof = response.headers.get('X-State-Proof')
+  if (!/^[0-9a-f]{32}$/.test(read) || !/^[0-9a-f]{64}$/.test(proof)) throw new Error('unknown')
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const input = new Uint8Array(read.length + bytes.length)
+  input.set(new TextEncoder().encode(read))
+  input.set(bytes,read.length)
+  const digest = await crypto.subtle.digest('SHA-256',input)
+  if (hex(new Uint8Array(digest)) !== proof) throw new Error('unknown')
+  return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))
 }
 
 // At most one current read. A newer action supersedes a poll; no action is retried.

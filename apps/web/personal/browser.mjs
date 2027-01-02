@@ -1,6 +1,7 @@
 // One authorized run against an already running, isolated personal demo.
 // Synthetic cases intercept only in the test page. Never start a service or retry a control.
 import assert from 'node:assert/strict'
+import {fulfillState} from './state.browser.mjs'
 import {createHash} from 'node:crypto'
 import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
@@ -715,7 +716,7 @@ async function exercise(page,hkGuard) {
   })
   let closingFault
   if (exitReopen) await page.route('**/*',intercepted => {
-    if (closingFault && isStateRead(intercepted.request())) return intercepted.fulfill({json:closingFault})
+    if (closingFault && isStateRead(intercepted.request())) return fulfillState(intercepted,closingFault)
     if (intercepted.request().method() === 'GET') return intercepted.continue()
     faults.push('unexpected write on EXIT_REOPEN')
     return intercepted.abort()

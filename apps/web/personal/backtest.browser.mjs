@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {fulfillState} from './state.browser.mjs'
 import {isDeepStrictEqual} from 'node:util'
 import {checkResult as checkReplay} from './strategy-replay.browser.mjs'
 
@@ -350,7 +351,7 @@ export async function checkUnknownPause(page,origin,paused) {
     const url = request.url()
     if (request.method() === 'GET') {
       if (assets.delete(url)) return route.continue()
-      if (url === origin+'/api/state') return route.fulfill({json:frame})
+      if (url === origin+'/api/state') return fulfillState(route,frame)
     }
     if (request.method() === 'POST' && expected && url === origin+expected) {
       expected = null
@@ -424,7 +425,7 @@ export async function exerciseBacktest(page,origin,initial,checkPausedPoll) {
     const request = route.request()
     if (request.method() === 'GET' && request.url() === origin+'/api/state') {
       if (failRead) return route.fulfill({status:503,json:{}})
-      return sample ? route.fulfill({json:sample}) : route.continue()
+      return sample ? fulfillState(route,sample) : route.continue()
     }
     if (readingReplay && request.method() === 'GET' && request.url() === origin+'/api/strategy-replay' && request.postData() === null) {
       readingReplay = false

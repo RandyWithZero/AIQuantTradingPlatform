@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import test from 'node:test'
 import {languageNames,messages,translator} from './messages.mjs'
-import {controller,controlNotice,readNotice,readResponse,runStatus} from './control.mjs'
+import {controller,controlNotice,readNotice,readResponse,request,runStatus} from './control.mjs'
 import {confirmedInputs} from './backtest.mjs'
 import {exitBasis,exitNotice,exitProblem,exitWarning,orderLabel,reasonLabel} from './exit.mjs'
 import {accountView,canApplyConfig,configConversions,configLimits,confirmed,eventLabel,hundredths,integerFieldError,integerInput,
@@ -829,6 +830,103 @@ test('declined sales show the supplied reason and never become booked',async () 
   const order = latest.data.orders.at(-1)
   assert.equal(orderLabel(order.status,zh),'已拒绝')
   assert.equal(orderLabel(order.status,en),'Rejected')
+})
+
+function stateTransport(t,respond) {
+  const reads = [], writes = []
+  const location = Object.getOwnPropertyDescriptor(globalThis,'location')
+  globalThis.location = {origin:'http://127.0.0.1:8765'}
+  t.after(() => {
+    if (location) Object.defineProperty(globalThis,'location',location)
+    else delete globalThis.location
+  })
+  t.mock.method(globalThis,'fetch',(url,options) => {
+    if (url === '/api/state' && !options.method) {
+      const read = new Headers(options.headers).get('X-State-Read')
+      reads.push(read)
+      return respond(read,reads.length)
+    }
+    writes.push([url,options.method,JSON.parse(options.body),options.headers])
+    return new Response(null,{status:503})
+  })
+  t.after(() => {
+    for (const read of reads) assert.match(read,/^[0-9a-f]{32}$/)
+    assert.equal(new Set(reads).size,reads.length)
+  })
+  return {reads,writes}
+}
+
+const stateProof = (read,body) => createHash('sha256').update(read,'ascii').update(body).digest('hex')
+const stateReply = (body,proof) => new Response(body,{headers:{'X-State-Proof':proof}})
+
+test('late read cannot restore a hidden desk, replay fails, fresh identical bytes restore it',async t => {
+  const body = JSON.stringify(snapshot(),null,2)
+  const late = Promise.withResolvers(), replay = Promise.withResolvers()
+  const {reads,writes} = stateTransport(t,(read,n) => {
+    if (n === 2) return late.promise
+    if (n === 3) return replay.promise
+    return stateReply(body,stateProof(read,body))
+  })
+  let latest
+  const desk = controller(request,state => {latest=state})
+  await desk.update()
+  const first = latest.data
+  assert.ok(permitted(first,'start') && latest.stopAllowed)
+  const second = desk.update()
+  desk.suspend()
+  const third = desk.resume()
+  late.resolve(stateReply(body,stateProof(reads[1],body)))
+  await second
+  assert.equal(latest.busy,true)
+  assert.equal(latest.data,null)
+  assert.equal(latest.stopAllowed,false)
+  replay.resolve(stateReply(body,stateProof(reads[0],body)))
+  await third
+  assert.equal(latest.busy,false)
+  assert.equal(latest.data,null)
+  assert.equal(latest.stopAllowed,false)
+  await desk.update({action:'start',config:first.config})
+  await desk.update({action:'stop'})
+  await desk.update()
+  assert.deepEqual(latest.data,first)
+  assert.ok(permitted(latest.data,'start') && latest.stopAllowed)
+  assert.equal(reads.length,4)
+  assert.deepEqual(writes,[])
+})
+
+test('only bound and reconciled state can settle an unconfirmed sale',async t => {
+  const data = partialExit()
+  const body = JSON.stringify(data)
+  const wrongCash = partialExit()
+  wrongCash.accounts[0].cash_minor++
+  const {reads,writes} = stateTransport(t,(read,n) => {
+    const bound = text => stateReply(text,stateProof(read,text))
+    if (n === 1) return bound(JSON.stringify(pausedExit()))
+    if (n === 2) return new Response(body)
+    if (n === 3) return stateReply(body+' ',stateProof(read,body))
+    if (n === 4) return stateReply(JSON.stringify({...data,allowed_actions:['stop']}),stateProof(read,body))
+    if (n === 5) return stateReply(JSON.stringify({...data,exit_id:'third'}),stateProof(read,body))
+    if (n === 6) return bound(JSON.stringify(wrongCash))
+    return bound(body)
+  })
+  let latest
+  const desk = controller(request,state => {latest=state})
+  await desk.update()
+  await desk.update(sell)
+  for (const error of ['unknown','unknown','unknown','unknown','cash']) {
+    await desk.update()
+    assert.equal(latest.data,null)
+    assert.equal(latest.readError,error)
+    assert.equal(latest.stopAllowed,error === 'cash')
+    assert.equal(latest.exitPending,true)
+    checkMissingReceipt(latest)
+    await desk.update(sell)
+  }
+  await desk.update()
+  checkRecoveredFill(latest)
+  assert.equal(latest.data.accounts[0].shares,6)
+  assert.equal(reads.length,7)
+  assert.deepEqual(writes,[['/api/control','POST',sell,{'Content-Type':'application/json'}]])
 })
 
 test('missing sale receipt cannot resend, resume, or take credit for a different exit',async () => {

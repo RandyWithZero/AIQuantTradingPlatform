@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {fulfillState} from './state.browser.mjs'
 import {writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {readState} from './state.mjs'
@@ -170,7 +171,7 @@ export async function exerciseNavigation(page,origin,synthetic,shots) {
         reads++
         if (!synthetic) return route.continue()
         if (!stateReply) return route.fulfill({status:503})
-        return route.fulfill({json:stateReply})
+        return fulfillState(route,stateReply)
       }
     }
     if (allowSetup && request.method() === 'POST' && url === origin+'/api/control') {

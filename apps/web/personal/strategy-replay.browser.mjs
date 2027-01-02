@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {fulfillState} from './state.browser.mjs'
 import {readState} from './state.mjs'
 import {checkFirstFrame} from './buy-limit.browser.mjs'
 import {observePolling} from './navigation.browser.mjs'
@@ -85,7 +86,7 @@ export async function exerciseStrategyReplay(page,origin,route,outcome) {
       faults.push('unexpected request')
       return r.abort()
     }
-    if (url === state && snapshot) return r.fulfill({json:snapshot})
+    if (url === state && snapshot) return fulfillState(r,snapshot)
     if (url === replay && reply) {
       intercepted++
       return r.fulfill(reply)
