@@ -1,10 +1,16 @@
 import {readCycle, type Display, type Observation} from './status.ts'
 
 type Schedule = (delay: number, expire: () => void) => () => void
+type Coverage = {readonly epoch: number, readonly signal: AbortSignal}
 type Authority = {
   now: () => number
   schedule?: Schedule
-  startCheck: () => (response: Observation) => {
+  // Independent, page-local proof covering this read through its cutoff.
+  // Abort synchronously on loss of continuity. A delayed network event or
+  // a peer's signal cannot provide this guarantee. Omit if unprovable.
+  coverage?: () => Coverage | undefined
+  startCheck: (proof: Coverage) => (response: Observation) => {
+    signal: AbortSignal
     valid: () => boolean
     deadline: number   // Earliest permission, freshness or snapshot cutoff, UTC ms.
     clearBound: number // Independently established upper bound, never from the body.
@@ -20,6 +26,8 @@ const scheduleExpiry: Schedule = (delay, expire) => {
 // a verifier. A blank first render is mandatory even when a prior K is known.
 export function accountPage(commit: (state: Display) => void, authority?: Authority) {
   let active = true
+  let epoch = -1
+  let invalidThrough = -1
   let pending: symbol | undefined
   let armed: symbol | undefined
   let cancel: (() => void) | undefined
@@ -31,10 +39,24 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
   }
 
   const reader = readCycle(() => {
-    const check = authority?.startCheck()
+    if (!authority) return () => undefined
+    let signal: AbortSignal
+    let check: ReturnType<Authority['startCheck']>
+    try {
+      const proof = authority.coverage?.()
+      if (!proof || !Number.isSafeInteger(proof.epoch) || proof.epoch < epoch
+          || proof.epoch <= invalidThrough || !(proof.signal instanceof AbortSignal)
+          || proof.signal.aborted) return () => undefined
+      epoch = proof.epoch
+      signal = proof.signal
+      check = authority.startCheck(proof)
+    } catch {
+      return () => undefined
+    }
     return response => {
-      const grant = check?.(response)
-      if (!authority || !grant || !grant.valid()) return
+      if (signal.aborted) return
+      const grant = check(response)
+      if (grant?.signal !== signal || !grant.valid()) return
       const {deadline, clearBound} = grant
       const now = authority.now()
       if (![now, deadline, clearBound].every(Number.isSafeInteger)
@@ -47,17 +69,26 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
       // never clear a newer snapshot, even if cancellation came too late.
       const key = armed = Symbol()
       const schedule = authority.schedule ?? scheduleExpiry
+      const lost = () => {
+        if (armed === key) clear('offline')
+      }
       try {
-        cancel = schedule(delay, () => {
+        signal.addEventListener('abort', lost, {once:true})
+        const stop = schedule(delay, () => {
           if (armed === key) clear('expiry')
         })
+        cancel = () => {
+          signal.removeEventListener('abort', lost)
+          stop()
+        }
       } catch {
+        signal.removeEventListener('abort', lost)
         disarm()
         return
       }
       return () => {
         const time = authority.now()
-        return armed === key && Number.isSafeInteger(time)
+        return armed === key && !signal.aborted && Number.isSafeInteger(time)
           && now <= time && time < clearAt && grant.valid()
       }
     }
@@ -69,6 +100,7 @@ export function accountPage(commit: (state: Display) => void, authority?: Author
     commit(state)
   }
   function clear(reason: 'offline' | 'revoke' | 'suspend' | 'restore' | 'expiry') {
+    if (reason === 'offline' || reason === 'revoke') invalidThrough = epoch
     if (reason === 'suspend') active = false
     if (reason === 'restore') active = true
     pending = undefined

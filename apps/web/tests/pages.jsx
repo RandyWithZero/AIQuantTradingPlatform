@@ -4,17 +4,22 @@ import assert from 'node:assert/strict'
 import {renderToStaticMarkup} from 'react-dom/server'
 import {Status} from '../src/Status.tsx'
 import {accountPage, bindPage} from '../src/page.ts'
-import {partial} from './account-cases.mjs'
+import {observation, partial} from './account-cases.mjs'
 
 const markup = state => renderToStaticMarkup(<Status state={state}/>)
-const hidden = /Account values|960\.00|12\.34|900\.00|60\.00|4 shares|Partially filled/
+const hidden = /Account values|960\.00|12\.34|900\.00|60\.00|4 shares|Partially filled|NEEDS_REVIEW|role="alert"/
 let checks = 0
 
 // Each source view is a supplied synthetic premise. This does not implement
 // the source's persistence, competition or transaction protocol.
-function scenario() {
+function scenario(warned = false) {
+  // Both readers observe this synthetic source directly, independently
+  // of the later per-page offline events.
+  const stream = new AbortController()
   const source = {
-    generation:'g', k:41, asOf:9, ready:true, allowed:true, epoch:1,
+    generation:'g', k:41, asOf:9, allowed:true, epoch:1,
+    get ready() { return !stream.signal.aborted },
+    set ready(value) { if (!value) stream.abort() },
     now:10, authEnd:100, snapshotEnd:200, maxAge:300, clearBound:1
   }
   function open(id, enabled = true) {
@@ -22,6 +27,7 @@ function scenario() {
     const doc = Object.assign(new EventTarget(), {visibilityState:'visible'})
     let ticket, html, count = 0
     const issued = new WeakMap()
+    const signal = AbortSignal.any([stream.signal])
     function verify() {
       const read = ticket = {...source}
       return response => {
@@ -33,11 +39,14 @@ function scenario() {
           && Number.isSafeInteger(source.clearBound) && source.clearBound >= 0
           && source.now + source.clearBound < Math.min(read.authEnd, source.authEnd,
             proof.expiry, proof.at + read.maxAge)
-        return {valid, clearBound:source.clearBound,
+        return {valid, signal, clearBound:source.clearBound,
           deadline:Math.min(read.authEnd, source.authEnd, proof.expiry, proof.at + read.maxAge)}
       }
     }
-    const authority = {startCheck:verify, now:() => source.now}
+    const authority = {
+      startCheck:verify, now:() => source.now,
+      coverage:() => ({epoch:source.epoch,signal}),
+    }
     const page = accountPage(state => { html = markup(state); count++ }, enabled ? authority : undefined)
     bindPage(page, win, doc)
     function expect(step, visible = false, verdict = 'MATCH') {
@@ -45,10 +54,11 @@ function scenario() {
         assert.match(html, /aria-label="Account values"/)
         assert.match(html, /4 shares/)
         assert.match(html, /Verified synthetic snapshot/)
+        if (warned) assert.match(html, /role="alert"[^>]*>Hold reason · NEEDS_REVIEW/)
       } else assert.doesNotMatch(html, hidden)
       assert.equal((html.match(/<article/g) || []).length, 4)
       checks++
-      console.log(JSON.stringify({id,step,render:count,expected:visible,values:hidden.test(html),
+      console.log(JSON.stringify({id,step,render:count,expected:visible,values:hidden.test(html),warning:html.includes('NEEDS_REVIEW'),
         generation:source.generation,k:source.k,now:source.now,observation:'markup',verdict}))
     }
     // Only an explicit simulated confirmation can provide a bound delivery.
@@ -63,7 +73,7 @@ function scenario() {
             source.snapshotEnd, source.now + read.maxAge)) return
       source.k++
       source.asOf = source.now
-      const response = structuredClone(partial)
+      const response = warned ? observation('H2') : structuredClone(partial)
       issued.set(response, {read, bytes:JSON.stringify(response),
         at:source.now, expiry:source.snapshotEnd})
       return response
@@ -82,8 +92,8 @@ for (const name of ['A','B']) {
   p.expect('sample reconnect')
 }
 
-{
-  const {source,open} = scenario()
+for (const warned of [false,true]) {
+  const {source,open} = scenario(warned)
   const a = open('A'), b = open('B')
   a.expect('initial')
   b.expect('initial')
@@ -111,9 +121,7 @@ for (const name of ['A','B']) {
   source.ready = false
   a.page.clear('offline')
   a.expect('gap A cleared')
-  // Model a delayed notice. The page has not repainted. Do not report the
-  // earlier markup as evidence of a timely clear or a physical frame.
-  b.expect('gap B old markup retained before notice',true,'FAIL if visible at gap')
+  b.expect('gap B cleared before notice',false,'physical frames NOT RUN')
   source.now++
   b.page.clear('offline')
   b.expect('gap B cleared after notice',false,'BLOCKED if only this observation')
@@ -153,6 +161,7 @@ for (const name of ['A','B']) {
   Object.assign(source,{generation:'h', k:0, asOf:source.now})
   a.page.clear('offline')
   a.expect('new anchor only')
+  source.epoch++
   source.now++
   a.page.begin()(a.confirm())
   a.expect('new generation 1',true)
