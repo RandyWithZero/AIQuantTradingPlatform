@@ -35,9 +35,19 @@
 
 等服务打印 `SIMULATOR/A  http://127.0.0.1:8765/` 后，在同一网络命名空间访问该地址。服务将三件分别映射到 `/`、`/app.js`、`/app.css`，不单独起静态服务。
 
-## 九区导航与双语检查
+## 设置 → 券商账户 · Settings → Broker account
 
-桌面左栏和窄屏「页面导航」共用策略配置、资金持仓、策略表现、订单成交、事件日志、离线回测、合成回报、期权回放、期权试算九个入口。订单与成交相邻，入口定位到订单标题。用 Tab 选择链接、Enter 聚焦标题。窄屏可用空格或 Enter 开合，Esc 收起并返回按钮。紧急停止独立于菜单，仍受状态和权限约束。切区不重载页面，未保存配置与回测输入只保留在当前工作台。权限失效或挂起时清除原面板，未核实的卖出仍须核对，勿重发。
+打开「券商账户」读取当前状态。选择 IBKR 或老虎证券的「模拟授权」，从服务返回的脱敏选项中选户，核对后点「确认模拟绑定」。授权起 120 秒内有效，确认前可取消。只有「已保存模拟绑定」表示本地选择保存成功。刷新或同库重启后，重新打开入口核实。换户先点「解除模拟绑定」。
+
+Open **Broker account**, choose **Simulate authorization** for IBKR or Tiger Brokers, select a masked demo account and choose **Confirm simulated link** within 120 seconds. Reopen the panel after refresh or restart to check the saved selection. Unlink before switching. Real brokers stay disconnected and broker trading stays disabled.
+
+按 [ADR 0007](../../../docs/adr/0007-personal-broker-binding.md) 仅同源 GET / POST `/api/broker-binding`，省略凭据。流程号、绑定号只留在当前界面内存。失证清除显示，先点「核实绑定状态」，不自动重发。设置独立于合成回报切源、交易控制和 LOCAL_SIM。回退先撤页面入口，再按 ADR 隔离选择记录，保留账库。
+
+获准后在隔离环境从仓库根执行 `sh ops/personal/offline.sh browser BROKER_BINDING IBKR SAVE`。独占新库起服，保存后同库重启将末参换成 `UNLINK`，解除后同库再重启用 `EMPTY`。TIGER 另取新库重复。另库 `sh ops/personal/offline.sh browser BROKER_BINDING SYNTHETIC` 只拦截绑定接口，单列拒绝、失证和迟回。上述页面案禁止控制写入。
+
+## 十区导航与双语检查
+
+桌面左栏和窄屏「页面导航」共用策略配置、资金持仓、策略表现、订单成交、事件日志、离线回测、合成回报、期权回放、期权试算、设置十个入口。订单与成交相邻，入口定位到订单标题。用 Tab 选择链接、Enter 聚焦标题。窄屏可用空格或 Enter 开合，Esc 收起并返回按钮。紧急停止独立于菜单，仍受状态和权限约束。切区不重载页面，未保存配置与回测输入只保留在当前工作台。权限失效或挂起时清除原面板，未核实的卖出仍须核对，勿重发。
 
 `messages.mjs` 集中维护两种语言，复用 `src/locale.ts` 的通用译文和 `quantlab.language` 偏好。沿用上述 `state.test.mjs` 核对资源与调用键集、缺键、双语非空及同名不同义的译文。缺任一语言均报错。交易代码、标识、币种及 UTC 保留原样。
 

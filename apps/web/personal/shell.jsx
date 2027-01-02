@@ -54,6 +54,7 @@ export function Sections({t}) {
     ['broker-reports','sources',t('reports')],
     ['option-replay','market',t('optionReplay')],
     ['option-trial','market',t('optionTrial')],
+    ['broker-settings','account',t('deskSettings')],
   ]
   function visit(event,id) {
     event.preventDefault()

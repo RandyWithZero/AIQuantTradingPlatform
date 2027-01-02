@@ -7,6 +7,7 @@ import {mkdirSync} from 'node:fs'
 import {chromium} from 'playwright-core'
 import {readState} from './state.mjs'
 import {checkUnknownPause,exerciseBacktest,exerciseConfirmedHK,installHKExitGuard} from './backtest.browser.mjs'
+import {exerciseBinding} from './broker-binding.browser.mjs'
 import {exerciseReports} from './broker-reports.browser.mjs'
 import {checkFirstFrame,exerciseOpening} from './buy-limit.browser.mjs'
 import {checkReopenedExit,exerciseExit} from './exit.browser.mjs'
@@ -20,6 +21,7 @@ const offline = route === 'BACKTEST'
 const startConflict = route === 'START_CONFLICT'
 const saveConflict = route === 'SAVE_CONFLICT'
 const synthetic = route === 'BROKER_REPORTS_SYNTHETIC'
+const binding = route === 'BROKER_BINDING'
 const reports = route === 'BROKER_REPORTS' || synthetic
 const navigation = route === 'NAVIGATION' || route === 'NAVIGATION_SYNTHETIC'
 const trial = route === 'OPTION_TRIAL'
@@ -35,7 +37,13 @@ const buyLimit = reason === 'BUY_LIMIT'
 const hold = reason === 'HOLD' || reason === 'HOLD_ONLY'
 const delayed = reason === 'DELAYED_REOPEN'
 if (shots) assert.equal(process.argv.length,5)
-else if (offline || reports || navigation || trial || replay || startConflict) assert.equal(process.argv.length,3)
+else if (binding) {
+  if (reason === 'SYNTHETIC') assert.equal(process.argv.length,4)
+  else {
+    assert.equal(process.argv.length,5)
+    assert.ok(['IBKR','TIGER'].includes(reason) && ['SAVE','UNLINK','EMPTY'].includes(argument))
+  }
+} else if (offline || reports || navigation || trial || replay || startConflict) assert.equal(process.argv.length,3)
 else if (saveConflict) {
   assert.equal(process.argv.length,4)
   assert.ok(['POLLED','STALE'].includes(reason))
@@ -660,6 +668,7 @@ async function exercise(page,hkGuard) {
   let stateReads = 0
   let hkRuns = 0
   page.setDefaultTimeout(18000)
+  if (binding) return exerciseBinding(page,origin,reason,argument)
   if (strategy) return exerciseStrategyReplay(page,origin,route,argument)
   if (trial) return exerciseOptionTrial(page,origin)
   if (replay) return exerciseOptionReplay(page,origin,route.slice(0,2))
@@ -970,10 +979,11 @@ try {
   await browser.close()
   hkGuard?.check() // Preserve the first blocked request even if closing interrupted a wait.
 }
-if (strategy) console.log(route,reason,argument,'· read only, 2 languages, 2 widths')
+if (binding) console.log(route,reason,argument ?? 'intercepted')
+else if (strategy) console.log(route,reason,argument,'· read only, 2 languages, 2 widths')
 else if (trial) console.log(route,'· 4 real reads, 2 languages, 2 widths, intercepted faults, no writes')
 else if (replay) console.log(route,'· 13 events, 2 languages, 2 widths, intercepted fault cases')
-else if (navigation) console.log(route,'· 9 sections, 2 languages, 2 widths, no forwarded writes')
+else if (navigation) console.log(route,'· 10 sections, 2 languages, 2 widths, no forwarded writes')
 else if (synthetic) console.log('BROKER_REPORTS_SYNTHETIC · 15 intercepted reads, 7 clears and recoveries, no write requests')
 else if (reports) console.log('BROKER_REPORTS · 1 read, 2 sources, no control requests')
 else if (offline) console.log('BACKTEST · 3 service responses, 16 intercepted, 1 saved replay, no controls · separate mock pause and 503, no replay or forwarded writes')

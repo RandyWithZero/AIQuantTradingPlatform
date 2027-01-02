@@ -25,7 +25,7 @@ h2 { font-size:18px; margin-bottom:14px }
 h2 svg { color:var(--accent); flex:none }
 h3 { font-size:16px }
 .workbench { display:grid; grid-template-columns:210px minmax(0,1fr); column-gap:18px }
-.desk-rail { grid-column:1; grid-row:1 / span 6; align-self:start; position:sticky; top:12px; z-index:1;
+.desk-rail { grid-column:1; grid-row:1 / span 7; align-self:start; position:sticky; top:12px; z-index:1;
   display:grid; gap:12px; padding:10px; background:white; border:1px solid var(--edge); border-radius:9px }
 #desk-links { display:grid; gap:4px; max-height:calc(100dvh - 120px); overflow:auto; padding:5px }
 #desk-links a,.section-toggle { display:flex; gap:9px; align-items:center; padding:11px 8px;
@@ -73,7 +73,10 @@ input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
 .book dd { font:600 17px/1.5 var(--mono) }
 .book time { font:13px var(--mono); color:var(--muted) }
 .position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
-#backtest,#broker-reports,#option-replay,#option-trial { margin-top:18px }
+#backtest,#broker-reports,#option-replay,#option-trial,#broker-settings { margin-top:18px }
+#broker-account p,#broker-account [role=status] { margin-top:10px }
+#broker-account [role=alert] { color:var(--danger) }
+#broker-account .sample-controls { margin-bottom:0 }
 #option-trial .sample-controls { align-items:end }
 #option-trial dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(138px,1fr)); gap:12px;
   background:#f2f7f7; padding:12px; margin:10px 0 }
