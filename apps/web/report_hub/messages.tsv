@@ -1,0 +1,52 @@
+pages	component	state	shot	en-key	zh-CN
+hub	split	ready	none	Stock split	股票拆股
+hub	split	ready	none	Shares and cash across the split	拆股前后股数与现金
+hub	split	ready	none	Notice on time	公告按时可用
+hub	split	ready	none	Notice late by 1 ms	公告晚 1 毫秒
+hub	split	ready	none	No notice	缺公告
+hub	split	ready	none	Raw price	原始价格
+hub	split	ready	none	Cost per share	每股成本
+hub	split	ready	none	Research prices	复权研究价
+hub	split	ready	none	Before split	拆股前
+hub	split	ready	none	At effective time	拆股生效时
+hub	split	ready	none	Two shares for one. Without confirmation, shares stay unadjusted and equity is unavailable.	一股拆为两股。公告未确认时保留原股数，权益不可用。
+hub	split	ready	none	Notice	拆股公告
+hub	split	ready	none	Shares adjusted here	此时调整股数
+hub	split	ready	none	Split unconfirmed	拆股未确认
+hub	half_day	ready	none	Half-day stocks	股票半日市
+hub	half_day	ready	none	Early close and later fills	提前收市与后续成交
+hub	half_day	ready	none	Early close	提前收市时间
+hub	half_day	ready	none	An unfilled target expires at the session boundary. Check the last quote for a new fill.	未成交目标不跨交易日追单，可在末次报价核对成交。
+hub	half_day	ready	none	Before close (−1 ms)	收市前 1 毫秒
+hub	half_day	ready	none	At close	收市时
+hub	half_day	ready	none	After close (+1 ms)	收市后 1 毫秒
+hub	half_day	ready	none	New quote at close	收市时新报价
+hub	half_day	ready	none	New quote after close	收市后新报价
+hub	half_day	ready	none	No closing quote	缺收市报价
+hub	half_day	ready	none	Afternoon quote	午后报价
+hub	half_day	ready	none	Source time	行情来源时间
+hub	half_day	ready	none	Session closed	已收市
+hub	half_day	ready	none	NA means unavailable. A dash means no signal or fill.	NA 表示不可用，横线表示没有信号或成交。
+hub	half_day	ready	none	Fill count	成交笔数
+hub	half_day	ready	none	Equity	权益
+hub	half_day	ready	none	Cash	现金
+hub	half_day	ready	none	Shares	股数
+hub	half_day	ready	none	Cumulative fees	累计手续费
+hub	half_day	ready	none	Target shares	目标股数
+hub	half_day	ready	none	Fill (shares @ price)	成交（股数 @ 价格）
+hub	title	default	menu	Offline reports	离线报告
+hub	market	us	menu	US market	美国市场
+hub	market	hk	menu	Hong Kong market	香港市场
+hub	product	default	menu	Report type	报告品种
+hub	product	day	menu	Single-day stocks	单日股票
+hub	product	night	menu	Overnight stocks	跨日股票
+hub	product	options	menu	Option replay	期权回放
+hub	summary	day	menu	Revisions, fills and fees	修订时点、逐笔成交与费用
+hub	summary	night	menu	Nine observations and drawdown	九点权益与最大回撤
+hub	summary	costs	menu	Three cost levels, equity and drawdown	三档成本、权益与最大回撤
+hub	summary	options	menu	Call and put event histories	看涨、看跌合约的事件明细
+hub	view	default	menu	View report	查看报告
+hub	back	default	report	Back to reports	返回报告列表
+hub	notice	missing	missing	Report missing or invalid	报告缺失或无效
+hub	notice	loading	none	Checking report	正在核对报告
+hub	scope	default	menu	Select a market and report type. Only synthetic data is shown.	选择市场和报告品种。仅展示合成数据。
