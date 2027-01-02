@@ -1,0 +1,82 @@
+:root {
+  --ink:#172d3b; --muted:#506474; --edge:#d8e0e5; --tint:#e2f3ef; --accent:#006450;
+  --mono:"Liberation Mono",monospace; --danger:#992e22;
+  font:16px/1.45 "Liberation Sans",sans-serif;
+  color:var(--ink); background:#f2f5f6; font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+* { box-sizing:border-box }
+body,h1,h2,h3,p,dl,dd { margin:0 }
+header { background:#112c3b; color:white }
+main,.rail { width:min(94%,1290px); margin:auto }
+.rail,.rail strong,.intro,h2,.actions,.state,.languages { display:flex; align-items:center; gap:10px }
+.rail,.intro,.state,.actions { flex-wrap:wrap }
+.rail { padding:14px 0 }
+.rail strong { font-size:22px; letter-spacing:-.6px }
+.rail svg { fill:#71dbcd }
+.tag { color:#97f2da; font-size:14px }
+.languages { margin-left:auto; gap:3px }
+.languages button { background:transparent; border-color:transparent; color:#e4f2f3; font-size:14px }
+.languages [aria-pressed=true] { background:white; color:var(--ink) }
+.intro { justify-content:space-between; margin:24px 0 16px }
+.intro span,footer,.quiet,dt,label,small { color:var(--muted); font-size:14px }
+h1 { font-size:clamp(24px,4vw,32px); letter-spacing:-.6px }
+h2 { font-size:18px; margin-bottom:14px }
+h2 svg { color:var(--accent); flex:none }
+h3 { font-size:16px }
+.desk { display:grid; grid-template-columns:minmax(275px, 300px) minmax(0,1fr); gap:18px }
+.stack { display:flex; flex-direction:column; gap:16px; min-width:0 }
+section,.state { background:white; border:1px solid var(--edge); border-radius:9px; padding:18px; min-width:0 }
+.state { margin-bottom:16px; border-left:5px solid var(--accent); gap:14px }
+.state strong { margin-right:auto; font-size:19px }
+.state p { flex-basis:100% }
+.actions a { color:var(--accent); text-underline-offset:3px; padding:8px 0 }
+.fault { color:var(--danger); background:#fff4f1; border-color:#dba095 }
+button,input,select { font:inherit; border:1px solid #98abb5; border-radius:5px; padding:8px 12px;
+  color:var(--ink); background:white; min-height:42px }
+button { cursor:pointer; font-weight:600 }
+button:hover:enabled { box-shadow:inset 0 0 0 2px currentColor }
+button:disabled { cursor:not-allowed; opacity:.54 }
+button.primary { background:var(--accent); color:white; border-color:var(--accent) }
+button.stop { background:var(--danger); color:white; border-color:var(--danger) }
+:focus-visible { outline:3px solid #2693cd; outline-offset:3px }
+fieldset { padding:0; margin:0; border:0; min-width:0; display:grid; gap:12px }
+input,select { display:block; width:100%; margin-top:4px; font-size:16px; padding:7px 9px }
+input:disabled,select:disabled { background:#f2f5f6; color:var(--muted) }
+.books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr)); gap:12px }
+.book { background:#f2f7f7; padding:14px; border-top:3px solid var(--accent) }
+.book dl { margin:8px 0 12px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
+.book dd { font:600 17px/1.5 var(--mono) }
+.book time { font:13px var(--mono); color:var(--muted) }
+.position-warning { margin-bottom:6px; color:var(--danger); font-weight:600 }
+#backtest { margin-top:18px }
+#backtest form { margin:16px 0 }
+#backtest form > fieldset { grid-template-columns:repeat(2,minmax(0,1fr)) auto; align-items:end }
+#backtest fieldset fieldset { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end }
+#backtest legend { padding:0 0 6px; font-weight:600 }
+#backtest [role=alert] { color:var(--danger) }
+table { width:100%; border-collapse:collapse; font-size:14px; text-align:left }
+th,td { padding:10px 6px; border-bottom:1px solid var(--edge); overflow-wrap:anywhere }
+th { font-weight:500; color:var(--muted); background:#f5f8fa }
+td { font-family:var(--mono) }
+td span { display:block; max-width:26ch }
+tr:last-child td { border:0 }
+footer { margin:20px 0 32px }
+@media(max-width:1100px) {
+  .desk { grid-template-columns:1fr }
+  fieldset { grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr)); align-items:end }
+}
+@media(max-width:880px) {
+  #backtest form > fieldset { grid-template-columns:1fr }
+  table,tbody,tr { display:block }
+  thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  td { display:flex; justify-content:space-between; gap:8px; border:none; text-align:right; padding:4px 0 }
+  td::before { content:attr(data-label); color:var(--muted); font-family:"Liberation Sans",sans-serif;
+    text-align:left; flex:0 0 37% }
+  tr+tr { margin-top:10px; padding-top:10px; border-top:1px solid var(--edge) }
+  .actions { width:100% }
+  .actions button { flex:1; padding:7px }
+  .stop { min-width:110px }
+  section,.state { padding:14px }
+  .languages { margin-left:0 }
+}

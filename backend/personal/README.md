@@ -1,0 +1,75 @@
+# 个人版合成演示
+
+本地单用户，默认中文，可切换英文。仅 SIMULATOR/A，live_enabled 和 allow_options 均固定为 false。界面与服务在同一网络命名空间。无外部模型、券商、Paper、实盘或生产连接。构建、运行及验收均 **NOT RUN**。
+
+## 获准后启动
+
+需本版批准、独立监护、指定断网隔离容器与已核离线依赖。使用 Python 3.11+、时区数据、SQLite、[既有 Python 依赖](../../tests/data/requirements.txt)。既有模块导入 psycopg，演示无需 PostgreSQL 服务。仅含页面的启动方式另需 [Web 依赖](../../apps/web/package-lock.json)。准备干净的离线构建副本，构建产物随代码只读挂入运行环境，专用数据目录 /work 可写。禁止用空文件代替新库或重建缺表。
+
+```sh
+set -eu
+cd apps/web
+mkdir personal/dist
+node_modules/@esbuild/linux-x64/bin/esbuild personal/app.jsx --bundle --jsx=automatic --target=chrome149 --outfile=personal/dist/app.js
+cp personal/index.html personal/dist/
+cd ../..
+python -B -m backend.personal --db /work/demo.sqlite3
+```
+
+同一隔离环境打开 http://127.0.0.1:8765/ 。只映射三个静态资源、GET /api/state、POST /api/control 和 POST /api/backtest。先在暂停状态应用配置，再点自动运行。每两秒走一帧，页面轮询不触发订单。首次默认配置如下。
+
+```json
+{"strategy":"demo","model":"offline","route":"US-S","qty":10,"max_shares":200,"max_order_minor":500000,"stop_loss_bps":500,"min_move_bps":0}
+```
+
+- 美股和港股用独立新文件。港股选 HK-S、200 股，100 股一手。每个文件首帧后锁定市场，持仓后不能放宽止损。仅首帧可买，后续行情持续估值。阈值 102 基点时首帧为 HOLD。异常信号停在 REVIEW，不出单。
+- 暂停保留游标。急停经服务端确认后锁定。止损按持仓成本与现价比较，达到阈值即持久停机，保留当帧估值。原模拟器只支持买入，未卖出平仓。关闭页面不会自动停机，先暂停或急停并核实返回。
+- 持仓恢复运行前按最后已核且未失效的估值复核止损线。命中时 start 的响应直接为 STOPPED，先于下一帧或回放结束。快照顶层 `stop_reason` 取 `STOP_LOSS`（止损）或 `STOP`（手动急停），无停机原因时为 `null`。停机后仍持仓，估值停止，阈值不保证损失上限。
+- 重启复用原路径。先核原单、回调、七流快照和账本，运行中的会话恢复为暂停。已确认且未入账的完整原件仅续记一笔。只见预留或发送尝试时保留资金并转 REVIEW。库损坏拒绝启动。禁止换库绕过未决或自动重发。
+- 两地期权均禁用，不以预览代替成交验收。统一执行接口只装配本地模拟器，IBKR、老虎均未实现连接。
+
+## 同服务急停与重启约定
+
+页面与验收端串行使用 `http://127.0.0.1:8765`，每案独立新库，重启只复用本案原库。页面继续使用上面的启动方式。后端专项用 `python -B -m backend.personal --api-only --db /work/http.sqlite3`，同一 Desk、引擎与两秒自动步进，静态资源返回 404，无需构建页面。两种方式均等服务打印就绪行后再请求。所有 POST 使用同源 Origin 和 application/json，不重试。
+
+1. 美股默认新库读 `GET /api/state` 核 PAUSED、SIMULATOR/A 和双关。`POST /api/control` 发 `{"action":"start"}` 一次。只读轮询至 RUNNING 中有一笔 FILLED、10 股和一笔同单成交，立即发一次 `{"action":"stop"}`。只认该请求直接返回的 200、STOPPED、`stop_reason="STOP"` 和空 `allowed_actions`。若已自动止损或失联，不能据后读补确认。
+2. 另库启动后不发 stop，默认第四帧预期 STOPPED、`stop_reason="STOP_LOSS"`、末价 950 美分。两案均以停机快照内同市场 `quotes[-1].at` 为估值截至时间，保留 10 股，预留 0，现金 989900 美分。页面换语言及刷新只读，不重发控制。
+3. 跨过下一步进周期，后读须与停机快照一致。停机后 start 和 configure 应返回 400、`{"error":"CONTROL_DENIED"}`。原进程退出后再开同库，仅对账日志可新增 RECONCILED。复核原订单、成交键、标价序列、费用、持仓、现金、指标与停机原因，不以日志时间代行情时间。
+
+纯后端[回环专项](../../tests/personal/test_http.py)从仓库根串行运行，独占容器内 127.0.0.1:8765，由测试自行启动和回收服务子进程。独立监护须覆盖父进程和全部子进程，未获准不得运行。无需页面、Node、浏览器或字体。
+
+```sh
+python -B -m pytest -x -q -p no:cacheprovider tests/personal/test_http.py
+```
+
+`test_http_stop_and_restart[STOP]` 与 `[STOP_LOSS]` 在停机后用新只读连接留存原单、账头和逐行流水，原服务退出后复核，再由新进程重开同库。另用 `test_http_stop_before_opening` 在首个买入机会前停机，核零单零账。若未赶上指定窗口则该例失败，不补发。只覆盖独占端口、自动步进及确认停机后的进程重开，不证明断电恢复、运行中撤单或平仓。
+
+## 独立离线回测
+
+同源 `POST /api/backtest` 接受[两市股票参数](../backtest/offline.md)，直接返回 `mode="BACKTEST"`、原配置和分币指标。仅将本次 JSON 交给离线函数，不向其传递引擎、数据库或账户快照。回测的闭合样本只用于研究统计，模拟账户仍仅支持买入。回测请求不暂停正在运行的模拟器。
+
+`test_http_offline_backtest_isolated` 在暂停状态分别核两市盈利、美股闭合亏损与港股无闭合样本。回测与控制的请求体互换均应拒绝。用独立只读连接的 `PRAGMA data_version` 与前后 HTTP 快照核此窗口无账户提交。读证只覆盖提交变化，代码中的调用边界另作静审。
+
+## 调用与验收
+
+- [Alpha](../backtest/personal.md) 的 frame(route, index, config) 给出 UTC 毫秒 Z、原币分及结构化信号。控制只接受 JSON 的 action 字段 start、pause、stop 或 configure 加完整 config。成功响应与状态读口同形，均含 environment、account_id、live_enabled、allow_options、allowed_actions、status、config、quotes、orders、accounts、fills、metrics、logs。每次按持久状态重验，返回丢失先查状态。
+- [Core](../core/personal.md) 同连接 initialize、post、mark 和 snapshot。各币期初均为 1000000 分。原模拟源零手续费，演示单独计每笔成交 100 原币分合成费用，签发前留足费用。按策略及原币报告，未平仓胜率为空，不汇总换汇。
+- 两个成功快照均在 `accounts[]` 分列总现金 `cash_minor`、其中预留 `reserved_minor` 和股数 `shares`。未决保留原预留，不重复扣减现金。持仓后遇 `INVALID_QUOTE`，`valuation_invalid=true` 与 REVIEW 同笔保存。`metrics[]` 的 `net_minor`、`return_bps`、`max_drawdown_bps` 均为 `null`，已付 `fees_minor` 保留。零值仍为数值 0。只展示 `quotes[]` 中截至原 `at` 的已核报价，不用日志时间生成 MARK，不推进游标。重启不恢复旧估值。
+- 对没有失效标记的旧版库，持仓且处于 REVIEW 时保守地将估值视为未知。旧 STOPPED 仅在留存日志可辨认时回填停机原因。新记录独立保存原因和失效标记。
+- [Console](../../apps/web/personal/README.md) 接落库读口。以下是下标 3 触发 500 bp 停机时的**手算预期**。
+
+|市场|持仓|现金|净盈亏|收益率|费用|胜率|最大回撤|
+|---|---:|---:|---:|---:|---:|---|---:|
+|US-S|10|9899.00 USD|−6.00 USD|−0.06%|1.00 USD|无平仓|0.07%|
+|HK-S|200|5999.00 HKD|−201.00 HKD|−2.01%|1.00 HKD|无平仓|2.78%|
+
+指定隔离内的待运行命令如下。
+
+```sh
+python -B -m pytest -q -p no:cacheprovider tests/personal/test_demo.py tests/backtest/test_personal.py tests/core/test_personal_ledger.py
+(cd apps/web && node --test personal/state.test.mjs)
+```
+
+[验收节点](../../tests/personal/test_demo.py) 覆盖限额、仓位、费用余量、异常信号、持仓后坏价、末帧收紧止损、急停、丢 ACK、重复回调、READY / ATTEMPTED / CONFIRMED 重启、账本缺行和本地控制接口。重启对照用进程内分段退出和同库重开，无法证明断电持久性、共同回退或外部监护。页面仍需独立实测。
+
+回退先停止模拟、保全原库和日志并核清未决，再撤下本入口及对应模块增量，恢复原版。禁止用旧入口写本版专用库。风险边界见 [ADR 0005](../../docs/adr/0005-personal-simulator.md)。

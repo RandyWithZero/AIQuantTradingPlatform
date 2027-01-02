@@ -1,0 +1,66 @@
+"""Two synthetic stock backtests, isolated from the desk and its account."""
+
+from fractions import Fraction
+
+from .micro import MARKETS, STRATEGY, replay, sample, validate_strategy
+
+
+def _settings(config):
+    if type(config) is not dict or config.keys() != MARKETS.keys():
+        raise ValueError("INVALID_BACKTEST_CONFIG")
+    settings = {}
+    for route in MARKETS:
+        row = config[route]
+        if type(row) is not dict or row.keys() != {"qty", "min_move_bps"}:
+            raise ValueError("INVALID_BACKTEST_CONFIG")
+        validate_strategy(route, **row)
+        settings[route] = row.copy()
+    return settings
+
+
+def _metrics(route, result):
+    # Count flat-to-flat cycles from actual estimates only. A target of zero,
+    # a mark or an unresolved position is never a completed round trip.
+    shares = pnl = fees = closed = wins = 0
+    for trade in result.trades:
+        shares += trade.shares
+        fees += trade.fee
+        pnl -= trade.shares * trade.price + trade.fee
+        if shares == 0:
+            closed += 1
+            wins += int(pnl > 0)
+            pnl = 0
+
+    net, drawdown = result.profit, result.drawdown
+    return dict(
+        strategy=STRATEGY, route=route, currency=MARKETS[route].currency,
+        net_minor=net, fees_minor=fees,
+        return_bps=None if net is None else round(Fraction(net * 10_000, result.initial)),
+        max_drawdown_bps=None if drawdown is None else round(drawdown * 10_000),
+        closed_trades=closed,
+        win_rate_bps=round(Fraction(wins * 10_000, closed)) if closed else None,
+    )
+
+
+def run(config):
+    """Validate both markets before replay. Only the fixed tapes supply prices."""
+    settings = _settings(config)
+    metrics = [_metrics(route, replay(route, sample(route), **params))
+               for route, params in settings.items()]
+    return dict(mode="BACKTEST", config=settings, metrics=metrics)
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--us-qty", type=int, default=MARKETS["US-S"].size)
+    parser.add_argument("--hk-qty", type=int, default=MARKETS["HK-S"].size)
+    parser.add_argument("--us-min-move-bps", type=int, default=0)
+    parser.add_argument("--hk-min-move-bps", type=int, default=0)
+    args = parser.parse_args()
+    print(json.dumps(run({
+        "US-S": dict(qty=args.us_qty, min_move_bps=args.us_min_move_bps),
+        "HK-S": dict(qty=args.hk_qty, min_move_bps=args.hk_min_move_bps),
+    }), allow_nan=False))
